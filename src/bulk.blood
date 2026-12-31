@@ -1,0 +1,746 @@
+/// TCP bulk plane for Tensor topics: metadata codec, writer, stream receiver.
+namespace flesh
+
+pub const TENSOR_META_CAP: u64 = 4096;
+pub const TENSOR_BULK_TAG: u8 = 2;
+
+pub fn tensor_schema_id() -> u64 {
+    schema_id("flesh.Tensor.v1")
+}
+
+pub fn encode_tensor_meta(t: view Tensor) -> Vec<u8> {
+    let dims = t.shape.view_of()
+    let out = Vec.with_capacity_u8(2u64 + dims.len() * 8u64)
+    out.push_byte(t.dtype.wire_tag())
+    out.push_byte(dims.len().to_u8())
+    let i: u64 = 0
+    while i < dims.len() {
+        out.push_u64_le(dims[i])
+        i += 1
+    }
+    out
+}
+
+pub fn decode_tensor_meta(bytes: [u8]) -> (DType, Vec<u64>) fails { TensorError } {
+    if bytes.len() < 2 {
+        fail TensorError.BadTag
+    }
+    let dtype = match DType.from_wire_tag(bytes[0]) {
+        .Some(d) => d,
+        .None => fail TensorError.BadTag,
+    }
+    let rank = bytes[1].to_u64()
+    if rank == 0 || rank > MAX_RANK {
+        fail TensorError.BadShape
+    }
+    let want = 2u64 + rank * 8u64
+    let got = bytes.len()
+    if got != want {
+        fail TensorError.LengthMismatch { want, got }
+    }
+    let dims = Vec.with_capacity<u64>(rank)
+    let i: u64 = 0
+    while i < rank {
+        dims.push(std.bytes.load_u64_le(bytes, 2u64 + i * 8u64))
+        i += 1
+    }
+    (dtype, dims)
+}
+
+priv fn expected_data_len(dtype: DType, shape: Vec<u64>) -> Option<u64> {
+    let dims = shape.view_of()
+    if dims.len() == 0 || dims.len() > MAX_RANK {
+        return .None
+    }
+    let n: u64 = 1
+    let i: u64 = 0
+    while i < dims.len() {
+        let d = dims[i]
+        if d > std.u64.MAX / n {
+            return .None
+        }
+        n = n * d
+        i += 1
+    }
+    let elem = dtype.size_bytes()
+    if n > std.u64.MAX / elem {
+        return .None
+    }
+    .Some(n * elem)
+}
+
+pub struct TensorEnvelope {
+    pub tensor: Tensor,
+    pub seq: u64,
+    pub send_ts_ns: u64,
+    pub recv_wall_ns: u64,
+}
+
+pub struct TensorPublisher {
+    pub queue: Shared<std.sync.Mutex<Staging<Tensor>>>,
+    pub stats: Shared<TopicStats>,
+    pub peer_count: u64,
+}
+
+pub fn TensorPublisher.publish(p: TensorPublisher, move t: Tensor) fails { PublishError } {
+    if p.peer_count == 0 {
+        fail PublishError.NoPeers
+    }
+    let total = 4u64 + 2u64 + t.shape.view_of().len() * 8u64 + t.byte_len()
+    if total > MAX_BULK_PAYLOAD {
+        fail PublishError.TooLarge
+    }
+    let outcome = p.queue.with_mutex(|mut q: Staging<Tensor>| -> PushOutcome {
+        Staging.push(mut q, move t)
+    })
+    match outcome {
+        PushOutcome.Queued => {}
+        PushOutcome.DroppedOldest => {
+            let _ = p.stats.with(|s: TopicStats| -> u64 { s.add_sender_dropped(); 0u64 })
+        }
+    }
+}
+
+pub fn TensorPublisher.stats(p: TensorPublisher) -> StatsSnapshot {
+    p.stats.with(|s: TopicStats| -> StatsSnapshot { s.snapshot() })
+}
+
+pub fn TensorPublisher.release(move p: TensorPublisher) {
+    let TensorPublisher { queue, stats, .. } = move p
+    std.sync.Shared.release_mutex(move queue)
+    Shared.release(move stats)
+}
+
+pub struct TensorSubscriber {
+    pub consumer: LatestConsumer<TensorEnvelope>,
+    pub stats: Shared<TopicStats>,
+}
+
+pub fn TensorSubscriber.take_latest_envelope(s: TensorSubscriber) -> Option<TensorEnvelope> {
+    s.consumer.take()
+}
+
+pub fn TensorSubscriber.take_latest(s: TensorSubscriber) -> Option<Tensor> {
+    match s.consumer.take() {
+        .Some(env) => {
+            let TensorEnvelope { tensor, .. } = env
+            .Some(tensor)
+        }
+        .None => .None,
+    }
+}
+
+pub fn TensorSubscriber.stats(s: TensorSubscriber) -> StatsSnapshot {
+    s.stats.with(|st: TopicStats| -> StatsSnapshot { st.snapshot() })
+}
+
+pub fn TensorSubscriber.release(move s: TensorSubscriber) {
+    let TensorSubscriber { consumer, stats } = move s
+    LatestConsumer.release(move consumer)
+    Shared.release(move stats)
+}
+
+pub struct TensorRoute {
+    pub topic_id: u32,
+    pub schema_id: u64,
+    pub stats: Shared<TopicStats>,
+    pub tx: LatestProducer<TensorEnvelope>,
+}
+
+pub struct BulkSendRoute {
+    pub topic_id: u32,
+    pub schema_id: u64,
+    pub sender_id: u64,
+    pub dests: Vec<std.sys.SocketAddr>,
+    pub queue: Shared<std.sync.Mutex<Staging<Tensor>>>,
+    pub stats: Shared<TopicStats>,
+}
+
+priv fn deliver_tensor(route: view TensorRoute, move tensor: Tensor, seq: u64, send_ts_ns: u64, recv_wall_ns: u64) {
+    let env = TensorEnvelope { tensor, seq, send_ts_ns, recv_wall_ns }
+    let replaced = route.tx.put(move env)
+    let age = age_ns(recv_wall_ns, send_ts_ns)
+    let _ = route.stats.with(|s: TopicStats| -> u64 {
+        s.add_received();
+        if replaced { s.add_receiver_superseded(); }
+        s.note_staleness(age);
+        0u64
+    })
+}
+
+priv fn reject_all(routes: Vec<TensorRoute>) {
+    let view = routes.view_of()
+    let i: u64 = 0
+    while i < view.len() {
+        let _ = view[i].stats.with(|s: TopicStats| -> u64 { s.add_rejected(); 0u64 })
+        i += 1
+    }
+}
+
+priv fn reject_topic(routes: Vec<TensorRoute>, topic_id: u32) {
+    let view = routes.view_of()
+    let any: bool = false
+    let i: u64 = 0
+    while i < view.len() {
+        if view[i].topic_id == topic_id {
+            let _ = view[i].stats.with(|s: TopicStats| -> u64 { s.add_rejected(); 0u64 })
+            any = true
+        }
+        i += 1
+    }
+    if !any {
+        reject_all(routes)
+    }
+}
+
+priv fn route_tensor(
+    routes: Vec<TensorRoute>,
+    topic_id: u32,
+    schema_id: u64,
+    move tensor: Tensor,
+    seq: u64,
+    send_ts_ns: u64,
+    recv_wall_ns: u64,
+) -> bool {
+    let view = routes.view_of()
+    let count: u64 = 0
+    let first: u64 = 0
+    let last: u64 = 0
+    let i: u64 = 0
+    while i < view.len() {
+        if view[i].topic_id == topic_id && view[i].schema_id == schema_id {
+            if count == 0 {
+                first = i
+            }
+            last = i
+            count += 1
+        }
+        i += 1
+    }
+    if count == 0 {
+        return false
+    }
+    if count == 1 {
+        deliver_tensor(view[first], move tensor, seq, send_ts_ns, recv_wall_ns)
+        return true
+    }
+    let j: u64 = 0
+    while j < view.len() {
+        if view[j].topic_id == topic_id && view[j].schema_id == schema_id && j != last {
+            deliver_tensor(view[j], tensor.clone(), seq, send_ts_ns, recv_wall_ns)
+        }
+        j += 1
+    }
+    deliver_tensor(view[last], move tensor, seq, send_ts_ns, recv_wall_ns)
+    true
+}
+
+priv fn bulk_stop_requested(stop: Shared<std.sync.Atomic<u32>>) -> bool {
+    let v = stop.with(|a: std.sync.Atomic<u32>| -> u32 { a.load(std.sync.Ordering.Acquire) })
+    v != 0
+}
+
+@derive(Copy)
+priv enum ReadStep {
+    Moved,
+    Idle,
+    Closed,
+}
+
+@derive(Copy)
+pub enum ConnStatus {
+    Progress,
+    Idle,
+    Closed,
+}
+
+pub struct ConnState {
+    pub raw: i32,
+    pub stage: u8,
+    pub buf: std.bytes.Bytes,
+    pub data: std.bytes.Bytes,
+    pub meta_len: u64,
+    pub data_len: u64,
+    pub dtype: DType,
+    pub shape: Vec<u64>,
+    pub hdr: FrameHeader,
+    pub crc_acc: u32,
+}
+
+priv fn new_conn(raw: i32) -> ConnState {
+    ConnState {
+        raw,
+        stage: 0u8,
+        buf: std.bytes.Bytes.with_capacity(HEADER_BYTES + 4u64 + TENSOR_META_CAP),
+        data: std.bytes.Bytes.new(),
+        meta_len: 0u64,
+        data_len: 0u64,
+        dtype: DType.F32,
+        shape: Vec.new<u64>(),
+        hdr: FrameHeader {
+            kind: FrameKind.Bulk,
+            lane: Lane.Bulk,
+            sender_id: 0u64,
+            topic_id: 0u32,
+            schema_id: 0u64,
+            seq: 0u64,
+            send_ts_ns: 0u64,
+            payload_len: 0u32,
+            checksum: 0u32,
+        },
+        crc_acc: 0u32,
+    }
+}
+
+priv fn read_append_raw(raw: i32, mut buf: std.bytes.Bytes, want: u64) -> ReadStep needs { std.sys.Net } {
+    if buf.len() >= want {
+        return .Moved
+    }
+    let need = want - buf.len()
+    let max = if need > 65536u64 { 65536u64 } else { need }
+    let f = std.os.from_raw(raw)
+    let res: ReadStep = try {
+        let n = std.sys.Net.recv_upto(f, mut buf, max)?
+        if n == 0 { .Closed } else { .Moved }
+    } catch {
+        err => match err.kind {
+            std.sys.IoKind.WouldBlock => .Idle,
+            _ => .Closed,
+        },
+    }
+    let _ = std.os.into_raw(move f)
+    res
+}
+
+priv fn close_conn_state(move c: ConnState) needs { std.sys.Net } {
+    let ConnState { raw, .. } = move c
+    let f = std.os.from_raw(raw)
+    std.sys.Net.close_quiet(move f)
+}
+
+pub fn advance_conn(mut c: ConnState, routes: Vec<TensorRoute>) -> ConnStatus needs { std.sys.Net, std.sys.Clock } {
+    if c.stage == 0u8 {
+        let step = read_append_raw(c.raw, mut c.buf, HEADER_BYTES)
+        match step {
+            .Idle => return .Idle,
+            .Closed => return .Closed,
+            .Moved => {
+                if c.buf.len() < HEADER_BYTES {
+                    return .Progress
+                }
+                let parsed: Option<FrameHeader> = try {
+                    let h = parse_header(c.buf.view_of())?
+                    .Some(h)
+                } catch {
+                    _ => .None,
+                }
+                match parsed {
+                    .None => {
+                        reject_all(routes)
+                        return .Closed
+                    }
+                    .Some(h) => {
+                        if h.kind != FrameKind.Bulk || h.lane != Lane.Bulk
+                            || h.schema_id != tensor_schema_id()
+                            || h.payload_len.to_u64() < 4u64 {
+                            reject_topic(routes, h.topic_id)
+                            return .Closed
+                        }
+                        c.hdr = h
+                        c.stage = 1u8
+                        return .Progress
+                    }
+                }
+            }
+        }
+    }
+    if c.stage == 1u8 {
+        let step = read_append_raw(c.raw, mut c.buf, 56u64)
+        match step {
+            .Idle => return .Idle,
+            .Closed => return .Closed,
+            .Moved => {
+                if c.buf.len() < 56u64 {
+                    return .Progress
+                }
+                let meta_len = std.bytes.load_u32_le(c.buf.view_of(), 52u64).to_u64()
+                if meta_len > TENSOR_META_CAP || meta_len + 4u64 > c.hdr.payload_len.to_u64() {
+                    reject_topic(routes, c.hdr.topic_id)
+                    return .Closed
+                }
+                c.meta_len = meta_len
+                c.stage = 2u8
+                return .Progress
+            }
+        }
+    }
+    if c.stage == 2u8 {
+        let target = 56u64 + c.meta_len
+        let step = read_append_raw(c.raw, mut c.buf, target)
+        match step {
+            .Idle => return .Idle,
+            .Closed => return .Closed,
+            .Moved => {
+                if c.buf.len() < target {
+                    return .Progress
+                }
+                let decoded: Option<(DType, Vec<u64>)> = try {
+                    let got = decode_tensor_meta(c.buf.view_of()[56u64..target])?
+                    .Some(got)
+                } catch {
+                    _ => .None,
+                }
+                match decoded {
+                    .None => {
+                        reject_topic(routes, c.hdr.topic_id)
+                        return .Closed
+                    }
+                    .Some((dtype, shape)) => {
+                        let payload_len = c.hdr.payload_len.to_u64()
+                        let data_len = payload_len - 4u64 - c.meta_len
+                        let want = expected_data_len(dtype, shape)
+                        match want {
+                            .None => {
+                                reject_topic(routes, c.hdr.topic_id)
+                                return .Closed
+                            }
+                            .Some(n) => {
+                                if n != data_len {
+                                    reject_topic(routes, c.hdr.topic_id)
+                                    return .Closed
+                                }
+                                let tb = TensorBuf.alloc(data_len)
+                                let d = TensorBuf.into_bytes(move tb)
+                                d.clear()
+                                let acc = {
+                                    let v = c.buf.view_of()
+                                    let a = checksum32_update(checksum32_start(), v[5u64..48u64])
+                                    checksum32_update(a, v[52u64..target])
+                                }
+                                c.data = d
+                                c.crc_acc = acc
+                                c.data_len = data_len
+                                c.dtype = dtype
+                                c.shape = shape
+                                c.stage = 3u8
+                                return .Progress
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if c.stage == 3u8 {
+        if c.data.len() < c.data_len {
+            let before = c.data.len()
+            let step = read_append_raw(c.raw, mut c.data, c.data_len)
+            match step {
+                .Idle => return .Idle,
+                .Closed => return .Closed,
+                .Moved => {
+                    let after = c.data.len()
+                    let acc = checksum32_update(c.crc_acc, c.data.view_of()[before..after])
+                    c.crc_acc = acc
+                }
+            }
+        }
+        if c.data.len() < c.data_len {
+            return .Progress
+        }
+        if checksum32_finish(c.crc_acc) != c.hdr.checksum {
+            reject_topic(routes, c.hdr.topic_id)
+            return .Closed
+        }
+        let d = move c.data
+        c.data = std.bytes.Bytes.new()
+        let sh = move c.shape
+        c.shape = Vec.new<u64>()
+        let tb = TensorBuf.from_bytes(move d)
+        let built: Option<Tensor> = try {
+            let t = Tensor.with_buf(c.dtype, move sh, move tb)?
+            .Some(t)
+        } catch {
+            _ => .None,
+        }
+        match built {
+            .None => {
+                reject_topic(routes, c.hdr.topic_id)
+                return .Closed
+            }
+            .Some(tensor) => {
+                let tid = c.hdr.topic_id
+                let sid = c.hdr.schema_id
+                let seq = c.hdr.seq
+                let send_ts = c.hdr.send_ts_ns
+                let recv_wall = std.time.wall_ns().to_u64()
+                let delivered = route_tensor(routes, tid, sid, move tensor, seq, send_ts, recv_wall)
+                if !delivered {
+                    reject_all(routes)
+                    return .Closed
+                }
+                c.stage = 0u8
+                c.buf.clear()
+                c.meta_len = 0u64
+                c.data_len = 0u64
+                c.crc_acc = 0u32
+                return .Progress
+            }
+        }
+    }
+    .Closed
+}
+
+pub struct BulkListenArgs {
+    pub listener: std.os.Fd,
+    pub routes: Vec<TensorRoute>,
+    pub stop: Shared<std.sync.Atomic<u32>>,
+}
+
+pub fn cleanup_bulk_listen_args(move args: BulkListenArgs) needs { std.sys.Net } {
+    let BulkListenArgs { listener, routes, stop } = move args
+    std.sys.Net.close_quiet(move listener)
+    Vec.drain_with<TensorRoute>(move routes, |move r: TensorRoute| {
+        let TensorRoute { tx, stats, .. } = move r
+        LatestProducer.release(move tx)
+        Shared.release(move stats)
+    })
+    Shared.release(move stop)
+}
+
+pub fn bulk_listener_loop(move args: BulkListenArgs) needs { std.sys.Net, std.sys.Clock } {
+    let BulkListenArgs { listener, routes, stop } = move args
+    let conns = Vec.new<ConnState>()
+    let running: bool = true
+    while running {
+        if bulk_stop_requested(stop) {
+            running = false
+        } else {
+            let did: bool = false
+            let accepting: bool = true
+            while accepting {
+                let next: Option<std.os.Fd> = try {
+                    let client = std.sys.Net.accept_nonblocking(listener)?
+                    .Some(client)
+                } catch {
+                    _ => .None,
+                }
+                match next {
+                    .Some(client) => {
+                        let nb: bool = try {
+                            std.sys.Net.set_nonblocking(client, true)?
+                            true
+                        } catch {
+                            _ => false,
+                        }
+                        if !nb {
+                            std.sys.Net.close_quiet(move client)
+                        } else {
+                            let raw = std.os.into_raw(move client)
+                            conns.push(new_conn(raw))
+                            did = true
+                        }
+                    }
+                    .None => {
+                        accepting = false
+                    }
+                }
+            }
+            let i: u64 = 0
+            while i < conns.len() {
+                let st = advance_conn(mut conns[i], routes)
+                match st {
+                    .Closed => {
+                        let removed: Option<ConnState> = try {
+                            let dead = Vec.remove<ConnState>(mut conns, i)?
+                            .Some(dead)
+                        } catch {
+                            _ => .None,
+                        }
+                        match removed {
+                            .Some(dead) => {
+                                close_conn_state(move dead)
+                            }
+                            .None => {}
+                        }
+                        did = true
+                    }
+                    .Progress => {
+                        did = true
+                        i += 1
+                    }
+                    .Idle => {
+                        i += 1
+                    }
+                }
+            }
+            if !did {
+                std.time.sleep(std.time.nanos(1_000_000))
+            }
+        }
+    }
+    Vec.drain_with<ConnState>(move conns, |move c: ConnState| {
+        close_conn_state(move c)
+    })
+    cleanup_bulk_listen_args(BulkListenArgs { listener, routes, stop })
+}
+
+pub struct BulkWriterArgs {
+    pub routes: Vec<BulkSendRoute>,
+    pub stop: Shared<std.sync.Atomic<u32>>,
+}
+
+pub fn cleanup_bulk_writer_args(move args: BulkWriterArgs) {
+    let BulkWriterArgs { routes, stop } = move args
+    Vec.drain_with<BulkSendRoute>(move routes, |move r: BulkSendRoute| {
+        let BulkSendRoute { queue, stats, .. } = move r
+        std.sync.Shared.release_mutex(move queue)
+        Shared.release(move stats)
+    })
+    Shared.release(move stop)
+}
+
+priv fn send_bytes_all(fd: std.os.Fd, bytes: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    let total = bytes.len()
+    let off: u64 = 0
+    let ok: bool = true
+    while ok && off < total {
+        let n: u64 = try {
+            std.sys.Net.send_from(fd, bytes, off)?
+        } catch {
+            _ => {
+                ok = false
+                0u64
+            }
+        }
+        if ok {
+            if n == 0 {
+                ok = false
+            } else {
+                off += n
+            }
+        }
+    }
+    ok
+}
+
+priv fn send_tensor_frame(route: view BulkSendRoute, move t: Tensor, seq: u64) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let meta = encode_tensor_meta(t)
+    let meta_len = meta.len()
+    let payload_len = 4u64 + meta_len + t.byte_len()
+    if payload_len > MAX_BULK_PAYLOAD {
+        return false
+    }
+    let send_ts = std.time.wall_ns().to_u64()
+    let small = std.bytes.Bytes.with_capacity(HEADER_BYTES + 4u64 + meta_len)
+    small.push_bytes(MAGIC)
+    small.push_byte(WIRE_VERSION)
+    small.push_byte(TENSOR_BULK_TAG)
+    small.push_byte(Lane.Bulk.wire_tag())
+    small.push_byte(0u8)
+    small.push_u64_le(route.sender_id)
+    small.push_u32_le(route.topic_id)
+    small.push_u64_le(route.schema_id)
+    small.push_u64_le(seq)
+    small.push_u64_le(send_ts)
+    small.push_u32_le(payload_len.to_u32())
+    small.push_u32_le(0u32)
+    small.push_u32_le(meta_len.to_u32())
+    small.push_bytes(meta.view_of())
+    let data = Tensor.into_bytes(move t)
+    let crc = {
+        let v = small.view_of()
+        let a = checksum32_update(checksum32_start(), v[5u64..48u64])
+        let b = checksum32_update(a, v[52u64..])
+        let c = checksum32_update(b, data.view_of())
+        checksum32_finish(c)
+    }
+    small.put_u32_le(48u64, crc)
+    let dests = route.dests.view_of()
+    let wrote: bool = false
+    let j: u64 = 0
+    let timeout: Option<std.os.Timespec> = .Some(std.os.Timespec { sec: 0i64, nsec: 100_000_000i64 })
+    while j < dests.len() {
+        let fd: Option<std.os.Fd> = try {
+            let f = std.sys.Net.connect(dests[j], timeout)?
+            .Some(f)
+        } catch {
+            _ => .None,
+        }
+        match fd {
+            .None => {}
+            .Some(f) => {
+                let ok1 = send_bytes_all(f, small)
+                let ok2 = if ok1 { send_bytes_all(f, data) } else { false }
+                std.sys.Net.close_quiet(move f)
+                if ok2 {
+                    wrote = true
+                    let _ = route.stats.with(|s: TopicStats| -> u64 { s.add_sent(); 0u64 })
+                }
+            }
+        }
+        j += 1
+    }
+    wrote
+}
+
+priv fn writer_step(routes: Vec<BulkSendRoute>, mut seqs: Vec<u64>) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let view = routes.view_of()
+    let did: bool = false
+    let i: u64 = 0
+    while i < view.len() {
+        let popped: Option<Tensor> = view[i].queue.with_mutex(|mut q: Staging<Tensor>| -> Option<Tensor> {
+            Staging.pop(mut q)
+        })
+        match popped {
+            .None => {}
+            .Some(t) => {
+                did = true
+                let s = seqs[i] + 1u64
+                seqs[i] = s
+                let _ = send_tensor_frame(view[i], move t, s)
+            }
+        }
+        i += 1
+    }
+    did
+}
+
+pub fn bulk_writer_loop(move args: BulkWriterArgs) needs { std.sys.Net, std.sys.Clock } {
+    let BulkWriterArgs { routes, stop } = move args
+    let seqs = Vec.filled<u64>(routes.len(), 0u64)
+    let running: bool = true
+    while running {
+        if bulk_stop_requested(stop) {
+            running = false
+        } else {
+            let did = writer_step(routes, mut seqs)
+            if !did {
+                std.time.sleep(std.time.nanos(1_000_000))
+            }
+        }
+    }
+    cleanup_bulk_writer_args(BulkWriterArgs { routes, stop })
+}
+
+pub fn spawn_bulk_listener(move args: BulkListenArgs) -> std.sys.Thread<()> needs { std.sys.Threads, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    match std.sys.Thread.spawn(move args, { move a => bulk_listener_loop(move a) }) {
+        Result.Ok(t) => t,
+        Result.Err(err) => {
+            let std.sys.Thread.SpawnError { arg, error } = move err
+            cleanup_bulk_listen_args(move arg)
+            fail error
+        },
+    }
+}
+
+pub fn spawn_bulk_writer(move args: BulkWriterArgs) -> std.sys.Thread<()> needs { std.sys.Threads, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    match std.sys.Thread.spawn(move args, { move a => bulk_writer_loop(move a) }) {
+        Result.Ok(t) => t,
+        Result.Err(err) => {
+            let std.sys.Thread.SpawnError { arg, error } = move err
+            cleanup_bulk_writer_args(move arg)
+            fail error
+        },
+    }
+}

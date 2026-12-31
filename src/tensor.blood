@@ -150,3 +150,19 @@ pub fn Tensor.bytes(t: view Tensor) -> [u8] {
 pub fn Tensor.bytes_mut(mut t: Tensor) -> [u8] {
     t.data.bytes_mut()
 }
+
+/// Moves the backing buffer into a `Bytes` without copying, for stream writes.
+pub fn TensorBuf.into_bytes(move b: TensorBuf) -> std.bytes.Bytes {
+    std.bytes.Bytes.from_vec(move b.data)
+}
+
+/// Rebuilds a tensor buffer from a `Bytes` without copying, for stream reads.
+pub fn TensorBuf.from_bytes(move b: std.bytes.Bytes) -> TensorBuf {
+    TensorBuf { data: b.into_vec() }
+}
+
+/// Consumes a tensor and returns only its backing bytes (metadata is read first).
+pub fn Tensor.into_bytes(move t: Tensor) -> std.bytes.Bytes {
+    let Tensor { data, .. } = move t
+    TensorBuf.into_bytes(move data)
+}

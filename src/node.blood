@@ -60,12 +60,17 @@ pub struct Subscriber<M> {
 pub struct Node {
     priv config: NodeConfig,
     priv fd: std.os.Fd,
+    priv tcp: std.os.Fd,
     priv entries: Vec<TopicDef>,
     priv routes: Vec<SubRoute>,
+    priv tensor_routes: Vec<TensorRoute>,
+    priv tensor_sends: Vec<BulkSendRoute>,
 }
 
 pub struct RunningNode {
     priv handle: std.sys.Thread<()>,
+    priv bulk_handle: std.sys.Thread<()>,
+    priv writer_handle: std.sys.Thread<()>,
     priv stop: Shared<std.sync.Atomic<u32>>,
 }
 
@@ -74,6 +79,33 @@ priv fn bind_control(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.s
     errdefer std.sys.Net.close_quiet(move fd)
     std.sys.Net.set_nonblocking(fd, true)?
     fd
+}
+
+priv fn bind_bulk(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.unspecified(port), std.sys.ListenOptions {})?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    fd
+}
+
+priv fn peer_bulk_dests(peers: Vec<PeerConfig>) -> Vec<std.sys.SocketAddr> {
+    let out = Vec.new<std.sys.SocketAddr>()
+    let view = peers.view_of()
+    let i: u64 = 0
+    while i < view.len() {
+        let host = view[i].host.clone()
+        let parsed: Option<std.sys.SocketAddr> = try {
+            .Some(std.sys.SocketAddr.parse_ip(host, view[i].bulk_port)?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+        match parsed {
+            .Some(a) => out.push(a),
+            .None => {}
+        }
+        i += 1
+    }
+    out
 }
 
 priv fn peer_dests(peers: Vec<PeerConfig>) -> Vec<std.sys.SocketAddr> {
@@ -119,6 +151,8 @@ priv fn note_topic(mut n: Node, name: str, lane: Lane, schema_id: u64) -> u32 fa
 
 pub fn Node.new(config: NodeConfig) -> Node needs { std.sys.Net } fails { std.sys.IoError } {
     let fd = bind_control(config.control_port)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    let tcp = bind_bulk(config.bulk_port)?
     let cfg = NodeConfig {
         robot_id: config.robot_id,
         control_port: config.control_port,
@@ -126,7 +160,15 @@ pub fn Node.new(config: NodeConfig) -> Node needs { std.sys.Net } fails { std.sy
         discovery_port: config.discovery_port,
         peers: config.peers.clone(),
     }
-    Node { config: cfg, fd, entries: Vec.new<TopicDef>(), routes: Vec.new<SubRoute>() }
+    Node {
+        config: cfg,
+        fd,
+        tcp,
+        entries: Vec.new<TopicDef>(),
+        routes: Vec.new<SubRoute>(),
+        tensor_routes: Vec.new<TensorRoute>(),
+        tensor_sends: Vec.new<BulkSendRoute>(),
+    }
 }
 
 pub fn Node.advertise<M: bind.Pack>(mut n: Node, name: str, lane: Lane, schema_id: u64) -> Publisher<M> fails { TopicError } {
@@ -169,12 +211,61 @@ pub fn Node.subscribe<M: bind.Pack>(mut n: Node, name: str, lane: Lane, schema_i
     s
 }
 
+pub fn Node.advertise_tensor(mut n: Node, name: str) -> TensorPublisher fails { TopicError } {
+    let sid = tensor_schema_id()
+    let tid = note_topic(mut n, name, Lane.Bulk, sid)?
+    let dests = peer_bulk_dests(n.config.peers)
+    let peer_count = dests.len()
+    let queue = std.sync.Shared.new_mutex<Staging<Tensor>>(Staging.new<Tensor>(2u64))
+    let stats = Shared.new<TopicStats>(TopicStats.new())
+    let p: TensorPublisher = TensorPublisher {
+        queue: std.sync.Shared.share(queue),
+        stats: Shared.share(stats),
+        peer_count,
+    }
+    n.tensor_sends.push(BulkSendRoute {
+        topic_id: tid,
+        schema_id: sid,
+        sender_id: n.config.robot_id,
+        dests,
+        queue,
+        stats,
+    })
+    p
+}
+
+pub fn Node.subscribe_tensor(mut n: Node, name: str) -> TensorSubscriber fails { TopicError } {
+    let sid = tensor_schema_id()
+    let tid = note_topic(mut n, name, Lane.Bulk, sid)?
+    let (tx, rx) = Latest.channel<TensorEnvelope>()
+    let stats = Shared.new<TopicStats>(TopicStats.new())
+    n.tensor_routes.push(TensorRoute {
+        topic_id: tid,
+        schema_id: sid,
+        stats: Shared.share(stats),
+        tx,
+    })
+    let s: TensorSubscriber = TensorSubscriber { consumer: rx, stats }
+    s
+}
+
 pub fn Node.release(move n: Node) needs { std.sys.Net } {
-    let Node { fd, routes, .. } = move n
+    let Node { fd, tcp, routes, tensor_routes, tensor_sends, .. } = move n
     std.sys.Net.close_quiet(move fd)
+    std.sys.Net.close_quiet(move tcp)
     Vec.drain_with<SubRoute>(move routes, |move r: SubRoute| {
         let SubRoute { tx, stats, .. } = move r
         LatestProducer.release(move tx)
+        Shared.release(move stats)
+    })
+    Vec.drain_with<TensorRoute>(move tensor_routes, |move r: TensorRoute| {
+        let TensorRoute { tx, stats, .. } = move r
+        LatestProducer.release(move tx)
+        Shared.release(move stats)
+    })
+    Vec.drain_with<BulkSendRoute>(move tensor_sends, |move r: BulkSendRoute| {
+        let BulkSendRoute { queue, stats, .. } = move r
+        std.sync.Shared.release_mutex(move queue)
         Shared.release(move stats)
     })
 }
@@ -195,17 +286,51 @@ priv fn spawn_recv(move args: RecvArgs) -> std.sys.Thread<()> needs { std.sys.Th
 }
 
 pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Threads, std.sys.Clock } fails { std.sys.IoError } {
-    let Node { fd, routes, .. } = move n
+    let Node { fd, tcp, routes, tensor_routes, tensor_sends, .. } = move n
     let stop = std.sync.Shared.new_atomic<u32>(0u32)
-    errdefer std.sync.Shared.release_atomic(move stop)
-    let args = RecvArgs { fd, routes, stop: std.sync.Shared.share(stop) }
-    let handle = spawn_recv(move args)?
-    RunningNode { handle, stop }
+    let udp_args = RecvArgs { fd, routes, stop: std.sync.Shared.share(stop) }
+    let bulk_args = BulkListenArgs { listener: tcp, routes: tensor_routes, stop: std.sync.Shared.share(stop) }
+    let writer_args = BulkWriterArgs { routes: tensor_sends, stop: std.sync.Shared.share(stop) }
+    let handle: std.sys.Thread<()> = try {
+        spawn_recv(move udp_args)?
+    } catch {
+        err => {
+            cleanup_bulk_listen_args(move bulk_args)
+            cleanup_bulk_writer_args(move writer_args)
+            std.sync.Shared.release_atomic(move stop)
+            fail err
+        },
+    }
+    let bulk_handle: std.sys.Thread<()> = try {
+        spawn_bulk_listener(move bulk_args)?
+    } catch {
+        err => {
+            cleanup_bulk_writer_args(move writer_args)
+            let _ = stop.with(|a: std.sync.Atomic<u32>| -> u32 { a.store(1u32, std.sync.Ordering.Release); 0u32 })
+            let _ = std.sys.Thread.join(move handle)
+            std.sync.Shared.release_atomic(move stop)
+            fail err
+        },
+    }
+    let writer_handle: std.sys.Thread<()> = try {
+        spawn_bulk_writer(move writer_args)?
+    } catch {
+        err => {
+            let _ = stop.with(|a: std.sync.Atomic<u32>| -> u32 { a.store(1u32, std.sync.Ordering.Release); 0u32 })
+            let _ = std.sys.Thread.join(move bulk_handle)
+            let _ = std.sys.Thread.join(move handle)
+            std.sync.Shared.release_atomic(move stop)
+            fail err
+        },
+    }
+    RunningNode { handle, bulk_handle, writer_handle, stop }
 }
 
 pub fn RunningNode.stop(move r: RunningNode) {
-    let RunningNode { handle, stop } = move r
+    let RunningNode { handle, bulk_handle, writer_handle, stop } = move r
     let _ = stop.with(|a: std.sync.Atomic<u32>| -> u32 { a.store(1u32, std.sync.Ordering.Release); 0u32 })
+    let _ = std.sys.Thread.join(move writer_handle)
+    let _ = std.sys.Thread.join(move bulk_handle)
     let _ = std.sys.Thread.join(move handle)
     std.sync.Shared.release_atomic(move stop)
 }

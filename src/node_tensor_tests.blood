@@ -1,0 +1,173 @@
+namespace flesh
+
+test "tensor crosses loopback bulk plane intact" {
+    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live } {
+        let peers_b: Vec<PeerConfig> = []
+        let b_cfg = NodeConfig { robot_id: 2, control_port: 17420, bulk_port: 17421, discovery_port: 0, peers: peers_b }
+        let b = Node.new(b_cfg)?
+        let sub: TensorSubscriber = try {
+            b.subscribe_tensor("camera")?
+        } catch {
+            err => { let _ = err; b.release(); assert false; return },
+        }
+        defer sub.release()
+        let b_run = b.start()?
+        defer b_run.stop()
+        let peers_a: Vec<PeerConfig> = [PeerConfig { robot_id: 2, host: "127.0.0.1", control_port: 17420, bulk_port: 17421 }]
+        let a_cfg = NodeConfig { robot_id: 1, control_port: 17422, bulk_port: 17423, discovery_port: 0, peers: peers_a }
+        let a = Node.new(a_cfg)?
+        let pub_a: TensorPublisher = try {
+            a.advertise_tensor("camera")?
+        } catch {
+            err => { let _ = err; a.release(); assert false; return },
+        }
+        defer pub_a.release()
+        let a_run = a.start()?
+        defer a_run.stop()
+        let shape: Vec<u64> = [3, 4]
+        let t = Tensor.zeros(DType.F32, move shape)?
+        let bs = t.bytes_mut()
+        bs[0] = 1
+        bs[47] = 9
+        pub_a.publish(move t)?
+        std.time.sleep(std.time.millis(200))
+        let got = sub.take_latest()
+        let .Some(t) = got else { assert false; return }
+        assert t.dtype == DType.F32
+        let want: Vec<u64> = [3, 4]
+        assert t.shape == want
+        assert t.byte_len() == 48 && t.bytes()[0] == 1 && t.bytes()[47] == 9
+        assert sub.stats().received == 1
+    }
+}
+
+test "bulk newest wins and unread tensors are superseded" {
+    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live } {
+        let peers_b: Vec<PeerConfig> = []
+        let b_cfg = NodeConfig { robot_id: 2, control_port: 17424, bulk_port: 17425, discovery_port: 0, peers: peers_b }
+        let b = Node.new(b_cfg)?
+        let sub: TensorSubscriber = try {
+            b.subscribe_tensor("camera")?
+        } catch {
+            err => { let _ = err; b.release(); assert false; return },
+        }
+        defer sub.release()
+        let b_run = b.start()?
+        defer b_run.stop()
+        let peers_a: Vec<PeerConfig> = [PeerConfig { robot_id: 2, host: "127.0.0.1", control_port: 17424, bulk_port: 17425 }]
+        let a_cfg = NodeConfig { robot_id: 1, control_port: 17426, bulk_port: 17427, discovery_port: 0, peers: peers_a }
+        let a = Node.new(a_cfg)?
+        let pub_a: TensorPublisher = try {
+            a.advertise_tensor("camera")?
+        } catch {
+            err => { let _ = err; a.release(); assert false; return },
+        }
+        defer pub_a.release()
+        let a_run = a.start()?
+        defer a_run.stop()
+        let s1: Vec<u64> = [2, 2]
+        let t1 = Tensor.zeros(DType.F32, move s1)?
+        let b1 = t1.bytes_mut()
+        b1[0] = 1
+        pub_a.publish(move t1)?
+        let s2: Vec<u64> = [2, 2]
+        let t2 = Tensor.zeros(DType.F32, move s2)?
+        let b2 = t2.bytes_mut()
+        b2[0] = 2
+        pub_a.publish(move t2)?
+        let s3: Vec<u64> = [2, 2]
+        let t3 = Tensor.zeros(DType.F32, move s3)?
+        let b3 = t3.bytes_mut()
+        b3[0] = 3
+        pub_a.publish(move t3)?
+        std.time.sleep(std.time.millis(200))
+        let got = sub.take_latest()
+        let .Some(t) = got else { assert false; return }
+        assert t.bytes()[0] == 3
+        assert sub.stats().receiver_superseded >= 1
+    }
+}
+
+test "partially sent bulk frame is completed before offering" {
+    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live } {
+        let peers_b: Vec<PeerConfig> = []
+        let b_cfg = NodeConfig { robot_id: 2, control_port: 17428, bulk_port: 17429, discovery_port: 0, peers: peers_b }
+        let b = Node.new(b_cfg)?
+        let sub: TensorSubscriber = try {
+            b.subscribe_tensor("camera")?
+        } catch {
+            err => { let _ = err; b.release(); assert false; return },
+        }
+        defer sub.release()
+        let b_run = b.start()?
+        defer b_run.stop()
+        let shape: Vec<u64> = [2, 2]
+        let t = Tensor.zeros(DType.F32, move shape)?
+        let b4 = t.bytes_mut()
+        b4[0] = 42
+        let meta = encode_tensor_meta(t)
+        let payload = Vec.with_capacity_u8(4u64 + meta.len() + t.byte_len())
+        payload.push_u32_le(meta.len().to_u32())
+        payload.push_bytes(meta.view_of())
+        payload.push_bytes(t.bytes())
+        let h = FrameHeader {
+            kind: FrameKind.Bulk,
+            lane: Lane.Bulk,
+            sender_id: 1u64,
+            topic_id: topic_id_of("camera"),
+            schema_id: tensor_schema_id(),
+            seq: 1u64,
+            send_ts_ns: std.time.wall_ns().to_u64(),
+            payload_len: payload.view_of().len().to_u32(),
+            checksum: 0u32,
+        }
+        let frame = encode_frame(h, payload.view_of())?
+        let timeout: Option<std.os.Timespec> = .None
+        let tx = std.sys.Net.connect(std.sys.SocketAddr.localhost(17429), timeout)?
+        defer std.sys.Net.close_quiet(move tx)
+        let f = frame.view_of()
+        let _ = std.sys.Net.send(tx, f[0..52])?
+        std.time.sleep(std.time.millis(20))
+        let _ = std.sys.Net.send(tx, f[52..70])?
+        std.time.sleep(std.time.millis(20))
+        let _ = std.sys.Net.send(tx, f[70..])?
+        std.time.sleep(std.time.millis(200))
+        let got = sub.take_latest()
+        let .Some(got_t) = got else { assert false; return }
+        assert got_t.byte_len() == 16 && got_t.bytes()[0] == 42
+    }
+}
+
+test "unreachable bulk peer never blocks publish" {
+    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live } {
+        let peers_a: Vec<PeerConfig> = [PeerConfig { robot_id: 2, host: "127.0.0.1", control_port: 17498, bulk_port: 17499 }]
+        let a_cfg = NodeConfig { robot_id: 1, control_port: 0, bulk_port: 0, discovery_port: 0, peers: peers_a }
+        let a = Node.new(a_cfg)?
+        let pub_a: TensorPublisher = try {
+            a.advertise_tensor("camera")?
+        } catch {
+            err => { let _ = err; a.release(); assert false; return },
+        }
+        defer pub_a.release()
+        let a_run = a.start()?
+        defer a_run.stop()
+        let shape: Vec<u64> = [2, 2]
+        let t = Tensor.zeros(DType.F32, move shape)?
+        let t0 = monotonic_ns()
+        pub_a.publish(move t)?
+        let dt = monotonic_ns() - t0
+        assert dt < 5_000_000
+        std.time.sleep(std.time.millis(200))
+        assert pub_a.stats().sent == 0
+    }
+}
+
+test "meta encode/decode round-trips and rejects bad tags" {
+    let shape: Vec<u64> = [2, 3, 4, 5]
+    let t = Tensor.zeros(DType.I8, shape.clone())?
+    let meta = encode_tensor_meta(t)
+    let (dt, dims) = decode_tensor_meta(meta.view_of())?
+    assert dt == DType.I8 && dims == shape
+    let bad: Vec<u8> = [99, 1, 0, 0, 0, 0, 0, 0, 0, 0]
+    assert (try { let _ = decode_tensor_meta(bad.view_of())?; false } catch { TensorError.BadTag => true, _ => false })
+}
