@@ -1,0 +1,43 @@
+/// Bounded single-owner FIFO that drops the oldest queued value when full.
+namespace flesh
+
+@derive(Copy, std.Eq, std.Show)
+pub enum PushOutcome {
+    Queued,
+    DroppedOldest,
+}
+
+pub struct Staging<T> {
+    priv q: std.VecDeque<T>,
+    priv cap: u64,
+    priv dropped_count: u64,
+}
+
+pub fn Staging.new<T>(cap: u64) -> Staging<T> {
+    assert cap >= 1
+    Staging { q: std.VecDeque.with_capacity<T>(cap), cap, dropped_count: 0 }
+}
+
+pub fn Staging.push<T>(mut s: Staging<T>, move value: T) -> PushOutcome {
+    if s.q.len() >= s.cap {
+        let _ = s.q.pop_front()
+        s.dropped_count += 1
+        s.q.push_back(move value)
+        .DroppedOldest
+    } else {
+        s.q.push_back(move value)
+        .Queued
+    }
+}
+
+pub fn Staging.pop<T>(mut s: Staging<T>) -> Option<T> {
+    s.q.pop_front()
+}
+
+pub fn Staging.len<T>(s: view Staging<T>) -> u64 {
+    s.q.len()
+}
+
+pub fn Staging.dropped<T>(s: view Staging<T>) -> u64 {
+    s.dropped_count
+}

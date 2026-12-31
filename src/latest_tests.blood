@@ -1,0 +1,42 @@
+namespace flesh
+
+test "latest put replaces an unread value" {
+    let (tx, rx) = Latest.channel<u64>()
+    assert !tx.put(10)
+    assert tx.put(20)
+    assert tx.put(30)
+    assert rx.take() == .Some(30)
+    assert rx.take() == .None
+    assert !tx.put(40)
+    assert rx.take() == .Some(40)
+    tx.release()
+    rx.release()
+}
+
+test "latest take is non-blocking on an empty slot" {
+    let (tx, rx) = Latest.channel<u64>()
+    assert rx.take() == .None
+    tx.put(1)
+    assert rx.take() == .Some(1)
+    tx.release()
+    rx.release()
+}
+
+test "staging drops the oldest entry when full" {
+    let s = Staging.new<u64>(2)
+    assert s.push(1) == .Queued
+    assert s.push(2) == .Queued
+    assert s.push(3) == .DroppedOldest
+    assert s.len() == 2 && s.dropped() == 1
+    assert s.pop() == .Some(2)
+    assert s.pop() == .Some(3)
+    assert s.pop() == .None
+}
+
+test "staging of capacity one keeps only the newest" {
+    let s = Staging.new<u64>(1)
+    assert s.push(7) == .Queued
+    assert s.push(8) == .DroppedOldest
+    assert s.pop() == .Some(8)
+    assert s.len() == 0
+}

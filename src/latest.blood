@@ -1,0 +1,71 @@
+/// Single-slot latest-value mailbox with non-blocking put/take.
+namespace flesh
+
+pub struct LatestProducer<T> {
+    priv sink: std.sync.Sink<T>,
+    priv rx: std.sync.Receiver<T>,
+}
+
+pub struct LatestConsumer<T> {
+    priv chan: std.sync.Channel<T>,
+}
+
+pub fn Latest.channel<T: std.Portable>() -> (LatestProducer<T>, LatestConsumer<T>) {
+    let ch = std.sync.Channel.new<T>(1u64)
+    let sink = ch.sink()
+    let rx = ch.with_receiver(|r: std.sync.Receiver<T>| -> std.sync.Receiver<T> { r.share() })
+    (LatestProducer { sink, rx }, LatestConsumer { chan: ch })
+}
+
+pub fn LatestProducer.share<T: std.Portable>(p: LatestProducer<T>) -> LatestProducer<T> {
+    LatestProducer { sink: p.sink.share(), rx: p.rx.share() }
+}
+
+pub fn LatestProducer.release<T: std.Portable>(move p: LatestProducer<T>) {
+    let LatestProducer { sink, rx } = move p
+    std.sync.Sink.release(move sink)
+    std.sync.Receiver.release(move rx)
+}
+
+pub fn LatestConsumer.release<T: std.Portable>(move c: LatestConsumer<T>) {
+    let LatestConsumer { chan } = move c
+    std.sync.Channel.release(move chan)
+}
+
+pub fn LatestProducer.put<T: std.Portable>(p: LatestProducer<T>, move value: T) -> bool {
+    let replaced: bool = false
+    let draining: bool = true
+    while draining {
+        match p.rx.try_recv() {
+            Result.Ok(old) => {
+                let _ = old
+                replaced = true
+            }
+            Result.Err { .. } => draining = false,
+        }
+    }
+    match p.sink.try_send(move value) {
+        Result.Ok { .. } => replaced,
+        Result.Err(err) => match move err {
+            std.sync.SendError.Full { item } => {
+                match p.rx.try_recv() {
+                    Result.Ok(old) => { let _ = old }
+                    Result.Err { .. } => {}
+                }
+                let _ = LatestProducer.put(p, move item)
+                true
+            }
+            std.sync.SendError.Closed { item } => {
+                let _ = item
+                replaced
+            }
+        },
+    }
+}
+
+pub fn LatestConsumer.take<T: std.Portable>(c: LatestConsumer<T>) -> Option<T> {
+    match c.chan.try_recv() {
+        Result.Ok(v) => .Some(v),
+        Result.Err { .. } => .None,
+    }
+}
