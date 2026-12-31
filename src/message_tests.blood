@@ -1,0 +1,53 @@
+namespace flesh
+
+@derive(bind.Pack)
+pub struct Pose { pub x: f32, pub y: f32, pub seq: u64 }
+
+test "topic names and ids are validated" {
+    let ok = try {
+        let _ = check_topic_name("cmd")?
+        true
+    } catch {
+        TopicError.EmptyName => false, TopicError.NameTooLong => false, TopicError.BadNameByte => false,
+        TopicError.ClassMismatch { .. } => false, TopicError.SchemaMismatch { .. } => false,
+        TopicError.PayloadTooLarge => false, TopicError.UnknownTopic => false,
+        TopicError.LaneNotDatagram => false, TopicError.LaneNotBulk => false, TopicError.NoPeers => false,
+    }
+    assert ok
+    let long = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert (try { let _ = check_topic_name("")?; false } catch { TopicError.EmptyName => true, _ => false })
+    assert (try { let _ = check_topic_name(long)?; false } catch { TopicError.NameTooLong => true, _ => false })
+    assert (try { let _ = check_topic_name("Cmd!")?; false } catch { TopicError.BadNameByte => true, _ => false })
+    assert topic_id_of("cmd") == (schema_id("cmd") & 0xFFFF_FFFF).to_u32()
+    assert topic_id_of("cmd") != topic_id_of("camera")
+}
+
+test "Pose packs and unpacks through helpers" {
+    let m = Pose { x: 1.5, y: -2.5, seq: 9 }
+    let bytes = encode_packed(move m)
+    let got: Pose = decode_packed<Pose>(bytes.view_of())?
+    assert got.x == 1.5 && got.y == -2.5 && got.seq == 9
+    let truncated = bytes.view_of()[0..bytes.len() - 1]
+    let cut = try { let _: Pose = decode_packed<Pose>(truncated)?; false } catch { std.Malformed { .. } => true }
+    assert cut
+    let extra = bytes.clone()
+    extra.push(0)
+    let trailing = try { let _: Pose = decode_packed<Pose>(extra.view_of())?; false } catch { std.Malformed { .. } => true }
+    assert trailing
+}
+
+test "Tensor packs and unpacks through bind.Pack" {
+    let shape: Vec<u64> = [2, 2]
+    let t = Tensor.zeros(DType.F32, move shape)?
+    {
+        let b = t.bytes_mut()
+        b[0] = 1
+        b[5] = 9
+    }
+    let bytes = encode_packed(move t)
+    let got: Tensor = decode_packed<Tensor>(bytes.view_of())?
+    assert got.dtype == DType.F32
+    let want: Vec<u64> = [2, 2]
+    assert got.shape == want
+    assert got.bytes()[0] == 1 && got.bytes()[5] == 9
+}

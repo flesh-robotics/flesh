@@ -1,0 +1,44 @@
+/// `bind.Pack` serialisation for Tensor: dtype tag, rank, dims, data blob.
+namespace flesh
+
+impl bind.Pack for Tensor {
+    fn pack(x: Tensor, mut out: buf<u8>) {
+        bind.Pack.pack(x.dtype.wire_tag(), mut out)
+        bind.Pack.pack(x.shape.len().to_u8(), mut out)
+        bind.Pack.pack(x.shape, mut out)
+        let data = x.bytes().to_vec()
+        bind.Pack.pack(data, mut out)
+    }
+
+    fn unpack(bytes: [u8], mut r: bind.Reader) -> Tensor fails { std.Malformed } {
+        let tag: u8 = bind.Pack.unpack(bytes, mut r)?
+        let dtype = match DType.from_wire_tag(tag) {
+            .Some(d) => d,
+            .None => fail std.Malformed { at: 0 },
+        }
+        let rank: u8 = bind.Pack.unpack(bytes, mut r)?
+        if rank == 0 || rank.to_u64() > MAX_RANK {
+            fail std.Malformed { at: 0 }
+        }
+        let shape: Vec<u64> = bind.Pack.unpack(bytes, mut r)?
+        if shape.len() != rank.to_u64() {
+            fail std.Malformed { at: 0 }
+        }
+        let data: Vec<u8> = bind.Pack.unpack(bytes, mut r)?
+        let buf = TensorBuf.alloc(data.len())
+        let dst = buf.bytes_mut()
+        let src = data.view_of()
+        let i: u64 = 0
+        while i < src.len() {
+            dst[i] = src[i]
+            i += 1
+        }
+        try {
+            Tensor.with_buf(dtype, move shape, move buf)?
+        } catch {
+            TensorError.BadShape => fail std.Malformed { at: 0 },
+            TensorError.LengthMismatch { .. } => fail std.Malformed { at: 0 },
+            TensorError.BadTag => fail std.Malformed { at: 0 },
+        }
+    }
+}

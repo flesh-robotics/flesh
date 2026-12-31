@@ -1,0 +1,24 @@
+/// Packed message encoding helpers.
+namespace flesh
+
+pub fn encode_packed<M: bind.Pack>(move m: M) -> Vec<u8> {
+    let out = Vec.with_capacity_u8(64)
+    bind.Pack.pack(m, mut out.items)
+    out
+}
+
+pub fn encode_packed_into<M: bind.Pack>(move m: M, mut out: Vec<u8>) {
+    out.clear()
+    bind.Pack.pack(m, mut out.items)
+}
+
+pub fn decode_packed<M: bind.Pack>(bytes: [u8]) -> M fails { std.Malformed } {
+    let r = try {
+        bind.reader(bytes)?
+    } catch {
+        bind.TooLarge { .. } => fail std.Malformed { at: 0 },
+    }
+    let value: M = bind.Pack.unpack(bytes, mut r)?
+    bind.finished(bytes, r)?
+    value
+}

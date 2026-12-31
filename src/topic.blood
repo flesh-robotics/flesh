@@ -1,0 +1,42 @@
+/// Topic name rules, ids, and endpoint errors.
+namespace flesh
+
+@derive(Copy, std.Eq, std.Show)
+pub enum TopicError {
+    EmptyName,
+    NameTooLong,
+    BadNameByte,
+    ClassMismatch { local: Lane, remote: Lane },
+    SchemaMismatch { local: u64, remote: u64 },
+    PayloadTooLarge,
+    UnknownTopic,
+    LaneNotDatagram,
+    LaneNotBulk,
+    NoPeers,
+}
+
+pub fn check_topic_name(name: str) fails { TopicError } {
+    let bs = std.bytes.of_str(name)
+    let b = bs.view_of()
+    if b.len() == 0 {
+        fail TopicError.EmptyName
+    }
+    if b.len() > 64 {
+        fail TopicError.NameTooLong
+    }
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        let ok = (c >= 97u8 && c <= 122u8)
+            || (c >= 48u8 && c <= 57u8)
+            || c == 95u8 || c == 47u8 || c == 45u8
+        if !ok {
+            fail TopicError.BadNameByte
+        }
+        i += 1
+    }
+}
+
+pub fn topic_id_of(name: str) -> u32 {
+    (schema_id(name) & 0xFFFF_FFFF).to_u32()
+}
