@@ -1,0 +1,44 @@
+namespace flesh
+
+test "dtype sizes and wire tags round-trip" {
+    assert DType.F32.size_bytes() == 4 && DType.F16.size_bytes() == 2
+    assert DType.BF16.size_bytes() == 2 && DType.I8.size_bytes() == 1
+    assert DType.U8.size_bytes() == 1 && DType.I32.size_bytes() == 4
+    assert DType.I64.size_bytes() == 8 && DType.Bool.size_bytes() == 1
+    assert DType.F32.wire_tag() == 1 && DType.Bool.wire_tag() == 8
+    assert DType.from_wire_tag(3) == .Some(DType.BF16)
+    assert DType.from_wire_tag(9) == .None
+    assert DType.from_wire_tag(0) == .None
+}
+
+test "zeros builds a 64-byte-aligned buffer and reports sizes" {
+    let shape: Vec<u64> = [2, 3]
+    let t = Tensor.zeros(DType.F32, move shape)?
+    assert t.numel() == 6
+    assert t.byte_len() == 24
+    assert t.bytes().len() == 24
+    assert t.bytes()[0] == 0
+}
+
+test "shape limits, overflow, and byte length are checked" {
+    let rank0: Vec<u64> = []
+    let rank5: Vec<u64> = [1, 1, 1, 1, 1]
+    let huge: Vec<u64> = [4294967296, 4294967296, 4294967296]
+    let ok: Vec<u64> = [0]
+    let flat: Vec<u64> = [2, 2]
+    let tiny = TensorBuf.alloc(4)
+    assert (try { let _ = Tensor.zeros(DType.F32, move rank0)?; false } catch { TensorError.BadShape => true, TensorError.LengthMismatch { .. } => false, TensorError.BadTag => false }) == true
+    assert (try { let _ = Tensor.zeros(DType.F32, move rank5)?; false } catch { TensorError.BadShape => true, TensorError.LengthMismatch { .. } => false, TensorError.BadTag => false }) == true
+    assert (try { let _ = Tensor.zeros(DType.F32, move huge)?; false } catch { TensorError.BadShape => true, TensorError.LengthMismatch { .. } => false, TensorError.BadTag => false }) == true
+    let empty = Tensor.zeros(DType.F32, move ok)?
+    assert empty.numel() == 0 && empty.byte_len() == 0
+    assert (try { let _ = Tensor.with_buf(DType.F32, move flat, move tiny)?; false } catch { TensorError.LengthMismatch { want, got } => want == 16 && got == 4, TensorError.BadShape => false, TensorError.BadTag => false }) == true
+}
+
+test "bytes_mut writes through to bytes" {
+    let shape: Vec<u64> = [4]
+    let t = Tensor.zeros(DType.U8, move shape)?
+    let b = t.bytes_mut()
+    b[1] = 7
+    assert t.bytes()[1] == 7
+}

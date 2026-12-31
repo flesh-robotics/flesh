@@ -161,8 +161,9 @@ into each robot process. Peer-to-peer; no broker, no daemon.
 ### Data model
 
 - `Tensor`: dtype (V1: `f32`, `f16`, `bf16`, `i8`, `u8`, `i32`, `i64`, `bool`),
-  rank up to 4, contiguous row-major, 64-byte-aligned buffer, plus a view form
-  for borrowing. Constructors take ownership of an existing buffer without
+  rank up to 4, contiguous row-major, owning byte buffer (runtime allocator
+  alignment in V1; explicit 64-byte alignment is deferred with SIMD work),
+  plus a view form for borrowing. Constructors take ownership of an existing buffer without
   copying. Receive buffers are allocated aligned off the critical path and
   moved into the `Tensor` without a further copy; pooling them is deferred
   past V1.

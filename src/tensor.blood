@@ -1,0 +1,152 @@
+/// Tensor data type and its owning byte buffer.
+namespace flesh
+
+pub const MAX_RANK: u64 = 4
+
+@derive(Copy, std.Eq, std.Show)
+pub enum DType {
+    F32,
+    F16,
+    BF16,
+    I8,
+    U8,
+    I32,
+    I64,
+    Bool,
+}
+
+pub fn DType.size_bytes(d: DType) -> u64 {
+    match d {
+        DType.F32 => 4,
+        DType.F16 => 2,
+        DType.BF16 => 2,
+        DType.I8 => 1,
+        DType.U8 => 1,
+        DType.I32 => 4,
+        DType.I64 => 8,
+        DType.Bool => 1,
+    }
+}
+
+pub fn DType.wire_tag(d: DType) -> u8 {
+    match d {
+        DType.F32 => 1,
+        DType.F16 => 2,
+        DType.BF16 => 3,
+        DType.I8 => 4,
+        DType.U8 => 5,
+        DType.I32 => 6,
+        DType.I64 => 7,
+        DType.Bool => 8,
+    }
+}
+
+pub fn DType.from_wire_tag(tag: u8) -> Option<DType> {
+    match tag {
+        1 => .Some(DType.F32),
+        2 => .Some(DType.F16),
+        3 => .Some(DType.BF16),
+        4 => .Some(DType.I8),
+        5 => .Some(DType.U8),
+        6 => .Some(DType.I32),
+        7 => .Some(DType.I64),
+        8 => .Some(DType.Bool),
+        _ => .None,
+    }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum TensorError {
+    BadShape,
+    LengthMismatch { want: u64, got: u64 },
+    BadTag,
+}
+
+pub struct TensorBuf {
+    priv data: Vec<u8>,
+}
+
+pub fn TensorBuf.alloc(len: u64) -> TensorBuf {
+    TensorBuf { data: Vec.filled<u8>(len, 0) }
+}
+
+pub fn TensorBuf.len(b: view TensorBuf) -> u64 {
+    b.data.len()
+}
+
+pub fn TensorBuf.bytes(b: view TensorBuf) -> [u8] {
+    b.data.view_of()
+}
+
+pub fn TensorBuf.bytes_mut(mut b: TensorBuf) -> [u8] {
+    b.data.view_of_mut()
+}
+
+pub struct Tensor {
+    pub dtype: DType,
+    pub shape: Vec<u64>,
+    priv data: TensorBuf,
+}
+
+/// Element count for a validated shape, or `BadShape` when rank, size, or
+/// overflow rules reject it.
+priv fn checked_numel(shape: Vec<u64>, dtype: DType) -> u64 fails { TensorError } {
+    let dims = shape.view_of()
+    if dims.len() == 0 || dims.len() > MAX_RANK {
+        fail TensorError.BadShape
+    }
+    let n: u64 = 1
+    let i: u64 = 0
+    while i < dims.len() {
+        let d = dims[i]
+        if d > std.u64.MAX / n {
+            fail TensorError.BadShape
+        }
+        n = n * d
+        i += 1
+    }
+    let elem = dtype.size_bytes()
+    if n > std.u64.MAX / elem {
+        fail TensorError.BadShape
+    }
+    n
+}
+
+pub fn Tensor.zeros(dtype: DType, move shape: Vec<u64>) -> Tensor fails { TensorError } {
+    let n = checked_numel(shape, dtype)?
+    let data = TensorBuf.alloc(n * dtype.size_bytes())
+    Tensor { dtype, shape, data }
+}
+
+pub fn Tensor.with_buf(dtype: DType, move shape: Vec<u64>, move data: TensorBuf) -> Tensor fails { TensorError } {
+    let n = checked_numel(shape, dtype)?
+    let want = n * dtype.size_bytes()
+    let got = data.len()
+    if got != want {
+        fail TensorError.LengthMismatch { want, got }
+    }
+    Tensor { dtype, shape, data }
+}
+
+pub fn Tensor.numel(t: view Tensor) -> u64 {
+    let dims = t.shape.view_of()
+    let n: u64 = 1
+    let i: u64 = 0
+    while i < dims.len() {
+        n = n * dims[i]
+        i += 1
+    }
+    n
+}
+
+pub fn Tensor.byte_len(t: view Tensor) -> u64 {
+    t.numel() * t.dtype.size_bytes()
+}
+
+pub fn Tensor.bytes(t: view Tensor) -> [u8] {
+    t.data.bytes()
+}
+
+pub fn Tensor.bytes_mut(mut t: Tensor) -> [u8] {
+    t.data.bytes_mut()
+}
