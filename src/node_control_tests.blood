@@ -53,7 +53,7 @@ test "critical messages cross loopback and newest wins" {
 test "schema mismatch is rejected and counted" {
     provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live } {
         let peers_b: Vec<PeerConfig> = []
-        let b_cfg = NodeConfig { robot_id: 2, control_port: 17421, bulk_port: 17422, discovery_port: 0, peers: peers_b }
+        let b_cfg = NodeConfig { robot_id: 2, control_port: 17401, bulk_port: 17402, discovery_port: 0, peers: peers_b }
         let b = Node.new(b_cfg)?
         let sub: Subscriber<CmdMsg> = try {
             b.subscribe<CmdMsg>("cmd", .Critical, 0x2222)?
@@ -63,8 +63,8 @@ test "schema mismatch is rejected and counted" {
         defer sub.release()
         let b_run = b.start()?
         errdefer b_run.stop()
-        let peers_a: Vec<PeerConfig> = [PeerConfig { robot_id: 2, host: "127.0.0.1", control_port: 17421, bulk_port: 17422 }]
-        let a_cfg = NodeConfig { robot_id: 1, control_port: 17420, bulk_port: 17423, discovery_port: 0, peers: peers_a }
+        let peers_a: Vec<PeerConfig> = [PeerConfig { robot_id: 2, host: "127.0.0.1", control_port: 17401, bulk_port: 17402 }]
+        let a_cfg = NodeConfig { robot_id: 1, control_port: 17400, bulk_port: 17403, discovery_port: 0, peers: peers_a }
         let a = Node.new(a_cfg)?
         let pub_a: Publisher<CmdMsg> = try {
             a.advertise<CmdMsg>("cmd", .Critical, 0x1111)?
@@ -86,7 +86,7 @@ test "schema mismatch is rejected and counted" {
 test "lane mismatch is rejected and counted" {
     provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live } {
         let peers_b: Vec<PeerConfig> = []
-        let b_cfg = NodeConfig { robot_id: 2, control_port: 17426, bulk_port: 17427, discovery_port: 0, peers: peers_b }
+        let b_cfg = NodeConfig { robot_id: 2, control_port: 17405, bulk_port: 17406, discovery_port: 0, peers: peers_b }
         let b = Node.new(b_cfg)?
         let sub: Subscriber<CmdMsg> = try {
             b.subscribe<CmdMsg>("cmd", .Critical, 0x1111)?
@@ -96,8 +96,8 @@ test "lane mismatch is rejected and counted" {
         defer sub.release()
         let b_run = b.start()?
         errdefer b_run.stop()
-        let peers_a: Vec<PeerConfig> = [PeerConfig { robot_id: 2, host: "127.0.0.1", control_port: 17426, bulk_port: 17427 }]
-        let a_cfg = NodeConfig { robot_id: 1, control_port: 17425, bulk_port: 17428, discovery_port: 0, peers: peers_a }
+        let peers_a: Vec<PeerConfig> = [PeerConfig { robot_id: 2, host: "127.0.0.1", control_port: 17405, bulk_port: 17406 }]
+        let a_cfg = NodeConfig { robot_id: 1, control_port: 17404, bulk_port: 17407, discovery_port: 0, peers: peers_a }
         let a = Node.new(a_cfg)?
         let pub_a: Publisher<CmdMsg> = try {
             a.advertise<CmdMsg>("cmd", .BestEffort, 0x1111)?
@@ -118,7 +118,7 @@ test "lane mismatch is rejected and counted" {
 test "malformed datagrams are rejected" {
     provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live } {
         let peers_b: Vec<PeerConfig> = []
-        let b_cfg = NodeConfig { robot_id: 2, control_port: 17431, bulk_port: 17432, discovery_port: 0, peers: peers_b }
+        let b_cfg = NodeConfig { robot_id: 2, control_port: 17408, bulk_port: 17409, discovery_port: 0, peers: peers_b }
         let b = Node.new(b_cfg)?
         let sub: Subscriber<CmdMsg> = try {
             b.subscribe<CmdMsg>("cmd", .Critical, 0x1111)?
@@ -128,7 +128,7 @@ test "malformed datagrams are rejected" {
         defer sub.release()
         let b_run = b.start()?
         errdefer b_run.stop()
-        let tx = std.sys.dial_udp(std.sys.SocketAddr.localhost(17431))?
+        let tx = std.sys.dial_udp(std.sys.SocketAddr.localhost(17408))?
         errdefer std.sys.Net.close_quiet(move tx)
         let bad1: Vec<u8> = [0x46, 0x4C]
         let bad2 = Vec.filled<u8>(60, 0)
