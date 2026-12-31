@@ -1,0 +1,207 @@
+namespace flesh
+
+@derive(bind.Pack, std.Eq, Copy, std.Show)
+pub struct CmdMsg { pub seq: u64 }
+
+test "sequence gap and age arithmetic" {
+    assert seq_gap(.None, 1) == 0
+    assert seq_gap(.Some(5), 6) == 0
+    assert seq_gap(.Some(5), 8) == 2
+    assert seq_gap(.Some(5), 5) == 0
+    assert seq_gap(.Some(6), 4) == 0
+    assert age_ns(1000, 400) == 600
+    assert age_ns(300, 400) == 0
+}
+
+test "critical messages cross loopback and newest wins" {
+    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live } {
+        let peers_b: Vec<PeerConfig> = []
+        let b_cfg = NodeConfig { robot_id: 2, control_port: 17411, bulk_port: 17412, discovery_port: 0, peers: peers_b }
+        let b = Node.new(b_cfg)?
+        let sub: Subscriber<CmdMsg> = try {
+            b.subscribe<CmdMsg>("cmd", .Critical, 0x1111)?
+        } catch {
+            err => { let _ = err; b.release(); assert false; return },
+        }
+        defer sub.release()
+        let b_run = b.start()?
+        errdefer b_run.stop()
+        let peers_a: Vec<PeerConfig> = [PeerConfig { robot_id: 2, host: "127.0.0.1", control_port: 17411, bulk_port: 17412 }]
+        let a_cfg = NodeConfig { robot_id: 1, control_port: 17410, bulk_port: 17413, discovery_port: 0, peers: peers_a }
+        let a = Node.new(a_cfg)?
+        let pub_a: Publisher<CmdMsg> = try {
+            a.advertise<CmdMsg>("cmd", .Critical, 0x1111)?
+        } catch {
+            err => { let _ = err; a.release(); b_run.stop(); assert false; return },
+        }
+        let a_run = a.start()?
+        errdefer a_run.stop()
+        pub_a.publish(CmdMsg { seq: 1 })?
+        pub_a.publish(CmdMsg { seq: 2 })?
+        pub_a.publish(CmdMsg { seq: 3 })?
+        std.time.sleep(std.time.millis(200))
+        assert sub.take() == .Some(CmdMsg { seq: 3 })
+        assert sub.take() == .None
+        let st = sub.stats()
+        assert st.received == 3 && st.receiver_superseded == 2
+        assert pub_a.stats().sent == 3
+        a_run.stop()
+        b_run.stop()
+    }
+}
+
+test "schema mismatch is rejected and counted" {
+    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live } {
+        let peers_b: Vec<PeerConfig> = []
+        let b_cfg = NodeConfig { robot_id: 2, control_port: 17421, bulk_port: 17422, discovery_port: 0, peers: peers_b }
+        let b = Node.new(b_cfg)?
+        let sub: Subscriber<CmdMsg> = try {
+            b.subscribe<CmdMsg>("cmd", .Critical, 0x2222)?
+        } catch {
+            err => { let _ = err; b.release(); assert false; return },
+        }
+        defer sub.release()
+        let b_run = b.start()?
+        errdefer b_run.stop()
+        let peers_a: Vec<PeerConfig> = [PeerConfig { robot_id: 2, host: "127.0.0.1", control_port: 17421, bulk_port: 17422 }]
+        let a_cfg = NodeConfig { robot_id: 1, control_port: 17420, bulk_port: 17423, discovery_port: 0, peers: peers_a }
+        let a = Node.new(a_cfg)?
+        let pub_a: Publisher<CmdMsg> = try {
+            a.advertise<CmdMsg>("cmd", .Critical, 0x1111)?
+        } catch {
+            err => { let _ = err; a.release(); b_run.stop(); assert false; return },
+        }
+        let a_run = a.start()?
+        errdefer a_run.stop()
+        pub_a.publish(CmdMsg { seq: 1 })?
+        pub_a.publish(CmdMsg { seq: 2 })?
+        std.time.sleep(std.time.millis(200))
+        assert sub.take() == .None
+        assert sub.stats().rejected == 2
+        a_run.stop()
+        b_run.stop()
+    }
+}
+
+test "lane mismatch is rejected and counted" {
+    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live } {
+        let peers_b: Vec<PeerConfig> = []
+        let b_cfg = NodeConfig { robot_id: 2, control_port: 17426, bulk_port: 17427, discovery_port: 0, peers: peers_b }
+        let b = Node.new(b_cfg)?
+        let sub: Subscriber<CmdMsg> = try {
+            b.subscribe<CmdMsg>("cmd", .Critical, 0x1111)?
+        } catch {
+            err => { let _ = err; b.release(); assert false; return },
+        }
+        defer sub.release()
+        let b_run = b.start()?
+        errdefer b_run.stop()
+        let peers_a: Vec<PeerConfig> = [PeerConfig { robot_id: 2, host: "127.0.0.1", control_port: 17426, bulk_port: 17427 }]
+        let a_cfg = NodeConfig { robot_id: 1, control_port: 17425, bulk_port: 17428, discovery_port: 0, peers: peers_a }
+        let a = Node.new(a_cfg)?
+        let pub_a: Publisher<CmdMsg> = try {
+            a.advertise<CmdMsg>("cmd", .BestEffort, 0x1111)?
+        } catch {
+            err => { let _ = err; a.release(); b_run.stop(); assert false; return },
+        }
+        let a_run = a.start()?
+        errdefer a_run.stop()
+        pub_a.publish(CmdMsg { seq: 1 })?
+        std.time.sleep(std.time.millis(200))
+        assert sub.take() == .None
+        assert sub.stats().rejected == 1
+        a_run.stop()
+        b_run.stop()
+    }
+}
+
+test "malformed datagrams are rejected" {
+    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live } {
+        let peers_b: Vec<PeerConfig> = []
+        let b_cfg = NodeConfig { robot_id: 2, control_port: 17431, bulk_port: 17432, discovery_port: 0, peers: peers_b }
+        let b = Node.new(b_cfg)?
+        let sub: Subscriber<CmdMsg> = try {
+            b.subscribe<CmdMsg>("cmd", .Critical, 0x1111)?
+        } catch {
+            err => { let _ = err; b.release(); assert false; return },
+        }
+        defer sub.release()
+        let b_run = b.start()?
+        errdefer b_run.stop()
+        let tx = std.sys.dial_udp(std.sys.SocketAddr.localhost(17431))?
+        errdefer std.sys.Net.close_quiet(move tx)
+        let bad1: Vec<u8> = [0x46, 0x4C]
+        let bad2 = Vec.filled<u8>(60, 0)
+        let _ = std.sys.Net.send(tx, bad1.view_of())?
+        let _ = std.sys.Net.send(tx, bad2.view_of())?
+        std.time.sleep(std.time.millis(200))
+        assert sub.take() == .None
+        assert sub.stats().rejected == 2
+        std.sys.Net.close_quiet(move tx)
+        b_run.stop()
+    }
+}
+
+test "publish without peers fails NoPeers" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let no_peers: Vec<PeerConfig> = []
+        let cfg = NodeConfig { robot_id: 1, control_port: 17415, bulk_port: 17416, discovery_port: 0, peers: no_peers }
+        let a = Node.new(cfg)?
+        errdefer a.release()
+        let pub_a: Publisher<CmdMsg> = try {
+            a.advertise<CmdMsg>("cmd", .Critical, 0x1111)?
+        } catch {
+            err => { let _ = err; a.release(); assert false; return },
+        }
+        let refused = try {
+            pub_a.publish(CmdMsg { seq: 1 })?
+            false
+        } catch {
+            PublishError.NoPeers => true,
+            PublishError.TooLarge => false,
+            PublishError.LaneNotDatagram => false,
+            PublishError.SendFailed => false,
+        }
+        assert refused
+        a.release()
+    }
+}
+
+test "local class and schema mismatches are rejected" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let no_peers: Vec<PeerConfig> = []
+        let cfg = NodeConfig { robot_id: 1, control_port: 17417, bulk_port: 17418, discovery_port: 0, peers: no_peers }
+        let a = Node.new(cfg)?
+        errdefer a.release()
+        let pub_a: Publisher<CmdMsg> = try {
+            a.advertise<CmdMsg>("cmd", .Critical, 0x1111)?
+        } catch {
+            err => { let _ = err; a.release(); assert false; return },
+        }
+        let _ = pub_a
+        let class_bad = try {
+            let _ = a.advertise<CmdMsg>("cmd", .BestEffort, 0x1111)?
+            false
+        } catch {
+            TopicError.ClassMismatch { local, remote } => local == .BestEffort && remote == .Critical,
+            TopicError.EmptyName => false, TopicError.NameTooLong => false, TopicError.BadNameByte => false,
+            TopicError.SchemaMismatch { .. } => false, TopicError.PayloadTooLarge => false,
+            TopicError.UnknownTopic => false, TopicError.LaneNotDatagram => false,
+            TopicError.LaneNotBulk => false, TopicError.NoPeers => false,
+        }
+        assert class_bad
+        let schema_bad = try {
+            let s = a.subscribe<CmdMsg>("cmd", .Critical, 0x2222)?
+            s.release()
+            false
+        } catch {
+            TopicError.SchemaMismatch { local, remote } => local == 0x2222 && remote == 0x1111,
+            TopicError.EmptyName => false, TopicError.NameTooLong => false, TopicError.BadNameByte => false,
+            TopicError.ClassMismatch { .. } => false, TopicError.PayloadTooLarge => false,
+            TopicError.UnknownTopic => false, TopicError.LaneNotDatagram => false,
+            TopicError.LaneNotBulk => false, TopicError.NoPeers => false,
+        }
+        assert schema_bad
+        a.release()
+    }
+}

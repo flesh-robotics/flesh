@@ -1,0 +1,157 @@
+/// UDP control plane: datagram receive loop, routing, gaps, staleness.
+namespace flesh
+
+pub struct RawDatagram {
+    pub seq: u64,
+    pub send_ts_ns: u64,
+    pub recv_wall_ns: u64,
+    pub payload: Vec<u8>,
+}
+
+pub struct SubRoute {
+    pub topic_id: u32,
+    pub lane: Lane,
+    pub schema_id: u64,
+    /// 0 means no previous sequence seen (publisher sequences start at 1).
+    pub prev_seq: std.sync.Atomic<u64>,
+    pub stats: Shared<TopicStats>,
+    pub tx: LatestProducer<RawDatagram>,
+}
+
+pub struct RecvArgs {
+    pub fd: std.os.Fd,
+    pub routes: Vec<SubRoute>,
+    pub stop: Shared<std.sync.Atomic<u32>>,
+}
+
+pub fn seq_gap(prev_seq: Option<u64>, seq: u64) -> u64 {
+    match prev_seq {
+        .Some(prev) => {
+            if seq > prev {
+                let want = std.u64.saturating_add(prev, 1u64)
+                if seq > want {
+                    seq - want
+                } else {
+                    0
+                }
+            } else {
+                0
+            }
+        }
+        .None => 0,
+    }
+}
+
+pub fn age_ns(now_ns: u64, send_ts_ns: u64) -> u64 {
+    if now_ns > send_ts_ns {
+        now_ns - send_ts_ns
+    } else {
+        0
+    }
+}
+
+priv fn stop_requested(stop: Shared<std.sync.Atomic<u32>>) -> bool {
+    let v = stop.with(|a: std.sync.Atomic<u32>| -> u32 { a.load(std.sync.Ordering.Acquire) })
+    v != 0
+}
+
+priv fn recv_one(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> u64 needs { std.sys.Net } {
+    try {
+        let info = std.sys.Net.recv_from(fd, mut buf, 2048)?
+        info.len
+    } catch {
+        _ => 0u64,
+    }
+}
+
+pub fn cleanup_recv_args(move args: RecvArgs) needs { std.sys.Net } {
+    let RecvArgs { fd, routes, stop } = move args
+    std.sys.Net.close_quiet(move fd)
+    Vec.drain_with<SubRoute>(move routes, |move r: SubRoute| {
+        let SubRoute { tx, stats, .. } = move r
+        LatestProducer.release(move tx)
+        Shared.release(move stats)
+    })
+    Shared.release(move stop)
+}
+
+pub fn recv_loop(move args: RecvArgs) needs { std.sys.Net, std.sys.Clock } {
+    let RecvArgs { fd, routes, stop } = move args
+    let buf = std.bytes.Bytes.with_capacity(2048)
+    let running: bool = true
+    while running {
+        if stop_requested(stop) {
+            running = false
+        } else {
+            buf.clear()
+            let n = recv_one(fd, mut buf)
+            if n > 0 {
+                let frame = buf.view_of()
+                handle_datagram(frame[0..n], routes)
+            } else {
+                std.time.sleep(std.time.nanos(1_000_000))
+            }
+        }
+    }
+    cleanup_recv_args(RecvArgs { fd, routes, stop })
+}
+
+priv fn route_add(route: Shared<TopicStats>, f: u64) {
+    if f == 0 {
+        let _ = route.with(|s: TopicStats| -> u64 { s.add_received(); 0u64 })
+    } else if f == 1 {
+        let _ = route.with(|s: TopicStats| -> u64 { s.add_rejected(); 0u64 })
+    } else if f == 2 {
+        let _ = route.with(|s: TopicStats| -> u64 { s.add_receiver_superseded(); 0u64 })
+    }
+}
+
+pub fn handle_datagram(frame: [u8], routes: Vec<SubRoute>) needs { std.sys.Clock } {
+    let decoded: Option<(FrameHeader, Vec<u8>)> = try {
+        let (h, body) = decode_frame(frame)?
+        .Some((h, body))
+    } catch {
+        _ => .None,
+    }
+    let view = routes.view_of()
+    match decoded {
+        .Some((h, body)) => {
+            let wall = std.time.wall_ns().to_u64()
+            let now = monotonic_ns()
+            let i: u64 = 0
+            while i < view.len() {
+                if view[i].topic_id == h.topic_id {
+                    if h.schema_id != view[i].schema_id || h.lane != view[i].lane {
+                        route_add(view[i].stats, 1u64)
+                    } else {
+                        let prev = view[i].prev_seq.load(std.sync.Ordering.Acquire)
+                        if prev == 0u64 {
+                            view[i].prev_seq.store(h.seq, std.sync.Ordering.Release)
+                        } else if h.seq > prev {
+                            let gap = seq_gap(.Some(prev), h.seq)
+                            if gap > 0 {
+                                let _ = view[i].stats.with(|s: TopicStats| -> u64 { s.add_udp_gaps(gap); 0u64 })
+                            }
+                            view[i].prev_seq.store(h.seq, std.sync.Ordering.Release)
+                        }
+                        let age = age_ns(now, h.send_ts_ns)
+                        let _ = view[i].stats.with(|s: TopicStats| -> u64 { s.note_staleness(age); s.add_received(); 0u64 })
+                        let raw = RawDatagram { seq: h.seq, send_ts_ns: h.send_ts_ns, recv_wall_ns: wall, payload: body.clone() }
+                        let replaced = view[i].tx.put(move raw)
+                        if replaced {
+                            route_add(view[i].stats, 2u64)
+                        }
+                    }
+                }
+                i += 1
+            }
+        }
+        .None => {
+            let i: u64 = 0
+            while i < view.len() {
+                route_add(view[i].stats, 1u64)
+                i += 1
+            }
+        }
+    }
+}

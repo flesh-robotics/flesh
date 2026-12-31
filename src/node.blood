@@ -1,0 +1,324 @@
+/// Node: typed endpoints over the UDP control plane.
+namespace flesh
+
+pub struct PeerConfig {
+    pub robot_id: u64,
+    pub host: str,
+    pub control_port: u16,
+    pub bulk_port: u16,
+}
+
+pub struct NodeConfig {
+    pub robot_id: u64,
+    pub control_port: u16,
+    pub bulk_port: u16,
+    pub discovery_port: u16,
+    pub peers: Vec<PeerConfig>,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum PublishError {
+    TooLarge,
+    NoPeers,
+    LaneNotDatagram,
+    SendFailed,
+}
+
+pub struct MessageEnvelope<M> {
+    pub message: M,
+    pub seq: u64,
+    pub send_ts_ns: u64,
+    pub recv_wall_ns: u64,
+}
+
+@derive(Copy)
+struct TopicDef {
+    topic_id: u32,
+    lane: Lane,
+    schema_id: u64,
+}
+
+pub struct Publisher<M> {
+    priv dests: Vec<std.sys.SocketAddr>,
+    priv lane: Lane,
+    priv sender_id: u64,
+    priv topic_id: u32,
+    priv schema_id: u64,
+    priv seq: u64,
+    priv sent: u64,
+    priv payload: Vec<u8>,
+    priv frame: std.bytes.Bytes,
+    priv _phantom: Option<M>,
+}
+
+pub struct Subscriber<M> {
+    priv consumer: LatestConsumer<RawDatagram>,
+    priv stats: Shared<TopicStats>,
+    priv _phantom: Option<M>,
+}
+
+pub struct Node {
+    priv config: NodeConfig,
+    priv fd: std.os.Fd,
+    priv entries: Vec<TopicDef>,
+    priv routes: Vec<SubRoute>,
+}
+
+pub struct RunningNode {
+    priv handle: std.sys.Thread<()>,
+    priv stop: Shared<std.sync.Atomic<u32>>,
+}
+
+priv fn bind_control(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.bind_udp(std.sys.SocketAddr.unspecified(port))?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    fd
+}
+
+priv fn peer_dests(peers: Vec<PeerConfig>) -> Vec<std.sys.SocketAddr> {
+    let out = Vec.new<std.sys.SocketAddr>()
+    let view = peers.view_of()
+    let i: u64 = 0
+    while i < view.len() {
+        let host = view[i].host.clone()
+        let parsed: Option<std.sys.SocketAddr> = try {
+            .Some(std.sys.SocketAddr.parse_ip(host, view[i].control_port)?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+        match parsed {
+            .Some(a) => out.push(a),
+            .None => {}
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn note_topic(mut n: Node, name: str, lane: Lane, schema_id: u64) -> u32 fails { TopicError } {
+    check_topic_name(name)?
+    let tid = topic_id_of(name)
+    let view = n.entries.view_of()
+    let i: u64 = 0
+    while i < view.len() {
+        if view[i].topic_id == tid {
+            if view[i].lane != lane {
+                fail TopicError.ClassMismatch { local: lane, remote: view[i].lane }
+            }
+            if view[i].schema_id != schema_id {
+                fail TopicError.SchemaMismatch { local: schema_id, remote: view[i].schema_id }
+            }
+            return tid
+        }
+        i += 1
+    }
+    n.entries.push(TopicDef { topic_id: tid, lane, schema_id })
+    tid
+}
+
+pub fn Node.new(config: NodeConfig) -> Node needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = bind_control(config.control_port)?
+    let cfg = NodeConfig {
+        robot_id: config.robot_id,
+        control_port: config.control_port,
+        bulk_port: config.bulk_port,
+        discovery_port: config.discovery_port,
+        peers: config.peers.clone(),
+    }
+    Node { config: cfg, fd, entries: Vec.new<TopicDef>(), routes: Vec.new<SubRoute>() }
+}
+
+pub fn Node.advertise<M: bind.Pack>(mut n: Node, name: str, lane: Lane, schema_id: u64) -> Publisher<M> fails { TopicError } {
+    if !lane.control() {
+        fail TopicError.LaneNotDatagram
+    }
+    let tid = note_topic(mut n, name, lane, schema_id)?
+    let dests = peer_dests(n.config.peers)
+    let p: Publisher<M> = Publisher {
+        dests,
+        lane,
+        sender_id: n.config.robot_id,
+        topic_id: tid,
+        schema_id,
+        seq: 1u64,
+        sent: 0u64,
+        payload: Vec.with_capacity_u8(MAX_CONTROL_PAYLOAD),
+        frame: std.bytes.Bytes.with_capacity(1100u64),
+        _phantom: .None,
+    }
+    p
+}
+
+pub fn Node.subscribe<M: bind.Pack>(mut n: Node, name: str, lane: Lane, schema_id: u64) -> Subscriber<M> fails { TopicError } {
+    if !lane.control() {
+        fail TopicError.LaneNotDatagram
+    }
+    let tid = note_topic(mut n, name, lane, schema_id)?
+    let (tx, rx) = Latest.channel<RawDatagram>()
+    let stats = Shared.new<TopicStats>(TopicStats.new())
+    n.routes.push(SubRoute {
+        topic_id: tid,
+        lane,
+        schema_id,
+        prev_seq: std.sync.Atomic.new<u64>(0u64),
+        stats: Shared.share(stats),
+        tx,
+    })
+    let s: Subscriber<M> = Subscriber { consumer: rx, stats, _phantom: .None }
+    s
+}
+
+pub fn Node.release(move n: Node) needs { std.sys.Net } {
+    let Node { fd, routes, .. } = move n
+    std.sys.Net.close_quiet(move fd)
+    Vec.drain_with<SubRoute>(move routes, |move r: SubRoute| {
+        let SubRoute { tx, stats, .. } = move r
+        LatestProducer.release(move tx)
+        Shared.release(move stats)
+    })
+}
+
+priv fn cleanup_spawn_args(move args: RecvArgs) needs { std.sys.Net } {
+    cleanup_recv_args(move args)
+}
+
+priv fn spawn_recv(move args: RecvArgs) -> std.sys.Thread<()> needs { std.sys.Threads, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    match std.sys.Thread.spawn(move args, { move a => recv_loop(move a) }) {
+        Result.Ok(t) => t,
+        Result.Err(err) => {
+            let std.sys.Thread.SpawnError { arg, error } = move err
+            cleanup_spawn_args(move arg)
+            fail error
+        },
+    }
+}
+
+pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Threads, std.sys.Clock } fails { std.sys.IoError } {
+    let Node { fd, routes, .. } = move n
+    let stop = std.sync.Shared.new_atomic<u32>(0u32)
+    errdefer std.sync.Shared.release_atomic(move stop)
+    let args = RecvArgs { fd, routes, stop: std.sync.Shared.share(stop) }
+    let handle = spawn_recv(move args)?
+    RunningNode { handle, stop }
+}
+
+pub fn RunningNode.stop(move r: RunningNode) {
+    let RunningNode { handle, stop } = move r
+    let _ = stop.with(|a: std.sync.Atomic<u32>| -> u32 { a.store(1u32, std.sync.Ordering.Release); 0u32 })
+    let _ = std.sys.Thread.join(move handle)
+    std.sync.Shared.release_atomic(move stop)
+}
+
+priv fn frame_error(e: FrameError) -> PublishError {
+    match e {
+        FrameError.TooLarge => PublishError.TooLarge,
+        FrameError.TooShort => PublishError.TooLarge,
+        FrameError.BadMagic => PublishError.TooLarge,
+        FrameError.BadVersion => PublishError.TooLarge,
+        FrameError.BadKind => PublishError.TooLarge,
+        FrameError.BadClass => PublishError.TooLarge,
+        FrameError.ChecksumMismatch => PublishError.TooLarge,
+        FrameError.LengthMismatch => PublishError.TooLarge,
+    }
+}
+
+pub fn Publisher.publish<M: bind.Pack>(mut p: Publisher<M>, move message: M) needs { std.sys.Net, std.sys.Clock } fails { PublishError } {
+    if p.dests.len() == 0 {
+        fail PublishError.NoPeers
+    }
+    encode_packed_into(move message, mut p.payload)
+    let plen = p.payload.view_of().len()
+    if plen > MAX_CONTROL_PAYLOAD {
+        fail PublishError.TooLarge
+    }
+    let h = FrameHeader {
+        kind: FrameKind.Control,
+        lane: p.lane,
+        sender_id: p.sender_id,
+        topic_id: p.topic_id,
+        schema_id: p.schema_id,
+        seq: p.seq,
+        send_ts_ns: std.time.wall_ns().to_u64(),
+        payload_len: plen.to_u32(),
+        checksum: 0,
+    }
+    try {
+        encode_frame_into(mut p.frame, h, p.payload.view_of())?
+    } catch {
+        err => fail frame_error(err),
+    }
+    p.seq += 1
+    let fd = try {
+        bind_control(0u16)?
+    } catch {
+        _ => fail PublishError.SendFailed,
+    }
+    errdefer std.sys.Net.close_quiet(move fd)
+    let dests = p.dests.view_of()
+    let i: u64 = 0
+    while i < dests.len() {
+        let bytes = p.frame.view_of()
+        let sent = try {
+            std.sys.Net.send_to(fd, dests[i], bytes)?
+        } catch {
+            _ => fail PublishError.SendFailed,
+        }
+        let _ = sent
+        p.sent += 1
+        i += 1
+    }
+    std.sys.Net.close_quiet(move fd)
+}
+
+pub fn Publisher.stats<M>(p: Publisher<M>) -> StatsSnapshot {
+    StatsSnapshot {
+        sent: p.sent,
+        received: 0,
+        udp_gaps: 0,
+        sender_dropped: 0,
+        receiver_superseded: 0,
+        rejected: 0,
+        max_staleness_ns: 0,
+        deadline_misses: 0,
+        worst_late_ns: 0,
+    }
+}
+
+pub fn Subscriber.take_envelope<M: bind.Pack>(s: Subscriber<M>) -> Option<MessageEnvelope<M>> {
+    match s.consumer.take() {
+        .Some(r) => {
+            let decoded: Option<M> = try {
+                let m: M = decode_packed<M>(r.payload.view_of())?
+                .Some(m)
+            } catch {
+                std.Malformed { .. } => {
+                    let _ = s.stats.with(|st: TopicStats| -> u64 { st.add_rejected(); 0u64 })
+                    .None
+                }
+            }
+            match decoded {
+                .Some(message) => .Some(MessageEnvelope { message, seq: r.seq, send_ts_ns: r.send_ts_ns, recv_wall_ns: r.recv_wall_ns }),
+                .None => .None,
+            }
+        }
+        .None => .None,
+    }
+}
+
+pub fn Subscriber.take<M: bind.Pack>(s: Subscriber<M>) -> Option<M> {
+    match s.take_envelope() {
+        .Some(env) => .Some(env.message),
+        .None => .None,
+    }
+}
+
+pub fn Subscriber.stats<M>(s: Subscriber<M>) -> StatsSnapshot {
+    s.stats.with(|st: TopicStats| -> StatsSnapshot { st.snapshot() })
+}
+
+pub fn Subscriber.release<M>(move s: Subscriber<M>) {
+    let Subscriber { consumer, stats, .. } = move s
+    LatestConsumer.release(move consumer)
+    Shared.release(move stats)
+}

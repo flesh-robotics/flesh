@@ -40,31 +40,31 @@ pub fn TopicStats.new() -> TopicStats {
     }
 }
 
-pub fn TopicStats.add_sent(mut s: TopicStats) {
+pub fn TopicStats.add_sent(s: TopicStats) {
     let _ = s.sent.fetch_add(1u64, std.sync.Ordering.Relaxed)
 }
 
-pub fn TopicStats.add_received(mut s: TopicStats) {
+pub fn TopicStats.add_received(s: TopicStats) {
     let _ = s.received.fetch_add(1u64, std.sync.Ordering.Relaxed)
 }
 
-pub fn TopicStats.add_udp_gaps(mut s: TopicStats, n: u64) {
+pub fn TopicStats.add_udp_gaps(s: TopicStats, n: u64) {
     let _ = s.udp_gaps.fetch_add(n, std.sync.Ordering.Relaxed)
 }
 
-pub fn TopicStats.add_sender_dropped(mut s: TopicStats) {
+pub fn TopicStats.add_sender_dropped(s: TopicStats) {
     let _ = s.sender_dropped.fetch_add(1u64, std.sync.Ordering.Relaxed)
 }
 
-pub fn TopicStats.add_receiver_superseded(mut s: TopicStats) {
+pub fn TopicStats.add_receiver_superseded(s: TopicStats) {
     let _ = s.receiver_superseded.fetch_add(1u64, std.sync.Ordering.Relaxed)
 }
 
-pub fn TopicStats.add_rejected(mut s: TopicStats) {
+pub fn TopicStats.add_rejected(s: TopicStats) {
     let _ = s.rejected.fetch_add(1u64, std.sync.Ordering.Relaxed)
 }
 
-pub fn TopicStats.note_staleness(mut s: TopicStats, ns: u64) {
+pub fn TopicStats.note_staleness(s: TopicStats, ns: u64) {
     let cur = s.max_staleness_ns.load(std.sync.Ordering.Relaxed)
     let updating: bool = true
     while updating {
@@ -81,7 +81,7 @@ pub fn TopicStats.note_staleness(mut s: TopicStats, ns: u64) {
     }
 }
 
-pub fn TopicStats.note_miss(mut s: TopicStats, late_ns: u64) {
+pub fn TopicStats.note_miss(s: TopicStats, late_ns: u64) {
     let _ = s.deadline_misses.fetch_add(1u64, std.sync.Ordering.Relaxed)
     let cur = s.worst_late_ns.load(std.sync.Ordering.Relaxed)
     let updating: bool = true
