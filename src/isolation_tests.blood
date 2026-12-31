@@ -1,0 +1,56 @@
+namespace flesh
+
+struct CritArgs {
+    clock: PeriodicClock,
+    tracker: DeadlineTracker,
+    cycles: u64,
+}
+
+priv fn hog_body(limit_ns: u64) -> u64 needs { std.sys.Clock } {
+    let start = monotonic_ns()
+    let i: u64 = 0
+    while monotonic_ns() - start < limit_ns {
+        i += 1
+        let _ = std.u64.black_box(i)
+    }
+    i
+}
+
+priv fn critical_body(mut args: CritArgs) -> (u64, u64) needs { std.sys.Clock } {
+    let n: u64 = 0
+    for cycle in 0..args.cycles {
+        let rem = args.clock.remaining_ns(cycle, monotonic_ns())
+        std.time.sleep(std.time.nanos(rem))
+        let acc: u64 = 0
+        for k in 0..1000 { acc += k }
+        let _ = std.u64.black_box(acc)
+        args.tracker.record(cycle, monotonic_ns())
+        n += 1
+    }
+    (n, args.tracker.misses())
+}
+
+test "dedicated critical thread holds 10ms/5ms deadline beside CPU hogs" {
+    provide { std.sys.Threads.Live, std.sys.Clock.Live } {
+        let hog1 = match std.sys.Thread.spawn(600_000_000, { move lim => hog_body(lim) }) {
+            Result.Ok(t) => t,
+            Result.Err(err) => { let _ = err; assert false; return }
+        }
+        let hog2 = match std.sys.Thread.spawn(600_000_000, { move lim => hog_body(lim) }) {
+            Result.Ok(t) => t,
+            Result.Err(err) => { let _ = err; assert false; return }
+        }
+        let clock = PeriodicClock.start(10_000_000, 5_000_000)
+        let tracker = DeadlineTracker.new(10_000_000, 5_000_000, clock.t0_ns)
+        let args = CritArgs { clock, tracker, cycles: 30 }
+        let crit = match std.sys.Thread.spawn(args, { move a => critical_body(mut a) }) {
+            Result.Ok(t) => t,
+            Result.Err(err) => { let _ = err; assert false; return }
+        }
+        let (cycles, misses) = std.sys.Thread.join(move crit)
+        let _h1 = std.sys.Thread.join(move hog1)
+        let _h2 = std.sys.Thread.join(move hog2)
+        assert cycles == 30
+        assert misses == 0
+    }
+}

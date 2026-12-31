@@ -1,0 +1,32 @@
+namespace flesh
+
+test "periodic clock computes due, remaining, and deadline" {
+    let c = PeriodicClock.at(100, 50, 1000)
+    assert c.due_ns(0) == 1000 && c.due_ns(3) == 1300
+    assert c.remaining_ns(3, 1250) == 50
+    assert c.remaining_ns(3, 1300) == 0
+    assert c.remaining_ns(3, 1400) == 0
+    assert c.deadline_at(3) == 1350
+    let d = DeadlineTracker.new(c.period_ns, c.deadline_ns, c.t0_ns)
+    assert d.deadline_at(3) == c.deadline_at(3)
+}
+
+test "periodic clock saturates at the top of u64" {
+    let c = PeriodicClock.at(18446744073709551615, 10, 1000)
+    assert c.due_ns(2) == 18446744073709551615
+    assert c.deadline_at(2) == 18446744073709551615
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hot_math() -> bool {
+    let c = PeriodicClock.at(10_000_000, 5_000_000, 0)
+    let d = DeadlineTracker.new(10_000_000, 5_000_000, 0)
+    let due = c.due_ns(3)
+    let rem = c.remaining_ns(3, due - 1)
+    let miss = d.record(3, c.deadline_at(3) + 1)
+    rem == 1 && miss && d.misses() == 1 && d.worst_late_ns() == 1
+}
+
+test "deadline and periodic math allocate nothing" {
+    assert hot_math()
+}

@@ -1,0 +1,37 @@
+/// Process-wide monotonic time and periodic cycle arithmetic.
+namespace flesh
+
+pub fn monotonic_ns() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now()
+}
+
+pub struct PeriodicClock {
+    pub period_ns: u64,
+    pub deadline_ns: u64,
+    pub t0_ns: u64,
+}
+
+pub fn PeriodicClock.at(period_ns: u64, deadline_ns: u64, t0_ns: u64) -> PeriodicClock {
+    PeriodicClock { period_ns, deadline_ns, t0_ns }
+}
+
+pub fn PeriodicClock.start(period_ns: u64, deadline_ns: u64) -> PeriodicClock needs { std.sys.Clock } {
+    PeriodicClock.at(period_ns, deadline_ns, monotonic_ns())
+}
+
+pub fn PeriodicClock.due_ns(c: view PeriodicClock, cycle: u64) -> u64 {
+    std.u64.saturating_add(c.t0_ns, std.u64.saturating_mul(cycle, c.period_ns))
+}
+
+pub fn PeriodicClock.remaining_ns(c: view PeriodicClock, cycle: u64, now_ns: u64) -> u64 {
+    let due = c.due_ns(cycle)
+    if now_ns >= due {
+        0
+    } else {
+        due - now_ns
+    }
+}
+
+pub fn PeriodicClock.deadline_at(c: view PeriodicClock, cycle: u64) -> u64 {
+    std.u64.saturating_add(c.due_ns(cycle), c.deadline_ns)
+}
