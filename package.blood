@@ -1,0 +1,6 @@
+/// Flesh middleware: Blood-native, real-time, AI-aware robotics middleware.
+Package {
+    name: "flesh"
+    src: "src"
+    caps: [.Clock, .Net, .Scheduler]
+}

@@ -1,0 +1,5 @@
+namespace flesh
+
+test "flesh reports its version" {
+    assert flesh.VERSION == "0.0.1"
+}
