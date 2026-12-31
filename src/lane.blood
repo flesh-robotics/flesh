@@ -1,0 +1,34 @@
+/// Endpoint classes and the transport plane each uses.
+namespace flesh
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Lane {
+    Critical,
+    BestEffort,
+    Bulk,
+}
+
+pub fn Lane.wire_tag(l: Lane) -> u8 {
+    match l {
+        Lane.Critical => 1,
+        Lane.BestEffort => 2,
+        Lane.Bulk => 3,
+    }
+}
+
+pub fn Lane.from_wire_tag(tag: u8) -> Option<Lane> {
+    match tag {
+        1 => .Some(Lane.Critical),
+        2 => .Some(Lane.BestEffort),
+        3 => .Some(Lane.Bulk),
+        _ => .None,
+    }
+}
+
+pub fn Lane.control(l: Lane) -> bool {
+    match l {
+        Lane.Critical => true,
+        Lane.BestEffort => true,
+        Lane.Bulk => false,
+    }
+}

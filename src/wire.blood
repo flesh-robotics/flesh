@@ -1,0 +1,214 @@
+/// Flesh wire frames: 52-byte little-endian header, CRC32 IEEE checksum, and
+/// control/bulk frame rules.
+namespace flesh
+
+pub const MAGIC: [u8] = [0x46, 0x4C, 0x53, 0x48]
+pub const WIRE_VERSION: u8 = 1
+pub const HEADER_BYTES: u64 = 52
+pub const MAX_CONTROL_PAYLOAD: u64 = 1024
+pub const MAX_BULK_PAYLOAD: u64 = 16_777_216
+
+@derive(Copy, std.Eq, std.Show)
+pub enum FrameKind {
+    Control,
+    Bulk,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct FrameHeader {
+    pub kind: FrameKind,
+    pub lane: Lane,
+    pub sender_id: u64,
+    pub topic_id: u32,
+    pub schema_id: u64,
+    pub seq: u64,
+    pub send_ts_ns: u64,
+    pub payload_len: u32,
+    pub checksum: u32,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum FrameError {
+    TooShort,
+    BadMagic,
+    BadVersion,
+    BadKind,
+    BadClass,
+    TooLarge,
+    ChecksumMismatch,
+    LengthMismatch,
+}
+
+pub fn checksum32_start() -> u32 {
+    0xFFFFFFFF
+}
+
+pub fn checksum32_update(acc: u32, data: [u8]) -> u32 {
+    let crc = acc
+    let i: u64 = 0
+    while i < data.len() {
+        crc = crc ^ data[i].to_u32()
+        let k: u32 = 0
+        while k < 8 {
+            let mask: u32 = if (crc & 1) == 1 { 0xFFFFFFFF } else { 0 }
+            crc = (crc >> 1) ^ (0xEDB88320 & mask)
+            k += 1
+        }
+        i += 1
+    }
+    crc
+}
+
+pub fn checksum32_finish(acc: u32) -> u32 {
+    acc ^ 0xFFFFFFFF
+}
+
+pub fn checksum32(data: [u8]) -> u32 {
+    checksum32_finish(checksum32_update(checksum32_start(), data))
+}
+
+priv fn kind_tag(k: FrameKind) -> u8 {
+    match k {
+        FrameKind.Control => 1,
+        FrameKind.Bulk => 2,
+    }
+}
+
+priv fn validate_header(h: FrameHeader, payload: [u8]) -> () fails { FrameError } {
+    if payload.len() != h.payload_len.to_u64() {
+        fail FrameError.LengthMismatch
+    }
+    match h.kind {
+        FrameKind.Control => {
+            if !h.lane.control() {
+                fail FrameError.BadClass
+            }
+            if h.payload_len.to_u64() > MAX_CONTROL_PAYLOAD {
+                fail FrameError.TooLarge
+            }
+        }
+        FrameKind.Bulk => {
+            if h.lane != Lane.Bulk {
+                fail FrameError.BadClass
+            }
+            if h.payload_len.to_u64() > MAX_BULK_PAYLOAD {
+                fail FrameError.TooLarge
+            }
+        }
+    }
+}
+
+priv fn push_header(mut out: std.bytes.Bytes, h: FrameHeader) {
+    out.push_bytes(MAGIC)
+    out.push_byte(WIRE_VERSION)
+    out.push_byte(kind_tag(h.kind))
+    out.push_byte(h.lane.wire_tag())
+    out.push_byte(0)
+    out.push_u64_le(h.sender_id)
+    out.push_u32_le(h.topic_id)
+    out.push_u64_le(h.schema_id)
+    out.push_u64_le(h.seq)
+    out.push_u64_le(h.send_ts_ns)
+    out.push_u32_le(h.payload_len)
+}
+
+/// Bytes 5..48 of the header: kind, lane, flags, identity and payload length.
+priv fn push_digest_prefix(mut out: std.bytes.Bytes, h: FrameHeader) {
+    out.push_byte(kind_tag(h.kind))
+    out.push_byte(h.lane.wire_tag())
+    out.push_byte(0)
+    out.push_u64_le(h.sender_id)
+    out.push_u32_le(h.topic_id)
+    out.push_u64_le(h.schema_id)
+    out.push_u64_le(h.seq)
+    out.push_u64_le(h.send_ts_ns)
+    out.push_u32_le(h.payload_len)
+}
+
+pub fn encode_frame_into(mut out: std.bytes.Bytes, h: FrameHeader, payload: [u8]) -> () fails { FrameError } {
+    validate_header(h, payload)?
+    out.clear()
+    push_header(mut out, h)
+    let pre = out.view_of()
+    let acc = checksum32_update(checksum32_start(), pre[5..48])
+    let acc2 = checksum32_update(acc, payload)
+    out.push_u32_le(checksum32_finish(acc2))
+    out.push_bytes(payload)
+}
+
+pub fn encode_frame(h: FrameHeader, payload: [u8]) -> Vec<u8> fails { FrameError } {
+    let out = std.bytes.Bytes.new()
+    encode_frame_into(mut out, h, payload)?
+    out.into_vec()
+}
+
+pub fn parse_header(bytes: [u8]) -> FrameHeader fails { FrameError } {
+    if bytes.len() < HEADER_BYTES {
+        fail FrameError.TooShort
+    }
+    if bytes[0] != MAGIC[0] || bytes[1] != MAGIC[1] || bytes[2] != MAGIC[2] || bytes[3] != MAGIC[3] {
+        fail FrameError.BadMagic
+    }
+    if bytes[4] != WIRE_VERSION {
+        fail FrameError.BadVersion
+    }
+    let kind = match bytes[5] {
+        1 => FrameKind.Control,
+        2 => FrameKind.Bulk,
+        _ => fail FrameError.BadKind,
+    }
+    let lane = match Lane.from_wire_tag(bytes[6]) {
+        .Some(l) => l,
+        .None => fail FrameError.BadClass,
+    }
+    let sender_id = std.bytes.load_u64_le(bytes, 8)
+    let topic_id = std.bytes.load_u32_le(bytes, 16)
+    let schema_id = std.bytes.load_u64_le(bytes, 20)
+    let seq = std.bytes.load_u64_le(bytes, 28)
+    let send_ts_ns = std.bytes.load_u64_le(bytes, 36)
+    let payload_len = std.bytes.load_u32_le(bytes, 44)
+    let checksum = std.bytes.load_u32_le(bytes, 48)
+    match kind {
+        FrameKind.Control => {
+            if !lane.control() {
+                fail FrameError.BadClass
+            }
+            if payload_len.to_u64() > MAX_CONTROL_PAYLOAD {
+                fail FrameError.TooLarge
+            }
+        }
+        FrameKind.Bulk => {
+            if lane != Lane.Bulk {
+                fail FrameError.BadClass
+            }
+            if payload_len.to_u64() > MAX_BULK_PAYLOAD {
+                fail FrameError.TooLarge
+            }
+        }
+    }
+    FrameHeader { kind, lane, sender_id, topic_id, schema_id, seq, send_ts_ns, payload_len, checksum }
+}
+
+pub fn verify_payload(h: FrameHeader, payload: [u8]) -> bool {
+    let prefix = std.bytes.Bytes.new()
+    push_digest_prefix(mut prefix, h)
+    let pre = prefix.view_of()
+    let acc = checksum32_update(checksum32_start(), pre[0..prefix.len()])
+    let acc2 = checksum32_update(acc, payload)
+    checksum32_finish(acc2) == h.checksum
+}
+
+pub fn decode_frame(bytes: [u8]) -> (FrameHeader, Vec<u8>) fails { FrameError } {
+    let h = parse_header(bytes)?
+    if h.kind != FrameKind.Control {
+        fail FrameError.BadKind
+    }
+    if bytes.len() != HEADER_BYTES + h.payload_len.to_u64() {
+        fail FrameError.LengthMismatch
+    }
+    let body = bytes[HEADER_BYTES..].to_vec()
+    if !verify_payload(h, body.view_of()) {
+        fail FrameError.ChecksumMismatch
+    }
+    (h, body)
+}

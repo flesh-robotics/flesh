@@ -1,0 +1,73 @@
+namespace flesh
+
+priv fn failed_frame(bytes: [u8], want: FrameError) -> bool {
+    try {
+        let _ = decode_frame(bytes)?
+        false
+    } catch {
+        err => err == want
+    }
+}
+
+test "lane tags and planes" {
+    assert Lane.Critical.wire_tag() == 1 && Lane.BestEffort.wire_tag() == 2 && Lane.Bulk.wire_tag() == 3
+    assert Lane.from_wire_tag(2) == .Some(Lane.BestEffort)
+    assert Lane.from_wire_tag(0) == .None
+    assert Lane.Critical.control() && Lane.BestEffort.control() && !Lane.Bulk.control()
+}
+
+test "schema_id is FNV-1a 64" {
+    assert schema_id("") == 0xcbf29ce484222325
+    assert schema_id("foobar") == 0x85944171f73967e8
+    assert schema_id("a") != schema_id("b")
+    assert schema_id("flesh.Pose.v1") == schema_id("flesh.Pose.v1")
+}
+
+test "checksum32 matches the CRC32 IEEE test vector" {
+    let data: Vec<u8> = [49, 50, 51, 52, 53, 54, 55, 56, 57]
+    assert checksum32(data.view_of()) == 0xCBF43926
+    let acc = checksum32_update(checksum32_start(), data.view_of()[0..4])
+    let acc2 = checksum32_update(acc, data.view_of()[4..9])
+    assert checksum32_finish(acc2) == 0xCBF43926
+}
+
+test "control frame round-trips and is little-endian" {
+    let h = FrameHeader { kind: .Control, lane: .Critical, sender_id: 7, topic_id: 42, schema_id: 99, seq: 5, send_ts_ns: 123456, payload_len: 3, checksum: 0 }
+    let payload: Vec<u8> = [1, 2, 3]
+    let bytes = encode_frame(h, payload.view_of())?
+    assert bytes.len() == 55
+    assert bytes[0] == 0x46 && bytes[4] == 1 && bytes[5] == 1 && bytes[6] == 1
+    let (got, body) = decode_frame(bytes.view_of())?
+    assert got.kind == .Control && got.lane == .Critical && got.sender_id == 7
+    assert got.topic_id == 42 && got.schema_id == 99 && got.seq == 5
+    assert got.send_ts_ns == 123456 && got.payload_len == 3 && body == payload
+}
+
+test "malformed frames are rejected" {
+    let h = FrameHeader { kind: .Control, lane: .Critical, sender_id: 7, topic_id: 42, schema_id: 99, seq: 5, send_ts_ns: 123456, payload_len: 3, checksum: 0 }
+    let payload: Vec<u8> = [1, 2, 3]
+    let bytes = encode_frame(h, payload.view_of())?
+    let short: Vec<u8> = [0x46, 0x4C]
+    let bad_magic = bytes.clone()
+    bad_magic[0] = 0
+    let bad_version = bytes.clone()
+    bad_version[4] = 2
+    let bad_checksum = bytes.clone()
+    bad_checksum[53] = 9
+    let extra = bytes.clone()
+    extra.push(0)
+    assert failed_frame(short.view_of(), .TooShort)
+    assert failed_frame(bad_magic.view_of(), .BadMagic)
+    assert failed_frame(bad_version.view_of(), .BadVersion)
+    assert failed_frame(bad_checksum.view_of(), .ChecksumMismatch)
+    assert failed_frame(extra.view_of(), .LengthMismatch)
+}
+
+test "control cap and class rules are enforced" {
+    let big = Vec.filled<u8>(1025, 0)
+    let h = FrameHeader { kind: .Control, lane: .Critical, sender_id: 1, topic_id: 1, schema_id: 1, seq: 1, send_ts_ns: 1, payload_len: 1025, checksum: 0 }
+    assert (try { let _ = encode_frame(h, big.view_of())?; false } catch { FrameError.TooLarge => true, _ => false })
+    let bad = FrameHeader { kind: .Control, lane: .Bulk, sender_id: 1, topic_id: 1, schema_id: 1, seq: 1, send_ts_ns: 1, payload_len: 1, checksum: 0 }
+    let one: Vec<u8> = [0]
+    assert (try { let _ = encode_frame(bad, one.view_of())?; false } catch { FrameError.BadClass => true, FrameError.BadKind => true, _ => false })
+}

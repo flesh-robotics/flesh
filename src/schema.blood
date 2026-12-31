@@ -1,0 +1,16 @@
+/// FNV-1a 64 schema identifiers for versioned message schemas.
+namespace flesh
+
+@overflow(wrap)
+pub fn schema_id(canonical: str) -> u64 {
+    let bs = std.bytes.of_str(canonical)
+    let data = bs.view_of()
+    let h: u64 = 0xcbf29ce484222325
+    let i: u64 = 0
+    while i < data.len() {
+        h = h ^ data[i].to_u64()
+        h = h * 0x100000001b3
+        i += 1
+    }
+    h
+}
