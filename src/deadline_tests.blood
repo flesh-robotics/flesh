@@ -1,0 +1,19 @@
+namespace flesh
+
+test "deadline boundary is inclusive and lateness accumulates" {
+    let d = DeadlineTracker.new(100, 50, 1000)
+    assert d.deadline_at(3) == 1350
+    assert !d.record(3, 1350)
+    assert d.misses() == 0 && d.worst_late_ns() == 0
+    assert d.record(3, 1351)
+    assert d.misses() == 1 && d.worst_late_ns() == 1
+    assert d.record(4, 20000)
+    assert d.misses() == 2 && d.worst_late_ns() == 18550
+    assert !d.record(4, 1449)
+    assert d.misses() == 2 && d.worst_late_ns() == 18550
+}
+
+test "deadline arithmetic saturates" {
+    let d = DeadlineTracker.new(18446744073709551615, 18446744073709551615, 1)
+    assert d.deadline_at(2) == 18446744073709551615
+}

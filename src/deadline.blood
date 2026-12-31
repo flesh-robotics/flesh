@@ -1,0 +1,41 @@
+/// Deadline accounting for periodic critical cycles.
+namespace flesh
+
+pub struct DeadlineTracker {
+    priv period_ns: u64,
+    priv deadline_ns: u64,
+    priv t0_ns: u64,
+    priv misses: u64,
+    priv worst_late_ns: u64,
+}
+
+pub fn DeadlineTracker.new(period_ns: u64, deadline_ns: u64, t0_ns: u64) -> DeadlineTracker {
+    DeadlineTracker { period_ns, deadline_ns, t0_ns, misses: 0, worst_late_ns: 0 }
+}
+
+pub fn DeadlineTracker.deadline_at(d: view DeadlineTracker, cycle: u64) -> u64 {
+    let due = std.u64.saturating_add(d.t0_ns, std.u64.saturating_mul(cycle, d.period_ns))
+    std.u64.saturating_add(due, d.deadline_ns)
+}
+
+pub fn DeadlineTracker.record(mut d: DeadlineTracker, cycle: u64, end_ns: u64) -> bool {
+    let dl = d.deadline_at(cycle)
+    if end_ns > dl {
+        d.misses += 1
+        let late = end_ns - dl
+        if late > d.worst_late_ns {
+            d.worst_late_ns = late
+        }
+        true
+    } else {
+        false
+    }
+}
+
+pub fn DeadlineTracker.misses(d: view DeadlineTracker) -> u64 {
+    d.misses
+}
+
+pub fn DeadlineTracker.worst_late_ns(d: view DeadlineTracker) -> u64 {
+    d.worst_late_ns
+}

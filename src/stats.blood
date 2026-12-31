@@ -1,0 +1,114 @@
+/// Per-topic counters that accept concurrent increments and snapshots.
+namespace flesh
+
+@derive(std.Eq, std.Show, Copy)
+pub struct StatsSnapshot {
+    pub sent: u64,
+    pub received: u64,
+    pub udp_gaps: u64,
+    pub sender_dropped: u64,
+    pub receiver_superseded: u64,
+    pub rejected: u64,
+    pub max_staleness_ns: u64,
+    pub deadline_misses: u64,
+    pub worst_late_ns: u64,
+}
+
+pub struct TopicStats {
+    priv sent: std.sync.Atomic<u64>,
+    priv received: std.sync.Atomic<u64>,
+    priv udp_gaps: std.sync.Atomic<u64>,
+    priv sender_dropped: std.sync.Atomic<u64>,
+    priv receiver_superseded: std.sync.Atomic<u64>,
+    priv rejected: std.sync.Atomic<u64>,
+    priv max_staleness_ns: std.sync.Atomic<u64>,
+    priv deadline_misses: std.sync.Atomic<u64>,
+    priv worst_late_ns: std.sync.Atomic<u64>,
+}
+
+pub fn TopicStats.new() -> TopicStats {
+    TopicStats {
+        sent: std.sync.Atomic.new<u64>(0u64),
+        received: std.sync.Atomic.new<u64>(0u64),
+        udp_gaps: std.sync.Atomic.new<u64>(0u64),
+        sender_dropped: std.sync.Atomic.new<u64>(0u64),
+        receiver_superseded: std.sync.Atomic.new<u64>(0u64),
+        rejected: std.sync.Atomic.new<u64>(0u64),
+        max_staleness_ns: std.sync.Atomic.new<u64>(0u64),
+        deadline_misses: std.sync.Atomic.new<u64>(0u64),
+        worst_late_ns: std.sync.Atomic.new<u64>(0u64),
+    }
+}
+
+pub fn TopicStats.add_sent(mut s: TopicStats) {
+    let _ = s.sent.fetch_add(1u64, std.sync.Ordering.Relaxed)
+}
+
+pub fn TopicStats.add_received(mut s: TopicStats) {
+    let _ = s.received.fetch_add(1u64, std.sync.Ordering.Relaxed)
+}
+
+pub fn TopicStats.add_udp_gaps(mut s: TopicStats, n: u64) {
+    let _ = s.udp_gaps.fetch_add(n, std.sync.Ordering.Relaxed)
+}
+
+pub fn TopicStats.add_sender_dropped(mut s: TopicStats) {
+    let _ = s.sender_dropped.fetch_add(1u64, std.sync.Ordering.Relaxed)
+}
+
+pub fn TopicStats.add_receiver_superseded(mut s: TopicStats) {
+    let _ = s.receiver_superseded.fetch_add(1u64, std.sync.Ordering.Relaxed)
+}
+
+pub fn TopicStats.add_rejected(mut s: TopicStats) {
+    let _ = s.rejected.fetch_add(1u64, std.sync.Ordering.Relaxed)
+}
+
+pub fn TopicStats.note_staleness(mut s: TopicStats, ns: u64) {
+    let cur = s.max_staleness_ns.load(std.sync.Ordering.Relaxed)
+    let updating: bool = true
+    while updating {
+        if ns <= cur {
+            updating = false
+        } else {
+            let (seen, ok) = s.max_staleness_ns.compare_exchange(cur, ns, std.sync.Ordering.Relaxed, std.sync.Ordering.Relaxed)
+            if ok {
+                updating = false
+            } else {
+                cur = seen
+            }
+        }
+    }
+}
+
+pub fn TopicStats.note_miss(mut s: TopicStats, late_ns: u64) {
+    let _ = s.deadline_misses.fetch_add(1u64, std.sync.Ordering.Relaxed)
+    let cur = s.worst_late_ns.load(std.sync.Ordering.Relaxed)
+    let updating: bool = true
+    while updating {
+        if late_ns <= cur {
+            updating = false
+        } else {
+            let (seen, ok) = s.worst_late_ns.compare_exchange(cur, late_ns, std.sync.Ordering.Relaxed, std.sync.Ordering.Relaxed)
+            if ok {
+                updating = false
+            } else {
+                cur = seen
+            }
+        }
+    }
+}
+
+pub fn TopicStats.snapshot(s: TopicStats) -> StatsSnapshot {
+    StatsSnapshot {
+        sent: s.sent.load(std.sync.Ordering.Relaxed),
+        received: s.received.load(std.sync.Ordering.Relaxed),
+        udp_gaps: s.udp_gaps.load(std.sync.Ordering.Relaxed),
+        sender_dropped: s.sender_dropped.load(std.sync.Ordering.Relaxed),
+        receiver_superseded: s.receiver_superseded.load(std.sync.Ordering.Relaxed),
+        rejected: s.rejected.load(std.sync.Ordering.Relaxed),
+        max_staleness_ns: s.max_staleness_ns.load(std.sync.Ordering.Relaxed),
+        deadline_misses: s.deadline_misses.load(std.sync.Ordering.Relaxed),
+        worst_late_ns: s.worst_late_ns.load(std.sync.Ordering.Relaxed),
+    }
+}

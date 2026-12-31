@@ -1,0 +1,22 @@
+namespace flesh
+
+test "stats counters and snapshot agree" {
+    let s = TopicStats.new()
+    let zero = s.snapshot()
+    assert zero.sent == 0 && zero.received == 0 && zero.rejected == 0
+    s.add_sent()
+    s.add_sent()
+    s.add_received()
+    s.add_udp_gaps(3)
+    s.add_sender_dropped()
+    s.add_receiver_superseded()
+    s.add_rejected()
+    s.note_staleness(500)
+    s.note_staleness(200)
+    s.note_miss(7)
+    let got = s.snapshot()
+    assert got.sent == 2 && got.received == 1 && got.udp_gaps == 3
+    assert got.sender_dropped == 1 && got.receiver_superseded == 1 && got.rejected == 1
+    assert got.max_staleness_ns == 500
+    assert got.deadline_misses == 1 && got.worst_late_ns == 7
+}
