@@ -416,9 +416,10 @@ node.advertise_action<FibonacciGoal, FibonacciResult, FibonacciFeedback, Fibonac
 Client side:
 
 ```blood
+let order = node.param_u64("n", 6u64)?
 let client = node.create_action_client<FibonacciGoal, FibonacciResult, FibonacciFeedback>("fibonacci")?
 if client.wait_for_action(5000u64) {
-    let call = client.call(FibonacciGoal { order: 6u64 }, 3000u64)?
+    let call = client.call(FibonacciGoal { order }, 3000u64)?
     // call.outcome.status, call.outcome.result, call.feedbacks
 }
 ```
