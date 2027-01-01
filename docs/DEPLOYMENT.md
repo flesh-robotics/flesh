@@ -15,7 +15,7 @@ workers.
   hardening steps for deployments that need tighter tails.
 - The critical thread should stay free of allocation and network calls:
   keep message takes and deadline accounting on it, and leave publishing
-  and inference to other threads (as in `examples/two_robot`).
+  and inference to other threads (as in the `flesh-examples` `two_robot` demo).
 - Bulk egress uses one writer thread per node. It keeps one TCP connection
   per peer and reconnects after a failure instead of connecting per frame.
   Each peer frame is bounded by a 100 ms connect timeout (when connecting)
@@ -91,7 +91,7 @@ On host A (sender):
 ```
 
 ROS 2 baseline comparisons over two hosts use the same `ROS_DOMAIN_ID` on
-both machines; see `bench/acceptance/README.md`.
+both machines; see the `flesh-examples` `bench/acceptance/README.md`.
 
 ## Discovery troubleshooting
 

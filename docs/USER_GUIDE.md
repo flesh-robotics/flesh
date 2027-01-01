@@ -3,13 +3,13 @@
 User code should not contain addresses, ports or schema numbers. A node is
 opened by name (`flesh.Node.open`) with transport settings coming from the
 deployment environment, and messages come from small `.pulse` definitions that
-the Pulse compiler (`tools/pulsec`) turns into Blood types with their schema id
+the Pulse compiler (in `flesh-tools`) turns into Blood types with their schema id
 at build time.
 
 Working examples:
 
-- `examples/minimal_node/` — `messages/DriveCmd.pulse`, generated
-  `build/generated/drive_cmd.blood`, and a short publisher node.
+- `flesh-examples` repo: `examples/minimal_node/` — `messages/DriveCmd.pulse`,
+  generated `build/generated/drive_cmd.blood`, and a short publisher node.
 - `examples/talker_listener/` — publisher + subscriber pair.
 - `examples/two_robot/` — discovery, custom message and a tensor topic.
 
@@ -35,9 +35,8 @@ Package {
   in `needs` (plus `std.sys.Stdio` to print).
 - Register the package in `workspace.blood` and use `flesh check` (or
   `flesh build` to build all packages) so generated message code exists.
-  `flesh` is the compiled workspace CLI in `tools/flesh` (install it once with
-  `blood build flesh.main -o ~/.local/bin/flesh` from `tools/flesh`; see the
-  repository README).
+  `flesh` is the compiled CLI from the separate `flesh-tools` repo (install it
+  once with `blood build flesh.main -o ~/.local/bin/flesh` from that repo).
 
 ## 2. Define a message in `.pulse`
 
@@ -189,10 +188,10 @@ control: `flesh.Node.new(flesh.NodeConfig { robot_id, control_port,
 bulk_port, discovery_port, peers })`, `node.advertise_with_schema<M>(name,
 lane, schema_id)` / `subscribe_with_schema` (use these when a message does
 not implement `flesh.Message`), and tensor endpoints as above. The examples
-`examples/minimal_node`, `examples/talker_listener`, and
-`examples/two_robot` all use `.pulse` messages and `Node.open`; the benchmark
-workload keeps the explicit `NodeConfig`/`advertise_with_schema` form because
-it pins loopback ports for repeatable measurements.
+The `flesh-examples` repo contains `minimal_node`, `talker_listener`, and
+`two_robot` using `.pulse` messages and `Node.open`; its benchmark workload
+keeps the explicit `NodeConfig`/`advertise_with_schema` form because it pins
+loopback ports for repeatable measurements.
 
 ## 6. Run the examples
 

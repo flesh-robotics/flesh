@@ -1,5 +1,3 @@
-bench/acceptance/out/
-/flesh
 build/
 __pycache__/
 *.pyc

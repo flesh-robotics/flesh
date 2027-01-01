@@ -1,1 +1,1 @@
-Workspace { members: [".", "examples/two_robot", "examples/talker_listener", "examples/minimal_node", "bench/acceptance/flesh_workload"] }
+Workspace { members: ["."] }
