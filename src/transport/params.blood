@@ -228,3 +228,29 @@ pub fn param_coerce_raw(kind: ParamType, raw: str) -> Option<str> {
         },
     }
 }
+
+/// Snapshot one declared parameter kind/value from the live runtime state.
+pub fn param_state_lookup(
+    state: Shared<std.sync.Mutex<ParamState>>,
+    name: str,
+) -> Option<(ParamType, str)> {
+    state.with_mutex(|mut s: ParamState| -> Option<(ParamType, str)> {
+        let found: bool = false
+        let kind: ParamType = ParamType.Str
+        let value = "".clone()
+        let i: u64 = 0u64
+        while i < s.params.len() && !found {
+            if s.params[i].name == name {
+                found = true
+                kind = s.params[i].kind
+                value = s.params[i].value.clone()
+            }
+            i += 1u64
+        }
+        if found {
+            .Some((kind, value))
+        } else {
+            .None
+        }
+    })
+}

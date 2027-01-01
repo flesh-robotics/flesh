@@ -255,6 +255,14 @@ invalid values), updates its runtime parameter state, and immediately
 re-announces discovery metadata so `param get/list/dump` observe the new
 canonical value. Namespaced nodes match with or without a leading `/`.
 
+Node code can read the current live values through the started node handle:
+`run.param_bool(name)`, `run.param_u64(name)`, `run.param_i64(name)`,
+`run.param_f64(name)`, `run.param_str(name)` return `Option<T>` (and
+`run.param_value(name)` returns the canonical `Option<str>`). The
+`talker_listener` talker example re-reads `rate_hz` each loop, so live
+`flesh param set talker rate_hz 10` changes its publish interval without a
+restart.
+
 ### Services
 
 Callbacks cannot cross Blood's OS-thread boundary, so service handlers are
