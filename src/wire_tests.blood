@@ -26,9 +26,14 @@ test "schema_id is FNV-1a 64" {
 test "checksum32 matches the CRC32 IEEE test vector" {
     let data: Vec<u8> = [49, 50, 51, 52, 53, 54, 55, 56, 57]
     assert checksum32(data.view_of()) == 0xCBF43926
+    assert checksum32_start() == 0
+    assert checksum32_finish(0x12345678) == 0x12345678
     let acc = checksum32_update(checksum32_start(), data.view_of()[0..4])
     let acc2 = checksum32_update(acc, data.view_of()[4..9])
     assert checksum32_finish(acc2) == 0xCBF43926
+    let prefix = checksum32_update(checksum32_start(), data.view_of()[0..5])
+    assert checksum32_update(prefix, data.view_of()[5..9]) == 0xCBF43926
+    assert checksum32_finish(prefix) == checksum32(data.view_of()[0..5])
 }
 
 test "control frame round-trips and is little-endian" {

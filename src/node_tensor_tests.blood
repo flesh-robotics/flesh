@@ -171,3 +171,26 @@ test "meta encode/decode round-trips and rejects bad tags" {
     let bad: Vec<u8> = [99, 1, 0, 0, 0, 0, 0, 0, 0, 0]
     assert (try { let _ = decode_tensor_meta(bad.view_of())?; false } catch { TensorError.BadTag => true, _ => false })
 }
+
+test "stalled bulk peer times out instead of blocking the writer" {
+    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(17432), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let peers_a: Vec<PeerConfig> = [PeerConfig { robot_id: 2u64, host: "127.0.0.1", control_port: 17430u16, bulk_port: 17432u16 }]
+        let a_cfg = NodeConfig { robot_id: 1u64, control_port: 17430u16, bulk_port: 17431u16, discovery_port: 0u16, peers: peers_a }
+        let a = Node.new(a_cfg)?
+        let pub_a: TensorPublisher = try {
+            a.advertise_tensor("camera")?
+        } catch {
+            err => { let _ = err; a.release(); assert false; return },
+        }
+        defer pub_a.release()
+        let run = a.start()?
+        defer run.stop()
+        let shape: Vec<u64> = [4_194_300u64]
+        let t = Tensor.zeros(DType.F32, move shape)?
+        pub_a.publish(move t)?
+        std.time.sleep(std.time.millis(900))
+        assert pub_a.stats().sent == 0
+    }
+}

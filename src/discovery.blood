@@ -302,11 +302,12 @@ pub struct DiscoveryArgs {
     pub shared_raw: i32,
     pub shared_separate: bool,
     pub peers: Shared<std.sync.Mutex<PeerTable>>,
+    pub gen: Shared<std.sync.Atomic<u64>>,
     pub stop: Shared<std.sync.Atomic<u32>>,
 }
 
 pub fn cleanup_discovery_args(move args: DiscoveryArgs) needs { std.sys.Net } {
-    let DiscoveryArgs { own_raw, shared_raw, shared_separate, peers, stop, .. } = move args
+    let DiscoveryArgs { own_raw, shared_raw, shared_separate, peers, gen, stop, .. } = move args
     let own_f = std.os.from_raw(own_raw)
     std.sys.Net.close_quiet(move own_f)
     if shared_separate {
@@ -314,7 +315,12 @@ pub fn cleanup_discovery_args(move args: DiscoveryArgs) needs { std.sys.Net } {
         std.sys.Net.close_quiet(move sf)
     }
     std.sync.Shared.release_mutex(move peers)
+    Shared.release_atomic(move gen)
     Shared.release(move stop)
+}
+
+priv fn bump_peer_gen(gen: Shared<std.sync.Atomic<u64>>) {
+    let _ = gen.with(|a: std.sync.Atomic<u64>| -> u64 { a.fetch_add(1u64, std.sync.Ordering.Relaxed) })
 }
 
 priv fn discovery_stop_requested(stop: Shared<std.sync.Atomic<u32>>) -> bool {
@@ -352,6 +358,7 @@ priv fn drain_discovery(
     raw: i32,
     robot_id: u64,
     peers: Shared<std.sync.Mutex<PeerTable>>,
+    gen: Shared<std.sync.Atomic<u64>>,
     mut sources: Vec<std.sys.SocketAddr>,
 ) needs { std.sys.Net, std.sys.Clock } {
     let f = std.os.from_raw(raw)
@@ -391,6 +398,7 @@ priv fn drain_discovery(
                                     PeerTable.upsert(mut t, move pinfo)
                                     true
                                 })
+                                bump_peer_gen(gen)
                             }
                             note_source(mut sources, info.addr)
                         }
@@ -416,6 +424,7 @@ pub fn discovery_loop(move args: DiscoveryArgs) needs { std.sys.Net, std.sys.Clo
         shared_raw,
         shared_separate,
         peers,
+        gen,
         stop,
     } = move args
     let beacon = encode_beacon(Beacon { kind: BEACON_KIND, robot_id, control_port, bulk_port })
@@ -429,9 +438,9 @@ pub fn discovery_loop(move args: DiscoveryArgs) needs { std.sys.Net, std.sys.Clo
         if discovery_stop_requested(stop) {
             running = false
         } else {
-            drain_discovery(own_raw, robot_id, peers, mut sources)
+            drain_discovery(own_raw, robot_id, peers, gen, mut sources)
             if shared_separate {
-                drain_discovery(shared_raw, robot_id, peers, mut sources)
+                drain_discovery(shared_raw, robot_id, peers, gen, mut sources)
             }
             let now = monotonic_ns()
             if now >= next_send {
@@ -447,10 +456,13 @@ pub fn discovery_loop(move args: DiscoveryArgs) needs { std.sys.Net, std.sys.Clo
                     let _ = raw_send_to(own_raw, sv[i], beacon.view_of())
                     i += 1
                 }
-                let _ = peers.with_mutex(|mut t: PeerTable| -> u64 {
-                    let _ = PeerTable.expire(mut t, now)
-                    0u64
+                let expired = peers.with_mutex(|mut t: PeerTable| -> u64 {
+                    let gone = PeerTable.expire(mut t, now)
+                    gone.len()
                 })
+                if expired > 0u64 {
+                    bump_peer_gen(gen)
+                }
                 next_send = std.u64.saturating_add(now, BEACON_INTERVAL_NS)
             }
             std.time.sleep(std.time.nanos(1_000_000))
@@ -465,6 +477,7 @@ pub fn discovery_loop(move args: DiscoveryArgs) needs { std.sys.Net, std.sys.Clo
         shared_raw,
         shared_separate,
         peers,
+        gen,
         stop,
     })
 }

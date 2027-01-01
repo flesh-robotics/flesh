@@ -117,7 +117,6 @@ pub fn handle_datagram(frame: [u8], routes: Vec<SubRoute>) needs { std.sys.Clock
     match decoded {
         .Some((h, body)) => {
             let wall = std.time.wall_ns().to_u64()
-            let now = monotonic_ns()
             let i: u64 = 0
             while i < view.len() {
                 if view[i].topic_id == h.topic_id {
@@ -134,7 +133,7 @@ pub fn handle_datagram(frame: [u8], routes: Vec<SubRoute>) needs { std.sys.Clock
                             }
                             view[i].prev_seq.store(h.seq, std.sync.Ordering.Release)
                         }
-                        let age = age_ns(now, h.send_ts_ns)
+                        let age = age_ns(wall, h.send_ts_ns)
                         let _ = view[i].stats.with(|s: TopicStats| -> u64 { s.note_staleness(age); s.add_received(); 0u64 })
                         let raw = RawDatagram { seq: h.seq, send_ts_ns: h.send_ts_ns, recv_wall_ns: wall, payload: body.clone() }
                         let replaced = view[i].tx.put(move raw)

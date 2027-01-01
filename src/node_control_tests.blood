@@ -210,3 +210,44 @@ test "local class and schema mismatches are rejected" {
         a.release()
     }
 }
+
+test "control staleness is measured against wall time" {
+    provide { std.sys.Clock.Live } {
+        let old = std.time.wall_ns().to_u64() - 5_000_000u64
+        let payload: Vec<u8> = [1u8, 2u8]
+        let h = FrameHeader {
+            kind: FrameKind.Control,
+            lane: Lane.Critical,
+            sender_id: 1u64,
+            topic_id: topic_id_of("cmd"),
+            schema_id: 0x1111,
+            seq: 1u64,
+            send_ts_ns: old,
+            payload_len: 2u32,
+            checksum: 0u32,
+        }
+        let frame = encode_frame(h, payload.view_of())?
+        let (tx, rx) = Latest.channel<RawDatagram>()
+        let stats = Shared.new<TopicStats>(TopicStats.new())
+        let routes = Vec.new<SubRoute>()
+        routes.push(SubRoute {
+            topic_id: topic_id_of("cmd"),
+            lane: Lane.Critical,
+            schema_id: 0x1111,
+            prev_seq: std.sync.Atomic.new<u64>(0u64),
+            stats: Shared.share(stats),
+            tx,
+        })
+        handle_datagram(frame.view_of(), routes)
+        let snap = stats.with(|s: TopicStats| -> StatsSnapshot { s.snapshot() })
+        assert snap.received == 1
+        assert snap.max_staleness_ns >= 5_000_000
+        Vec.drain_with<SubRoute>(move routes, |move r: SubRoute| {
+            let SubRoute { tx, stats, .. } = move r
+            LatestProducer.release(move tx)
+            Shared.release(move stats)
+        })
+        LatestConsumer.release(move rx)
+        Shared.release(move stats)
+    }
+}

@@ -3,6 +3,8 @@ namespace flesh
 
 pub const TENSOR_META_CAP: u64 = 4096;
 pub const TENSOR_BULK_TAG: u8 = 2;
+/// Per-peer deadline for writing one bulk frame after the connection is made.
+pub const BULK_WRITE_TIMEOUT_NS: u64 = 500_000_000;
 
 pub fn tensor_schema_id() -> u64 {
     schema_id("flesh.Tensor.v1")
@@ -603,24 +605,36 @@ pub fn cleanup_bulk_writer_args(move args: BulkWriterArgs) {
     Shared.release(move stop)
 }
 
-priv fn send_bytes_all(fd: std.os.Fd, bytes: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+/// Writes `bytes` on a non-blocking socket before `deadline_ns` (monotonic).
+/// A peer that stops reading only fails its frame instead of blocking the
+/// shared bulk writer thread.
+priv fn send_bytes_by(fd: std.os.Fd, bytes: std.bytes.Bytes, deadline_ns: u64) -> bool needs { std.sys.Net, std.sys.Clock } {
     let total = bytes.len()
     let off: u64 = 0
     let ok: bool = true
     while ok && off < total {
-        let n: u64 = try {
-            std.sys.Net.send_from(fd, bytes, off)?
-        } catch {
-            _ => {
-                ok = false
-                0u64
+        if monotonic_ns() >= deadline_ns {
+            ok = false
+        } else {
+            let moved: Option<u64> = try {
+                .Some(std.sys.Net.send_from(fd, bytes, off)?)
+            } catch {
+                err => match err.kind {
+                    std.sys.IoKind.WouldBlock => .Some(0u64),
+                    _ => .None,
+                },
             }
-        }
-        if ok {
-            if n == 0 {
-                ok = false
-            } else {
-                off += n
+            match moved {
+                .None => {
+                    ok = false
+                }
+                .Some(n) => {
+                    if n == 0u64 {
+                        std.time.sleep(std.time.nanos(200_000u64))
+                    } else {
+                        off += n
+                    }
+                }
             }
         }
     }
@@ -632,7 +646,7 @@ priv fn send_peer_frame(
     dest: std.sys.SocketAddr,
     small: std.bytes.Bytes,
     data: std.bytes.Bytes,
-) -> bool needs { std.sys.Net } {
+) -> bool needs { std.sys.Net, std.sys.Clock } {
     let timeout: Option<std.os.Timespec> = .Some(std.os.Timespec { sec: 0i64, nsec: 100_000_000i64 })
     let fd: Option<std.os.Fd> = try {
         let f = std.sys.Net.connect(dest, timeout)?
@@ -643,10 +657,19 @@ priv fn send_peer_frame(
     match fd {
         .None => false,
         .Some(f) => {
-            let ok1 = send_bytes_all(f, small)
-            let ok2 = if ok1 { send_bytes_all(f, data) } else { false }
+            let nb: bool = try {
+                std.sys.Net.set_nonblocking(f, true)?
+                true
+            } catch {
+                _ => false
+            }
+            let ok: bool = false
+            if nb {
+                let deadline = std.u64.saturating_add(monotonic_ns(), BULK_WRITE_TIMEOUT_NS)
+                ok = send_bytes_by(f, small, deadline) && send_bytes_by(f, data, deadline)
+            }
             std.sys.Net.close_quiet(move f)
-            if ok2 {
+            if ok {
                 let _ = route.stats.with(|s: TopicStats| -> u64 { s.add_sent(); 0u64 })
                 true
             } else {

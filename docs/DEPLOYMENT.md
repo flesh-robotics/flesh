@@ -16,6 +16,11 @@ workers.
 - The critical thread should stay free of allocation and network calls:
   keep message takes and deadline accounting on it, and leave publishing
   and inference to other threads (as in `examples/two_robot`).
+- Bulk egress uses one writer thread per node. Each peer frame is bounded by
+  a 100 ms connect timeout and a 500 ms write deadline
+  (`BULK_WRITE_TIMEOUT_NS`); a peer that stops reading loses its frame and
+  can delay other bulk frames by at most that deadline, never a critical
+  publish or take.
 
 ## Firewall / port table
 

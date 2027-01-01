@@ -39,3 +39,46 @@ test "two nodes discover each other over loopback multicast and exchange a messa
         assert got == .Some(DiscCmd { seq: 1 })
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn hot_publish(mut p: Publisher<DiscCmd>) -> bool needs { std.sys.Net, std.sys.Clock } {
+    try {
+        p.publish(DiscCmd { seq: 2u64 })?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+test "steady-state publish with a live peer allocates nothing" {
+    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live } {
+        let tx = std.sys.bind_udp(std.sys.SocketAddr.unspecified(0u16))?
+        defer std.sys.Net.close_quiet(move tx)
+        let no_peers: Vec<PeerConfig> = []
+        let cfg = NodeConfig { robot_id: 3u64, control_port: 17436, bulk_port: 17437, discovery_port: 17438, peers: no_peers }
+        let a = Node.new(cfg)?
+        let pub_a: Publisher<DiscCmd> = try {
+            a.advertise<DiscCmd>("cmd", .Critical, 0x1111)?
+        } catch {
+            err => { let _ = err; a.release(); assert false; return },
+        }
+        defer pub_a.release()
+        let run = a.start()?
+        let beacon = encode_beacon(Beacon { kind: BEACON_KIND, robot_id: 9u64, control_port: 17442u16, bulk_port: 17443u16 })
+        let sent: bool = try {
+            let _ = std.sys.Net.send_to(tx, std.sys.SocketAddr.localhost(17438u16), beacon.view_of())?
+            true
+        } catch {
+            _ => false
+        }
+        if !sent {
+            run.stop()
+            assert false
+            return
+        }
+        std.time.sleep(std.time.millis(150))
+        run.stop()
+        let _ = pub_a.publish(DiscCmd { seq: 1u64 })?
+        assert hot_publish(mut pub_a)
+    }
+}

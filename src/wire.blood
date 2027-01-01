@@ -39,6 +39,10 @@ pub enum FrameError {
     LengthMismatch,
 }
 
+/// CRC32 IEEE in finalized form, matching `std.hash.crc32_from`: `start` is 0,
+/// `update` feeds more bytes into an already-finalized CRC, and `finish` is the
+/// identity. `update(update(start, a), b)` equals the CRC of `a` followed by
+/// `b`, and `finish(update(start, data))` equals `checksum32(data)`.
 pub fn checksum32_start() -> u32 {
     0
 }
