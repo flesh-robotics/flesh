@@ -90,5 +90,5 @@ JSON, matches active action schema, prints live feedback blocks and final
 status/result, and can send a cancel frame after N ms from goal start.
 Completion offers action subcommands, active action names (from the cache
 including `action` lines), local `Package.Action` types and goal JSON
-completion/templates. `flesh-examples` includes `countdown_action` and CI
+completion/templates. `flesh-examples` includes `fibonacci_action` and CI
 smoke coverage for the core client, CLI list/info/call and feedback/result.

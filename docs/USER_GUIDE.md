@@ -11,7 +11,7 @@ Working examples:
 - `flesh-examples` repo: `examples/talker_listener/` — publisher/subscriber
   pair, `.msg` definition, launch file and live parameter.
 - `examples/add_two_ints/` — `.srv` definition, service server and client.
-- `examples/countdown_action/` — `.action` definition, action server and client.
+- `examples/fibonacci_action/` — `.action` definition, action server and client.
 
 ## 1. Package setup
 
@@ -361,51 +361,64 @@ Goal fields, Result fields, Feedback fields. `msgc` generates `<Name>Goal`,
 `<Name>Result`, `<Name>Feedback` structs and a `flesh.Action` implementation:
 
 ```blood
-// actions/Countdown.action
-// u64 count
+// actions/Fibonacci.action
+// u64 order
 // ---
-// u64 final
+// u64 value
 // ---
-// u64 remaining
+// u64 index
+// u64 value
 ```
 
 Server side:
 
 ```blood
-priv struct CountdownHandler {}
+priv struct FibonacciHandler {}
 
-impl flesh.ActionHandler<countdown.CountdownGoal, countdown.CountdownResult, countdown.CountdownFeedback> for CountdownHandler {
+impl flesh.ActionHandler<fibonacci.FibonacciGoal, fibonacci.FibonacciResult, fibonacci.FibonacciFeedback> for FibonacciHandler {
     fn handle(
-        move goal: countdown.CountdownGoal,
-        ctx: flesh.ActionContext<countdown.CountdownFeedback>,
-    ) -> flesh.ActionResult<countdown.CountdownResult> {
-        let i = 0u64
-        while i < goal.count {
+        move goal: fibonacci.FibonacciGoal,
+        ctx: flesh.ActionContext<fibonacci.FibonacciFeedback>,
+    ) -> flesh.ActionResult<fibonacci.FibonacciResult> {
+        let a = 0u64
+        let b = 1u64
+        let index = 0u64
+        let last = 0u64
+        let running = true
+        while running && index <= goal.order {
             if ctx.cancelled() {
                 return flesh.ActionResult {
                     status: flesh.ActionStatus.Canceled,
-                    result: countdown.CountdownResult { final: i },
+                    result: fibonacci.FibonacciResult { value: last },
                 }
             }
-            ctx.send_feedback(countdown.CountdownFeedback { remaining: goal.count - i })
-            i += 1u64
+            last = a
+            ctx.send_feedback(fibonacci.FibonacciFeedback { index, value: a })
+            let next = a + b
+            a = b
+            b = next
+            if index == goal.order {
+                running = false
+            } else {
+                index += 1u64
+            }
         }
         flesh.ActionResult {
             status: flesh.ActionStatus.Succeeded,
-            result: countdown.CountdownResult { final: goal.count },
+            result: fibonacci.FibonacciResult { value: last },
         }
     }
 }
 
-node.advertise_action<CountdownGoal, CountdownResult, CountdownFeedback, CountdownHandler>("countdown")?
+node.advertise_action<FibonacciGoal, FibonacciResult, FibonacciFeedback, FibonacciHandler>("fibonacci")?
 ```
 
 Client side:
 
 ```blood
-let client = node.create_action_client<CountdownGoal, CountdownResult, CountdownFeedback>("countdown")?
+let client = node.create_action_client<FibonacciGoal, FibonacciResult, FibonacciFeedback>("fibonacci")?
 if client.wait_for_action(5000u64) {
-    let call = client.call(CountdownGoal { count: 3u64 }, 3000u64)?
+    let call = client.call(FibonacciGoal { order: 6u64 }, 3000u64)?
     // call.outcome.status, call.outcome.result, call.feedbacks
 }
 ```
