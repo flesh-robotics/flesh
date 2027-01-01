@@ -1,0 +1,768 @@
+/// Reliable node services over the UDP control plane.
+namespace flesh
+
+pub const SERVICE_RETRY_NS: u64 = 100_000_000u64
+pub const SERVICE_CACHE_CAP: u64 = 32u64
+pub const SERVICE_REQUEST_TAG: u8 = 1u8
+pub const SERVICE_RESPONSE_TAG: u8 = 2u8
+
+pub struct ServiceEndpoint {
+    pub robot_id: u64,
+    pub host: str,
+    pub control_port: u16,
+}
+
+pub struct ServiceServerEntry {
+    pub robot_id: u64,
+    pub host: str,
+    pub control_port: u16,
+    pub services: Vec<ServiceMeta>,
+}
+
+pub struct ServiceDirectory {
+    entries: Vec<ServiceServerEntry>,
+}
+
+pub fn ServiceDirectory.new() -> ServiceDirectory {
+    ServiceDirectory { entries: Vec.new<ServiceServerEntry>() }
+}
+
+pub fn ServiceDirectory.update_server(
+    mut d: ServiceDirectory,
+    robot_id: u64,
+    host: str,
+    control_port: u16,
+    move services: Vec<ServiceMeta>,
+) {
+    let i: u64 = 0u64
+    while i < d.entries.len() {
+        if d.entries[i].robot_id == robot_id {
+            d.entries[i].host = host.clone()
+            d.entries[i].control_port = control_port
+            d.entries[i].services = services
+            return
+        }
+        i += 1u64
+    }
+    d.entries.push(ServiceServerEntry {
+        robot_id,
+        host: host.clone(),
+        control_port,
+        services,
+    })
+}
+
+pub fn ServiceDirectory.remove_server(mut d: ServiceDirectory, robot_id: u64) -> bool {
+    let i: u64 = 0u64
+    while i < d.entries.len() {
+        if d.entries[i].robot_id == robot_id {
+            let removed: bool = try {
+                Vec.remove<ServiceServerEntry>(mut d.entries, i)?
+                true
+            } catch {
+                _ => false
+            }
+            return removed
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn ServiceDirectory.find_matching(
+    d: view ServiceDirectory,
+    service_id: u32,
+    schema_id: u64,
+) -> Option<ServiceEndpoint> {
+    let best_idx: Option<u64> = .None
+    let best_id: u64 = 0u64
+    let ev = d.entries.view_of()
+    let ei: u64 = 0u64
+    while ei < ev.len() {
+        let svc = ev[ei].services.view_of()
+        let si: u64 = 0u64
+        while si < svc.len() {
+            if svc[si].service_id == service_id && svc[si].schema_id == schema_id {
+                let rid = ev[ei].robot_id
+                match best_idx {
+                    .None => {
+                        best_idx = .Some(ei)
+                        best_id = rid
+                    },
+                    .Some(_) => {
+                        if rid < best_id {
+                            best_idx = .Some(ei)
+                            best_id = rid
+                        }
+                    },
+                }
+            }
+            si += 1u64
+        }
+        ei += 1u64
+    }
+    match best_idx {
+        .Some(idx) => .Some(ServiceEndpoint {
+            robot_id: ev[idx].robot_id,
+            host: ev[idx].host.clone(),
+            control_port: ev[idx].control_port,
+        }),
+        .None => .None,
+    }
+}
+
+pub fn ServiceDirectory.server_matches(
+    d: view ServiceDirectory,
+    robot_id: u64,
+    service_id: u32,
+    schema_id: u64,
+) -> bool {
+    let ev = d.entries.view_of()
+    let ei: u64 = 0u64
+    while ei < ev.len() {
+        if ev[ei].robot_id == robot_id {
+            let svc = ev[ei].services.view_of()
+            let si: u64 = 0u64
+            while si < svc.len() {
+                if svc[si].service_id == service_id && svc[si].schema_id == schema_id {
+                    return true
+                }
+                si += 1u64
+            }
+            return false
+        }
+        ei += 1u64
+    }
+    false
+}
+
+pub fn ServiceDirectory.mismatch_schema(
+    d: view ServiceDirectory,
+    service_id: u32,
+    schema_id: u64,
+) -> Option<u64> {
+    let best_idx: Option<u64> = .None
+    let best_id: u64 = 0u64
+    let best_schema: u64 = 0u64
+    let ev = d.entries.view_of()
+    let ei: u64 = 0u64
+    while ei < ev.len() {
+        let svc = ev[ei].services.view_of()
+        let si: u64 = 0u64
+        while si < svc.len() {
+            if svc[si].service_id == service_id && svc[si].schema_id != schema_id {
+                let rid = ev[ei].robot_id
+                let better = match best_idx {
+                    .None => true,
+                    .Some(_) => rid < best_id,
+                }
+                if better {
+                    best_idx = .Some(ei)
+                    best_id = rid
+                    best_schema = svc[si].schema_id
+                }
+            }
+            si += 1u64
+        }
+        ei += 1u64
+    }
+    match best_idx {
+        .Some(_) => .Some(best_schema),
+        .None => .None,
+    }
+}
+
+pub struct ServiceRawRequest {
+    pub client_id: u64,
+    pub addr: std.sys.SocketAddr,
+    pub request_id: u64,
+    pub payload: Vec<u8>,
+}
+
+pub struct ServiceRoute {
+    pub service_id: u32,
+    pub schema_id: u64,
+    pub sink: std.sync.Sink<ServiceRawRequest>,
+}
+
+priv struct ServiceCacheEntry {
+    client_id: u64,
+    addr: std.sys.SocketAddr,
+    request_id: u64,
+    response: Vec<u8>,
+}
+
+pub struct ServiceWorkerArgs {
+    pub service_id: u32,
+    pub schema_id: u64,
+    pub self_id: u64,
+    pub chan: std.sync.Channel<ServiceRawRequest>,
+    pub fd_raw: i32,
+    pub stop: Shared<std.sync.Atomic<u32>>,
+}
+
+priv fn service_stop_requested(stop: Shared<std.sync.Atomic<u32>>) -> bool {
+    let v = stop.with(|a: std.sync.Atomic<u32>| -> u32 { a.load(std.sync.Ordering.Acquire) })
+    v != 0u32
+}
+
+priv fn service_send_raw(fd_raw: i32, addr: std.sys.SocketAddr, bytes: [u8]) -> bool needs { std.sys.Net } {
+    let f = std.os.from_raw(fd_raw)
+    let ok: bool = try {
+        let _ = std.sys.Net.send_to(f, addr, bytes)?
+        true
+    } catch {
+        _ => false
+    }
+    let _ = std.os.into_raw(move f)
+    ok
+}
+
+priv fn service_send_response(
+    fd_raw: i32,
+    self_id: u64,
+    service_id: u32,
+    schema_id: u64,
+    request_id: u64,
+    addr: std.sys.SocketAddr,
+    packed: [u8],
+) needs { std.sys.Net, std.sys.Clock } {
+    if packed.len() + 1u64 > MAX_SERVICE_PAYLOAD {
+        return
+    }
+    let body = Vec.with_capacity_u8(packed.len() + 1u64)
+    body.push_byte(SERVICE_RESPONSE_TAG)
+    body.push_bytes(packed)
+    let h = FrameHeader {
+        kind: FrameKind.Service,
+        lane: Lane.Service,
+        sender_id: self_id,
+        topic_id: service_id,
+        schema_id,
+        seq: request_id,
+        send_ts_ns: std.time.wall_ns().to_u64(),
+        payload_len: body.len().to_u32(),
+        checksum: 0u32,
+    }
+    let encoded: Option<Vec<u8>> = try {
+        .Some(encode_frame(h, body.view_of())?)
+    } catch {
+        _ => .None
+    }
+    match encoded {
+        .Some(frame) => {
+            let _ = service_send_raw(fd_raw, addr, frame.view_of())
+        },
+        .None => {},
+    }
+}
+
+pub fn service_worker_loop<
+    Req: bind.Pack + std.Storable + std.Portable,
+    Resp: bind.Pack + std.Storable + std.Portable,
+    H: ServiceHandler<Req, Resp>,
+>(
+    move args: ServiceWorkerArgs,
+) needs { std.sys.Net, std.sys.Clock } {
+    let ServiceWorkerArgs {
+        service_id,
+        schema_id,
+        self_id,
+        chan,
+        fd_raw,
+        stop,
+    } = move args
+    let cache = Vec.new<ServiceCacheEntry>()
+    let running = true
+    while running {
+        if service_stop_requested(stop) {
+            running = false
+        } else {
+            match chan.recv_timeout(5_000_000u64) {
+                Result.Ok(req) => {
+                    if service_stop_requested(stop) {
+                        running = false
+                    } else {
+                        let cached = false
+                        let ci: u64 = 0u64
+                        while ci < cache.len() {
+                            if cache[ci].client_id == req.client_id
+                                && cache[ci].request_id == req.request_id
+                                && cache[ci].addr == req.addr
+                            {
+                                if !service_stop_requested(stop) {
+                                    service_send_response(
+                                        fd_raw,
+                                        self_id,
+                                        service_id,
+                                        schema_id,
+                                        req.request_id,
+                                        req.addr.clone(),
+                                        cache[ci].response.view_of(),
+                                    )
+                                }
+                                cached = true
+                                ci = cache.len()
+                            } else {
+                                ci += 1u64
+                            }
+                        }
+                        if !cached {
+                            let decoded: Option<Req> = try {
+                                .Some(decode_packed<Req>(req.payload.view_of())?)
+                            } catch {
+                                _ => .None
+                            }
+                            match decoded {
+                                .Some(request) => {
+                                    let response = ServiceHandler.handle<H>(move request)
+                                    let packed = encode_packed(move response)
+                                    if packed.len() + 1u64 <= MAX_SERVICE_PAYLOAD
+                                        && !service_stop_requested(stop)
+                                    {
+                                        service_send_response(
+                                            fd_raw,
+                                            self_id,
+                                            service_id,
+                                            schema_id,
+                                            req.request_id,
+                                            req.addr.clone(),
+                                            packed.view_of(),
+                                        )
+                                        if cache.len() >= SERVICE_CACHE_CAP {
+                                            let _ = try {
+                                                Vec.remove<ServiceCacheEntry>(mut cache, 0u64)?
+                                                true
+                                            } catch {
+                                                _ => false
+                                            }
+                                        }
+                                        cache.push(ServiceCacheEntry {
+                                            client_id: req.client_id,
+                                            addr: req.addr,
+                                            request_id: req.request_id,
+                                            response: packed,
+                                        })
+                                    }
+                                },
+                                .None => {},
+                            }
+                        }
+                    }
+                },
+                Result.Err { .. } => {},
+            }
+        }
+    }
+    std.sync.Channel.release(move chan)
+    Shared.release_atomic(move stop)
+}
+
+pub enum ServiceCallResult<Resp: std.Storable + std.Portable> {
+    Ok { value: Resp },
+    Err { error: ServiceError },
+}
+
+pub struct ServiceClient<Req, Resp> {
+    pub name: str,
+    pub service_id: u32,
+    pub schema_id: u64,
+    pub response_schema_id: u64,
+    pub self_id: u64,
+    pub directory: Shared<std.sync.Mutex<ServiceDirectory>>,
+    pub next_request_id: Shared<std.sync.Atomic<u64>>,
+    priv _request: Option<Req>,
+    priv _response: Option<Resp>,
+}
+
+pub struct ServiceCall<Resp: std.Storable + std.Portable> {
+    result_chan: std.sync.Channel<ServiceCallResult<Resp>>,
+    worker: std.sys.Thread<()>,
+    cancel: Shared<std.sync.Atomic<u32>>,
+    priv _response: Option<Resp>,
+}
+
+pub fn ServiceClient.release<Req, Resp>(move c: ServiceClient<Req, Resp>) {
+    Shared.release_mutex(move c.directory)
+    Shared.release_atomic(move c.next_request_id)
+}
+
+pub fn ServiceClient.wait_for_service<Req, Resp>(
+    c: ServiceClient<Req, Resp>,
+    timeout_ms: u64,
+) -> bool needs { std.sys.Clock } {
+    let deadline = std.u64.saturating_add(monotonic_ns(), std.u64.saturating_mul(timeout_ms, 1_000_000u64))
+    let found = false
+    let searching = true
+    while searching {
+        let ep = c.directory.with_mutex(|mut d: ServiceDirectory| -> Option<ServiceEndpoint> {
+            ServiceDirectory.find_matching(d, c.service_id, c.schema_id)
+        })
+        match ep {
+            .Some(_) => {
+                found = true
+                searching = false
+            },
+            .None => {
+                if monotonic_ns() >= deadline {
+                    searching = false
+                } else {
+                    std.time.sleep(std.time.nanos(5_000_000u64))
+                }
+            },
+        }
+    }
+    found
+}
+
+priv fn service_cancel_requested(cancel: Shared<std.sync.Atomic<u32>>) -> bool {
+    let v = cancel.with(|a: std.sync.Atomic<u32>| -> u32 { a.load(std.sync.Ordering.Acquire) })
+    v != 0u32
+}
+
+priv fn service_next_id(next: Shared<std.sync.Atomic<u64>>) -> u64 {
+    let mut_id = next.with(|a: std.sync.Atomic<u64>| -> u64 { a.fetch_add(1u64, std.sync.Ordering.Relaxed) })
+    if mut_id == 0u64 {
+        mut_id = next.with(|a: std.sync.Atomic<u64>| -> u64 { a.fetch_add(1u64, std.sync.Ordering.Relaxed) })
+        if mut_id == 0u64 {
+            mut_id = 1u64
+        }
+    }
+    mut_id
+}
+
+priv fn service_call_impl<Req: bind.Pack, Resp: bind.Pack>(
+    service_id: u32,
+    schema_id: u64,
+    self_id: u64,
+    directory: Shared<std.sync.Mutex<ServiceDirectory>>,
+    next_request_id: Shared<std.sync.Atomic<u64>>,
+    move request: Req,
+    timeout_ms: u64,
+    cancel: Shared<std.sync.Atomic<u32>>,
+) -> Resp needs { std.sys.Net, std.sys.Clock } fails { ServiceError } {
+    let deadline = std.u64.saturating_add(monotonic_ns(), std.u64.saturating_mul(timeout_ms, 1_000_000u64))
+    let selected_ep: Option<ServiceEndpoint> = .None
+    while selected_ep is .None {
+        if service_cancel_requested(cancel) {
+            fail ServiceError.Timeout
+        }
+        let ep = directory.with_mutex(|mut d: ServiceDirectory| -> Option<ServiceEndpoint> {
+            ServiceDirectory.find_matching(d, service_id, schema_id)
+        })
+        match ep {
+            .Some(found) => selected_ep = .Some(found),
+            .None => {
+                if monotonic_ns() >= deadline {
+                    let mism = directory.with_mutex(|mut d: ServiceDirectory| -> Option<u64> {
+                        ServiceDirectory.mismatch_schema(d, service_id, schema_id)
+                    })
+                    match mism {
+                        .Some(remote) => fail ServiceError.SchemaMismatch { local: schema_id, remote },
+                        .None => fail ServiceError.NoServer,
+                    }
+                }
+                let now = monotonic_ns()
+                let remain = deadline - now
+                let sleep_ns = if remain < 5_000_000u64 { remain } else { 5_000_000u64 }
+                if sleep_ns > 0u64 {
+                    std.time.sleep(std.time.nanos(sleep_ns))
+                }
+            },
+        }
+    }
+    let endpoint = match selected_ep {
+        .Some(ep) => ep,
+        .None => fail ServiceError.NoServer,
+    }
+    let dest: std.sys.SocketAddr = try {
+        std.sys.SocketAddr.parse_ip(endpoint.host.clone(), endpoint.control_port)?
+    } catch {
+        _ => fail ServiceError.SendFailed,
+    }
+
+    let packed = encode_packed(move request)
+    if packed.len() + 1u64 > MAX_SERVICE_PAYLOAD {
+        fail ServiceError.TooLarge
+    }
+    let body = Vec.with_capacity_u8(packed.len() + 1u64)
+    body.push_byte(SERVICE_REQUEST_TAG)
+    body.push_bytes(packed.view_of())
+    let request_id = service_next_id(next_request_id)
+    let h = FrameHeader {
+        kind: FrameKind.Service,
+        lane: Lane.Service,
+        sender_id: self_id,
+        topic_id: service_id,
+        schema_id,
+        seq: request_id,
+        send_ts_ns: std.time.wall_ns().to_u64(),
+        payload_len: body.len().to_u32(),
+        checksum: 0u32,
+    }
+    let frame: Vec<u8> = try {
+        encode_frame(h, body.view_of())?
+    } catch {
+        _ => fail ServiceError.TooLarge,
+    }
+    let fd_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.bind_udp(std.sys.SocketAddr.unspecified(0u16))?)
+    } catch {
+        _ => .None,
+    }
+    let sock = match fd_opt {
+        .Some(s) => s,
+        .None => fail ServiceError.SendFailed,
+    }
+    let nb = try {
+        std.sys.Net.set_nonblocking(sock, true)?
+        true
+    } catch {
+        _ => false
+    }
+    if !nb {
+        std.sys.Net.close_quiet(move sock)
+        fail ServiceError.SendFailed
+    }
+    let buf = std.bytes.Bytes.with_capacity(HEADER_BYTES + MAX_SERVICE_PAYLOAD)
+    let next_send = monotonic_ns()
+    let response_opt: Option<Resp> = .None
+    let running = true
+    while running {
+        if service_cancel_requested(cancel) {
+            std.sys.Net.close_quiet(move sock)
+            fail ServiceError.Timeout
+        }
+        let alive = directory.with_mutex(|mut d: ServiceDirectory| -> bool {
+            ServiceDirectory.server_matches(d, endpoint.robot_id, service_id, schema_id)
+        })
+        if !alive {
+            std.sys.Net.close_quiet(move sock)
+            fail ServiceError.Timeout
+        }
+        let now = monotonic_ns()
+        if now >= next_send {
+            let sent: bool = try {
+                let _ = std.sys.Net.send_to(sock, dest, frame.view_of())?
+                true
+            } catch {
+                _ => false
+            }
+            if !sent {
+                std.sys.Net.close_quiet(move sock)
+                fail ServiceError.SendFailed
+            }
+            next_send = std.u64.saturating_add(now, SERVICE_RETRY_NS)
+        }
+        let draining = true
+        while draining {
+            buf.clear()
+            let got: Option<std.sys.DatagramInfo> = try {
+                .Some(std.sys.Net.recv_from(sock, mut buf, HEADER_BYTES + MAX_SERVICE_PAYLOAD)?)
+            } catch {
+                _ => .None
+            }
+            match got {
+                .None => draining = false,
+                .Some(info) => {
+                    if info.len >= HEADER_BYTES {
+                        let frame_bytes = buf.view_of()[0u64..info.len]
+                        let decoded: Option<(FrameHeader, Vec<u8>)> = try {
+                            .Some(decode_service_frame(frame_bytes)?)
+                        } catch {
+                            _ => .None
+                        }
+                        match decoded {
+                            .Some((rh, rbody)) => {
+                                if info.addr == dest
+                                    && rh.sender_id == endpoint.robot_id
+                                    && rh.topic_id == service_id
+                                    && rh.schema_id == schema_id
+                                    && rh.seq == request_id
+                                    && rbody.len() >= 1u64
+                                    && rbody[0] == SERVICE_RESPONSE_TAG
+                                {
+                                    let resp: Resp = try {
+                                        decode_packed<Resp>(rbody.view_of()[1u64..])?
+                                    } catch {
+                                        _ => {
+                                            std.sys.Net.close_quiet(move sock)
+                                            fail ServiceError.Malformed
+                                        },
+                                    }
+                                    response_opt = .Some(resp)
+                                    running = false
+                                    draining = false
+                                }
+                            },
+                            .None => {},
+                        }
+                    }
+                },
+            }
+        }
+        if running {
+            let now2 = monotonic_ns()
+            if now2 >= deadline {
+                std.sys.Net.close_quiet(move sock)
+                fail ServiceError.Timeout
+            }
+            let remain = deadline - now2
+            let wait_ns = if remain < 2_000_000u64 { remain } else { 2_000_000u64 }
+            if wait_ns > 0u64 {
+                std.time.sleep(std.time.nanos(wait_ns))
+            }
+        }
+    }
+    std.sys.Net.close_quiet(move sock)
+    match response_opt {
+        .Some(resp) => resp,
+        .None => fail ServiceError.Timeout,
+    }
+}
+
+pub fn ServiceClient.call<Req: bind.Pack + std.Storable + std.Portable, Resp: bind.Pack + std.Storable + std.Portable>(
+    c: ServiceClient<Req, Resp>,
+    move request: Req,
+    timeout_ms: u64,
+) -> Resp needs { std.sys.Net, std.sys.Clock } fails { ServiceError } {
+    let cancel = Shared.new_atomic<u32>(0u32)
+    let outcome: ServiceCallResult<Resp> = try {
+        .Ok { value: service_call_impl(
+            c.service_id,
+            c.schema_id,
+            c.self_id,
+            c.directory,
+            c.next_request_id,
+            move request,
+            timeout_ms,
+            cancel,
+        )? }
+    } catch {
+        e => .Err { error: e },
+    }
+    Shared.release_atomic(move cancel)
+    match outcome {
+        .Ok { value } => value,
+        .Err { error } => fail error,
+    }
+}
+
+priv struct ServiceCallWorkerArgs<Req: std.Storable + std.Portable, Resp: std.Storable + std.Portable> {
+    service_id: u32,
+    schema_id: u64,
+    self_id: u64,
+    directory: Shared<std.sync.Mutex<ServiceDirectory>>,
+    next_request_id: Shared<std.sync.Atomic<u64>>,
+    request: Req,
+    timeout_ms: u64,
+    cancel: Shared<std.sync.Atomic<u32>>,
+    result: std.sync.Sink<ServiceCallResult<Resp>>,
+}
+
+priv fn service_call_worker<Req: bind.Pack + std.Storable + std.Portable, Resp: bind.Pack + std.Storable + std.Portable>(
+    move args: ServiceCallWorkerArgs<Req, Resp>,
+) needs { std.sys.Net, std.sys.Clock } {
+    let ServiceCallWorkerArgs {
+        service_id,
+        schema_id,
+        self_id,
+        directory,
+        next_request_id,
+        request,
+        timeout_ms,
+        cancel,
+        result,
+    } = move args
+    let outcome: ServiceCallResult<Resp> = try {
+        .Ok { value: service_call_impl(
+            service_id,
+            schema_id,
+            self_id,
+            directory,
+            next_request_id,
+            move request,
+            timeout_ms,
+            cancel,
+        )? }
+    } catch {
+        e => .Err { error: e },
+    }
+    let _ = std.sync.Sink.send(result, outcome)
+    std.sync.Sink.release(move result)
+    Shared.release_mutex(move directory)
+    Shared.release_atomic(move next_request_id)
+    Shared.release_atomic(move cancel)
+}
+
+pub fn ServiceClient.call_async<Req: bind.Pack + std.Storable + std.Portable, Resp: bind.Pack + std.Storable + std.Portable>(
+    c: ServiceClient<Req, Resp>,
+    move request: Req,
+    timeout_ms: u64,
+) -> ServiceCall<Resp> needs { std.sys.Threads, std.sys.Net, std.sys.Clock } fails { ServiceError } {
+    let ch = std.sync.Channel.new<ServiceCallResult<Resp>>(1u64)
+    let sink = std.sync.Channel.sink(ch)
+    let cancel = Shared.new_atomic<u32>(0u32)
+    let args = ServiceCallWorkerArgs {
+        service_id: c.service_id,
+        schema_id: c.schema_id,
+        self_id: c.self_id,
+        directory: Shared.share(c.directory),
+        next_request_id: Shared.share(c.next_request_id),
+        request,
+        timeout_ms,
+        cancel: Shared.share(cancel),
+        result: sink,
+    }
+    match std.sys.Thread.spawn(move args, { move a => service_call_worker(move a) }) {
+        Result.Ok(worker) => ServiceCall {
+            result_chan: ch,
+            worker,
+            cancel,
+            _response: .None,
+        },
+        Result.Err(err) => {
+            let std.sys.Thread.SpawnError { arg, error } = move err
+            let _ = error
+            let ServiceCallWorkerArgs {
+                directory,
+                next_request_id,
+                cancel: worker_cancel,
+                result,
+                ..
+            } = move arg
+            std.sync.Sink.release(move result)
+            Shared.release_mutex(move directory)
+            Shared.release_atomic(move next_request_id)
+            Shared.release_atomic(move worker_cancel)
+            std.sync.Channel.release(move ch)
+            Shared.release_atomic(move cancel)
+            fail ServiceError.SendFailed
+        },
+    }
+}
+
+pub fn ServiceCall.wait<Resp: std.Storable + std.Portable>(move c: ServiceCall<Resp>) -> Resp fails { ServiceError } {
+    let ServiceCall { result_chan, worker, cancel, _response } = move c
+    let got: Option<ServiceCallResult<Resp>> = try {
+        .Some(std.sync.Channel.recv(result_chan)?)
+    } catch {
+        _ => .None,
+    }
+    let _ = std.sys.Thread.join(move worker)
+    std.sync.Channel.release(move result_chan)
+    Shared.release_atomic(move cancel)
+    match got {
+        .Some(.Ok { value }) => value,
+        .Some(.Err { error }) => fail error,
+        .None => fail ServiceError.Malformed,
+    }
+}
+
+pub fn ServiceCall.release<Resp: std.Storable + std.Portable>(move c: ServiceCall<Resp>) {
+    let ServiceCall { result_chan, worker, cancel, _response } = move c
+    let _ = cancel.with(|a: std.sync.Atomic<u32>| -> u32 { a.store(1u32, std.sync.Ordering.Release); 0u32 })
+    let _ = std.sys.Thread.join(move worker)
+    std.sync.Channel.release(move result_chan)
+    Shared.release_atomic(move cancel)
+}

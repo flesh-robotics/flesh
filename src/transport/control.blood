@@ -21,6 +21,7 @@ pub struct SubRoute {
 pub struct RecvArgs {
     pub fd: std.os.Fd,
     pub routes: Vec<SubRoute>,
+    pub service_routes: Vec<ServiceRoute>,
     pub stop: Shared<std.sync.Atomic<u32>>,
 }
 
@@ -55,28 +56,22 @@ priv fn stop_requested(stop: Shared<std.sync.Atomic<u32>>) -> bool {
     v != 0
 }
 
-priv fn recv_one(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> u64 needs { std.sys.Net } {
-    try {
-        let info = std.sys.Net.recv_from(fd, mut buf, 2048)?
-        info.len
-    } catch {
-        _ => 0u64,
-    }
-}
-
 pub fn cleanup_recv_args(move args: RecvArgs) needs { std.sys.Net } {
-    let RecvArgs { fd, routes, stop } = move args
+    let RecvArgs { fd, routes, service_routes, stop } = move args
     std.sys.Net.close_quiet(move fd)
     Vec.drain_with<SubRoute>(move routes, |move r: SubRoute| {
         let SubRoute { tx, stats, .. } = move r
         LatestProducer.release(move tx)
         Shared.release(move stats)
     })
+    Vec.drain_with<ServiceRoute>(move service_routes, |move r: ServiceRoute| {
+        std.sync.Sink.release(move r.sink)
+    })
     Shared.release(move stop)
 }
 
 pub fn recv_loop(move args: RecvArgs) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
-    let RecvArgs { fd, routes, stop } = move args
+    let RecvArgs { fd, routes, service_routes, stop } = move args
     let poller: Option<std.sys.Poller> = try {
         .Some(std.sys.Poll.open()?)
     } catch {
@@ -84,7 +79,7 @@ pub fn recv_loop(move args: RecvArgs) needs { std.sys.Net, std.sys.Clock, std.sy
     }
     match poller {
         .None => {
-            cleanup_recv_args(RecvArgs { fd, routes, stop })
+            cleanup_recv_args(RecvArgs { fd, routes, service_routes, stop })
         }
         .Some(p) => {
             let raw = std.os.into_raw(move fd)
@@ -98,10 +93,11 @@ pub fn recv_loop(move args: RecvArgs) needs { std.sys.Net, std.sys.Clock, std.sy
             }
             if !registered {
                 try { std.sys.Poll.close(mut p)?; true } catch { _ => false }
-                cleanup_recv_args(RecvArgs { fd: owned, routes, stop })
+                cleanup_recv_args(RecvArgs { fd: owned, routes, service_routes, stop })
                 return
             }
-            let buf = std.bytes.Bytes.with_capacity(2048)
+            let recv_cap = HEADER_BYTES + MAX_SERVICE_PAYLOAD
+            let buf = std.bytes.Bytes.with_capacity(recv_cap)
             let ready = Vec.with_capacity<std.sys.PollEvent>(std.sys.POLL_BATCH)
             let running: bool = true
             while running {
@@ -122,18 +118,31 @@ pub fn recv_loop(move args: RecvArgs) needs { std.sys.Net, std.sys.Clock, std.sy
                     let draining: bool = true
                     while draining {
                         buf.clear()
-                        let n = recv_one(owned, mut buf)
-                        if n > 0 {
-                            let frame = buf.view_of()
-                            handle_datagram(frame[0..n], routes)
-                        } else {
-                            draining = false
+                        let info: Option<std.sys.DatagramInfo> = try {
+                            .Some(std.sys.Net.recv_from(owned, mut buf, recv_cap)?)
+                        } catch {
+                            _ => .None
+                        }
+                        match info {
+                            .Some(info) => {
+                                let n = info.len
+                                if n > 0u64 {
+                                    let frame = buf.view_of()
+                                    handle_datagram_with_services(
+                                        frame[0u64..n],
+                                        info.addr,
+                                        routes,
+                                        service_routes,
+                                    )
+                                }
+                            },
+                            .None => draining = false,
                         }
                     }
                 }
             }
             try { std.sys.Poll.close(mut p)?; true } catch { _ => false }
-            cleanup_recv_args(RecvArgs { fd: owned, routes, stop })
+            cleanup_recv_args(RecvArgs { fd: owned, routes, service_routes, stop })
         }
     }
 }
@@ -194,5 +203,53 @@ pub fn handle_datagram(frame: [u8], routes: Vec<SubRoute>) needs { std.sys.Clock
                 i += 1
             }
         }
+    }
+}
+
+pub fn handle_datagram_with_services(
+    frame: [u8],
+    addr: std.sys.SocketAddr,
+    routes: Vec<SubRoute>,
+    service_routes: Vec<ServiceRoute>,
+) needs { std.sys.Clock } {
+    let kind: Option<FrameKind> = try {
+        .Some(parse_header(frame)?.kind)
+    } catch {
+        _ => .None,
+    }
+    match kind {
+        .Some(FrameKind.Service) => {
+            let decoded: Option<(FrameHeader, Vec<u8>)> = try {
+                .Some(decode_service_frame(frame)?)
+            } catch {
+                _ => .None,
+            }
+            match decoded {
+                .Some((h, body)) => {
+                    if body.len() >= 1u64 && body[0] == SERVICE_REQUEST_TAG {
+                        let sr = service_routes.view_of()
+                        let i: u64 = 0u64
+                        let sent = false
+                        while i < sr.len() && !sent {
+                            if sr[i].service_id == h.topic_id && sr[i].schema_id == h.schema_id {
+                                let req = ServiceRawRequest {
+                                    client_id: h.sender_id,
+                                    addr,
+                                    request_id: h.seq,
+                                    payload: body.view_of()[1u64..].to_vec(),
+                                }
+                                let _ = sr[i].sink.try_send(move req)
+                                sent = true
+                            }
+                            i += 1u64
+                        }
+                    }
+                },
+                .None => {},
+            }
+        },
+        _ => {
+            handle_datagram(frame, routes)
+        },
     }
 }

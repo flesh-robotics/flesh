@@ -68,14 +68,26 @@ pub struct Node {
     priv params: Vec<ParamMeta>,
     priv param_section_bytes: u64,
     priv param_env: Option<str>,
+    priv services: Vec<ServiceMeta>,
+    priv service_section_bytes: u64,
+    priv service_directory: Shared<std.sync.Mutex<ServiceDirectory>>,
+    priv service_routes: Vec<ServiceRoute>,
+    priv service_workers: Vec<std.sys.Thread<()>>,
+    priv stop: Shared<std.sync.Atomic<u32>>,
+    priv service_stop: Shared<std.sync.Atomic<u32>>,
+    priv control_raw: i32,
 }
 
 pub struct RunningNode {
     priv handle: std.sys.Thread<()>,
     priv bulk_handle: std.sys.Thread<()>,
     priv writers: Vec<std.sys.Thread<()>>,
+    priv service_workers: Vec<std.sys.Thread<()>>,
+    priv service_directory: Shared<std.sync.Mutex<ServiceDirectory>>,
     priv discovery: Option<std.sys.Thread<()>>,
+    priv robot_id: u64,
     priv stop: Shared<std.sync.Atomic<u32>>,
+    priv service_stop: Shared<std.sync.Atomic<u32>>,
 }
 
 priv fn bind_control(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
@@ -188,6 +200,11 @@ pub fn Node.new(config: NodeConfig) -> Node needs { std.sys.Net } fails { std.sy
         discovery_port: config.discovery_port,
         peers: config.peers.clone(),
     }
+    let control_raw = std.os.into_raw(move fd)
+    let fd = std.os.from_raw(control_raw)
+    let service_directory = std.sync.Shared.new_mutex<ServiceDirectory>(ServiceDirectory.new())
+    let stop = std.sync.Shared.new_atomic<u32>(0u32)
+    let service_stop = std.sync.Shared.new_atomic<u32>(0u32)
     Node {
         name: "".clone(),
         config: cfg,
@@ -202,6 +219,14 @@ pub fn Node.new(config: NodeConfig) -> Node needs { std.sys.Net } fails { std.sy
         params: Vec.new<ParamMeta>(),
         param_section_bytes: 2u64,
         param_env: .None,
+        services: Vec.new<ServiceMeta>(),
+        service_section_bytes: 2u64,
+        service_directory,
+        service_routes: Vec.new<ServiceRoute>(),
+        service_workers: Vec.new_linear<std.sys.Thread<()>>(),
+        stop,
+        service_stop,
+        control_raw,
     }
 }
 
@@ -400,6 +425,127 @@ pub fn Node.param_str(mut n: Node, name: str, default: str) -> str fails { Param
     value
 }
 
+pub fn Node.advertise_service<
+    Req: bind.Pack + Message + Service + std.Storable + std.Portable,
+    Resp: bind.Pack + Message + std.Storable + std.Portable,
+    H: ServiceHandler<Req, Resp>,
+>(
+    mut n: Node,
+    name: str,
+) -> () needs { std.sys.Threads, std.sys.Net, std.sys.Clock } fails { ServiceError } {
+    try {
+        check_topic_name(name)?
+    } catch {
+        TopicError.NameTooLong => fail ServiceError.TooLarge,
+        _ => fail ServiceError.InvalidName,
+    }
+    let i: u64 = 0u64
+    while i < n.services.len() {
+        if n.services[i].name == name {
+            fail ServiceError.DuplicateService
+        }
+        i += 1u64
+    }
+    if n.services.len() >= MAX_SERVICE_COUNT {
+        fail ServiceError.TooLarge
+    }
+    let response_schema = Message.schema_id<Resp>()
+    let expected_response = Service.response_schema_id<Req>()
+    if response_schema != expected_response {
+        fail ServiceError.SchemaMismatch { local: expected_response, remote: response_schema }
+    }
+    let type_name = Service.service_type_name<Req>()
+    let schema_id = Service.service_schema_id<Req>()
+    let name_bytes = std.bytes.of_str(name)
+    let name_len = name_bytes.view_of().len()
+    let type_bytes = std.bytes.of_str(type_name)
+    let type_len = type_bytes.view_of().len()
+    if name_len == 0u64 || name_len > MAX_SERVICE_NAME || type_len == 0u64
+        || type_len > MAX_SERVICE_TYPE
+    {
+        fail ServiceError.TooLarge
+    }
+    let entry_len = 16u64 + name_len + type_len
+    if n.service_section_bytes + entry_len > MAX_SERVICE_SECTION {
+        fail ServiceError.TooLarge
+    }
+    let service_id = topic_id_of(name)
+    let ch = std.sync.Channel.new<ServiceRawRequest>(64u64)
+    let sink = ch.sink()
+    let args = ServiceWorkerArgs {
+        service_id,
+        schema_id,
+        self_id: n.config.robot_id,
+        chan: ch,
+        fd_raw: n.control_raw,
+        stop: Shared.share(n.service_stop),
+    }
+    match std.sys.Thread.spawn(move args, { move a => service_worker_loop<Req, Resp, H>(move a) }) {
+        Result.Ok(worker) => {
+            n.service_workers.push_linear(move worker)
+        },
+        Result.Err(err) => {
+            let std.sys.Thread.SpawnError { arg, error } = move err
+            let _ = error
+            let ServiceWorkerArgs { chan, stop: worker_stop, .. } = move arg
+            std.sync.Channel.release(move chan)
+            Shared.release_atomic(move worker_stop)
+            std.sync.Sink.release(move sink)
+            fail ServiceError.SendFailed
+        },
+    }
+    n.service_section_bytes += entry_len
+    n.services.push(ServiceMeta {
+        name: name.clone(),
+        service_id,
+        schema_id,
+        type_name: type_name.clone(),
+    })
+    n.service_routes.push(ServiceRoute { service_id, schema_id, sink })
+    let snapshot = n.services.clone()
+    let rid = n.config.robot_id
+    let cport = n.config.control_port
+    let _ = n.service_directory.with_mutex(|mut d: ServiceDirectory| -> bool {
+        ServiceDirectory.update_server(mut d, rid, "127.0.0.1".clone(), cport, snapshot)
+        true
+    })
+    ()
+}
+
+pub fn Node.create_service_client<Req: bind.Pack + Message + Service + std.Storable + std.Portable, Resp: bind.Pack + Message + std.Storable + std.Portable>(
+    n: Node,
+    name: str,
+) -> ServiceClient<Req, Resp> needs { std.sys.Clock } fails { ServiceError } {
+    try {
+        check_topic_name(name)?
+    } catch {
+        _ => fail ServiceError.InvalidName,
+    }
+    let response_schema = Message.schema_id<Resp>()
+    let expected_response = Service.response_schema_id<Req>()
+    if response_schema != expected_response {
+        fail ServiceError.SchemaMismatch { local: expected_response, remote: response_schema }
+    }
+    let schema_id = Service.service_schema_id<Req>()
+    let service_id = topic_id_of(name)
+    let seed0 = std.time.wall_ns().to_u64()
+        ^ (std.os.current_pid().to_u64() << 32u64)
+        ^ (service_id.to_u64() << 1u64)
+    let seed = if seed0 == 0u64 { 1u64 } else { seed0 }
+    let client = ServiceClient<Req, Resp> {
+        name: name.clone(),
+        service_id,
+        schema_id,
+        response_schema_id: response_schema,
+        self_id: n.config.robot_id,
+        directory: Shared.share(n.service_directory),
+        next_request_id: Shared.new_atomic<u64>(seed),
+        _request: .None,
+        _response: .None,
+    }
+    client
+}
+
 pub fn Node.advertise<M: bind.Pack + Message>(mut n: Node, name: str, lane: Lane) -> Publisher<M> fails { TopicError } {
     Node.advertise_with_schema<M>(mut n, name, lane, Message.schema_id<M>())?
 }
@@ -499,8 +645,44 @@ pub fn Node.subscribe_tensor(mut n: Node, name: str) -> TensorSubscriber fails {
     s
 }
 
+priv fn request_stop(stop: Shared<std.sync.Atomic<u32>>) {
+    let _ = stop.with(|a: std.sync.Atomic<u32>| -> u32 { a.store(1u32, std.sync.Ordering.Release); 0u32 })
+}
+
+priv fn stop_join_service_workers(
+    move workers: Vec<std.sys.Thread<()>>,
+    stop: Shared<std.sync.Atomic<u32>>,
+) {
+    request_stop(stop)
+    Vec.drain_with<std.sys.Thread<()>>(move workers, |move t: std.sys.Thread<()>| {
+        let _ = std.sys.Thread.join(move t)
+    })
+}
+
 pub fn Node.release(move n: Node) needs { std.sys.Net } {
-    let Node { fd, tcp, peers, peer_gen, routes, tensor_routes, tensor_sends, .. } = move n
+    let Node {
+        config,
+        fd,
+        tcp,
+        peers,
+        peer_gen,
+        routes,
+        tensor_routes,
+        tensor_sends,
+        service_directory,
+        service_routes,
+        service_workers,
+        stop,
+        service_stop,
+        ..
+    } = move n
+    stop_join_service_workers(move service_workers, service_stop)
+    let _ = service_directory.with_mutex(|mut d: ServiceDirectory| -> bool {
+        ServiceDirectory.remove_server(mut d, config.robot_id)
+    })
+    Vec.drain_with<ServiceRoute>(move service_routes, |move r: ServiceRoute| {
+        std.sync.Sink.release(move r.sink)
+    })
     std.sys.Net.close_quiet(move fd)
     std.sys.Net.close_quiet(move tcp)
     std.sync.Shared.release_mutex(move peers)
@@ -518,6 +700,9 @@ pub fn Node.release(move n: Node) needs { std.sys.Net } {
     Vec.drain_with<BulkOutbox>(move tensor_sends, |move ob: BulkOutbox| {
         release_bulk_outbox(move ob)
     })
+    std.sync.Shared.release_mutex(move service_directory)
+    std.sync.Shared.release_atomic(move service_stop)
+    std.sync.Shared.release_atomic(move stop)
 }
 
 priv fn cleanup_spawn_args(move args: RecvArgs) needs { std.sys.Net } {
@@ -541,7 +726,7 @@ pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Thre
         robot_id: n.config.robot_id,
         topics: n.entries.clone(),
         params: n.params.clone(),
-        services: Vec.new<ServiceMeta>(),
+        services: n.services.clone(),
     }
     let metadata_bytes: Vec<u8> = try {
         encode_metadata(meta_probe)?
@@ -552,13 +737,27 @@ pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Thre
             fail std.sys.io(std.sys.IoKind.Invalid, "node metadata exceeds size limit")
         },
     }
-    let Node { name, config, fd, tcp, peers, peer_gen, entries, routes, tensor_routes, tensor_sends, .. } = move n
+    let Node {
+        config,
+        fd,
+        tcp,
+        peers,
+        peer_gen,
+        routes,
+        tensor_routes,
+        tensor_sends,
+        service_directory,
+        service_routes,
+        service_workers,
+        stop,
+        service_stop,
+        ..
+    } = move n
     let robot_id = config.robot_id
     let control_port = config.control_port
     let bulk_port = config.bulk_port
     let discovery_port = config.discovery_port
-    let stop = std.sync.Shared.new_atomic<u32>(0u32)
-    let udp_args = RecvArgs { fd, routes, stop: std.sync.Shared.share(stop) }
+    let udp_args = RecvArgs { fd, routes, service_routes, stop: std.sync.Shared.share(stop) }
     let bulk_args = BulkListenArgs { listener: tcp, routes: tensor_routes, stop: std.sync.Shared.share(stop), bulk_port: bulk_port }
     let handle: std.sys.Thread<()> = try {
         spawn_recv(move udp_args)?
@@ -568,8 +767,11 @@ pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Thre
             Vec.drain_with<BulkOutbox>(move tensor_sends, |move ob: BulkOutbox| {
                 release_bulk_outbox(move ob)
             })
+            stop_join_service_workers(move service_workers, service_stop)
+            std.sync.Shared.release_mutex(move service_directory)
             std.sync.Shared.release_mutex(move peers)
             std.sync.Shared.release_atomic(move peer_gen)
+            std.sync.Shared.release_atomic(move service_stop)
             std.sync.Shared.release_atomic(move stop)
             fail err
         },
@@ -578,13 +780,17 @@ pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Thre
         spawn_bulk_listener(move bulk_args)?
     } catch {
         err => {
-            let _ = stop.with(|a: std.sync.Atomic<u32>| -> u32 { a.store(1u32, std.sync.Ordering.Release); 0u32 })
+            request_stop(stop)
+            request_stop(service_stop)
             let _ = std.sys.Thread.join(move handle)
             Vec.drain_with<BulkOutbox>(move tensor_sends, |move ob: BulkOutbox| {
                 release_bulk_outbox(move ob)
             })
+            stop_join_service_workers(move service_workers, service_stop)
+            std.sync.Shared.release_mutex(move service_directory)
             std.sync.Shared.release_mutex(move peers)
             std.sync.Shared.release_atomic(move peer_gen)
+            std.sync.Shared.release_atomic(move service_stop)
             std.sync.Shared.release_atomic(move stop)
             fail err
         },
@@ -601,7 +807,8 @@ pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Thre
         }
         match popped {
             .None => {
-                let _ = stop.with(|a: std.sync.Atomic<u32>| -> u32 { a.store(1u32, std.sync.Ordering.Release); 0u32 })
+                request_stop(stop)
+                request_stop(service_stop)
                 Vec.drain_with<std.sys.Thread<()>>(move writers, |move t: std.sys.Thread<()>| {
                     let _ = std.sys.Thread.join(move t)
                 })
@@ -610,8 +817,11 @@ pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Thre
                 })
                 let _ = std.sys.Thread.join(move bulk_handle)
                 let _ = std.sys.Thread.join(move handle)
+                stop_join_service_workers(move service_workers, service_stop)
+                std.sync.Shared.release_mutex(move service_directory)
                 std.sync.Shared.release_mutex(move peers)
                 std.sync.Shared.release_atomic(move peer_gen)
+                std.sync.Shared.release_atomic(move service_stop)
                 std.sync.Shared.release_atomic(move stop)
                 fail std.sys.io(std.sys.IoKind.Invalid, "writer outbox")
             }
@@ -627,7 +837,8 @@ pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Thre
                     spawn_bulk_writer(move args)?
                 } catch {
                     err => {
-                        let _ = stop.with(|a: std.sync.Atomic<u32>| -> u32 { a.store(1u32, std.sync.Ordering.Release); 0u32 })
+                        request_stop(stop)
+                        request_stop(service_stop)
                         Vec.drain_with<std.sys.Thread<()>>(move writers, |move t: std.sys.Thread<()>| {
                             let _ = std.sys.Thread.join(move t)
                         })
@@ -636,8 +847,11 @@ pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Thre
                         })
                         let _ = std.sys.Thread.join(move bulk_handle)
                         let _ = std.sys.Thread.join(move handle)
+                        stop_join_service_workers(move service_workers, service_stop)
+                        std.sync.Shared.release_mutex(move service_directory)
                         std.sync.Shared.release_mutex(move peers)
                         std.sync.Shared.release_atomic(move peer_gen)
+                        std.sync.Shared.release_atomic(move service_stop)
                         std.sync.Shared.release_atomic(move stop)
                         fail err
                     },
@@ -653,20 +867,34 @@ pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Thre
     if discovery_port == 0u16 {
         std.sync.Shared.release_mutex(move peers)
         std.sync.Shared.release_atomic(move peer_gen)
-        RunningNode { handle, bulk_handle, writers, discovery: .None, stop }
+        RunningNode {
+            handle,
+            bulk_handle,
+            writers,
+            service_workers,
+            service_directory,
+            discovery: .None,
+            robot_id,
+            stop,
+            service_stop,
+        }
     } else {
         let socks = try {
             open_discovery(discovery_port)?
         } catch {
             err => {
-                let _ = stop.with(|a: std.sync.Atomic<u32>| -> u32 { a.store(1u32, std.sync.Ordering.Release); 0u32 })
+                request_stop(stop)
+                request_stop(service_stop)
                 Vec.drain_with<std.sys.Thread<()>>(move writers, |move t: std.sys.Thread<()>| {
                     let _ = std.sys.Thread.join(move t)
                 })
                 let _ = std.sys.Thread.join(move bulk_handle)
                 let _ = std.sys.Thread.join(move handle)
+                stop_join_service_workers(move service_workers, service_stop)
+                std.sync.Shared.release_mutex(move service_directory)
                 std.sync.Shared.release_mutex(move peers)
                 std.sync.Shared.release_atomic(move peer_gen)
+                std.sync.Shared.release_atomic(move service_stop)
                 std.sync.Shared.release_atomic(move stop)
                 fail err
             },
@@ -682,29 +910,58 @@ pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Thre
             shared_separate: socks.shared_separate,
             peers,
             gen: peer_gen,
+            services: std.sync.Shared.share(service_directory),
             stop: std.sync.Shared.share(stop),
         }
         let disc_handle: std.sys.Thread<()> = try {
             spawn_discovery(move disc_args)?
         } catch {
             err => {
-                let _ = stop.with(|a: std.sync.Atomic<u32>| -> u32 { a.store(1u32, std.sync.Ordering.Release); 0u32 })
+                request_stop(stop)
+                request_stop(service_stop)
                 Vec.drain_with<std.sys.Thread<()>>(move writers, |move t: std.sys.Thread<()>| {
                     let _ = std.sys.Thread.join(move t)
                 })
                 let _ = std.sys.Thread.join(move bulk_handle)
                 let _ = std.sys.Thread.join(move handle)
+                stop_join_service_workers(move service_workers, service_stop)
+                std.sync.Shared.release_mutex(move service_directory)
+                std.sync.Shared.release_atomic(move service_stop)
                 std.sync.Shared.release_atomic(move stop)
                 fail err
             },
         }
-        RunningNode { handle, bulk_handle, writers, discovery: .Some(disc_handle), stop }
+        RunningNode {
+            handle,
+            bulk_handle,
+            writers,
+            service_workers,
+            service_directory,
+            discovery: .Some(disc_handle),
+            robot_id,
+            stop,
+            service_stop,
+        }
     }
 }
 
 pub fn RunningNode.stop(move r: RunningNode) {
-    let RunningNode { handle, bulk_handle, writers, discovery, stop } = move r
-    let _ = stop.with(|a: std.sync.Atomic<u32>| -> u32 { a.store(1u32, std.sync.Ordering.Release); 0u32 })
+    let RunningNode {
+        handle,
+        bulk_handle,
+        writers,
+        service_workers,
+        service_directory,
+        discovery,
+        robot_id,
+        stop,
+        service_stop,
+    } = move r
+    request_stop(service_stop)
+    Vec.drain_with<std.sys.Thread<()>>(move service_workers, |move t: std.sys.Thread<()>| {
+        let _ = std.sys.Thread.join(move t)
+    })
+    request_stop(stop)
     Vec.drain_with<std.sys.Thread<()>>(move writers, |move t: std.sys.Thread<()>| {
         let _ = std.sys.Thread.join(move t)
     })
@@ -713,9 +970,14 @@ pub fn RunningNode.stop(move r: RunningNode) {
     match move discovery {
         .Some(dh) => {
             let _ = std.sys.Thread.join(move dh)
-        }
+        },
         .None => {}
     }
+    let _ = service_directory.with_mutex(|mut d: ServiceDirectory| -> bool {
+        ServiceDirectory.remove_server(mut d, robot_id)
+    })
+    std.sync.Shared.release_mutex(move service_directory)
+    std.sync.Shared.release_atomic(move service_stop)
     std.sync.Shared.release_atomic(move stop)
 }
 

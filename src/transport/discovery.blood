@@ -659,11 +659,12 @@ pub struct DiscoveryArgs {
     pub shared_separate: bool,
     pub peers: Shared<std.sync.Mutex<PeerTable>>,
     pub gen: Shared<std.sync.Atomic<u64>>,
+    pub services: Shared<std.sync.Mutex<ServiceDirectory>>,
     pub stop: Shared<std.sync.Atomic<u32>>,
 }
 
 pub fn cleanup_discovery_args(move args: DiscoveryArgs) needs { std.sys.Net } {
-    let DiscoveryArgs { own_raw, shared_raw, shared_separate, peers, gen, stop, .. } = move args
+    let DiscoveryArgs { own_raw, shared_raw, shared_separate, peers, gen, services, stop, .. } = move args
     let own_f = std.os.from_raw(own_raw)
     std.sys.Net.close_quiet(move own_f)
     if shared_separate {
@@ -672,6 +673,7 @@ pub fn cleanup_discovery_args(move args: DiscoveryArgs) needs { std.sys.Net } {
     }
     std.sync.Shared.release_mutex(move peers)
     Shared.release_atomic(move gen)
+    std.sync.Shared.release_mutex(move services)
     Shared.release(move stop)
 }
 
@@ -715,6 +717,7 @@ priv fn drain_discovery(
     robot_id: u64,
     peers: Shared<std.sync.Mutex<PeerTable>>,
     gen: Shared<std.sync.Atomic<u64>>,
+    services: Shared<std.sync.Mutex<ServiceDirectory>>,
     mut sources: Vec<std.sys.SocketAddr>,
 ) needs { std.sys.Net, std.sys.Clock } {
     let f = std.os.from_raw(raw)
@@ -760,6 +763,9 @@ priv fn drain_discovery(
                                     let removed = peers.with_mutex(|mut t: PeerTable| -> bool {
                                         PeerTable.remove(mut t, b.robot_id)
                                     })
+                                    let _ = services.with_mutex(|mut d: ServiceDirectory| -> bool {
+                                        ServiceDirectory.remove_server(mut d, b.robot_id)
+                                    })
                                     if removed {
                                         bump_peer_gen(gen)
                                     }
@@ -767,7 +773,44 @@ priv fn drain_discovery(
                             }
                             note_source(mut sources, info.addr)
                         }
-                        .None => {}
+                        .None => {
+                            let meta_opt: Option<NodeMeta> = try {
+                                .Some(decode_metadata(buf.view_of()[0u64..n])?)
+                            } catch {
+                                _ => .None,
+                            }
+                            match meta_opt {
+                                .Some(meta) => {
+                                    if meta.robot_id != robot_id {
+                                        let peer_opt = peers.with_mutex(|mut t: PeerTable| -> Option<PeerInfo> {
+                                            PeerTable.get(t, meta.robot_id)
+                                        })
+                                        match peer_opt {
+                                            .Some(p) => {
+                                                if meta.services.len() > 0u64 {
+                                                    let _ = services.with_mutex(|mut d: ServiceDirectory| -> bool {
+                                                        ServiceDirectory.update_server(
+                                                            mut d,
+                                                            meta.robot_id,
+                                                            p.host.clone(),
+                                                            p.control_port,
+                                                            meta.services.clone(),
+                                                        )
+                                                        true
+                                                    })
+                                                } else {
+                                                    let _ = services.with_mutex(|mut d: ServiceDirectory| -> bool {
+                                                        ServiceDirectory.remove_server(mut d, meta.robot_id)
+                                                    })
+                                                }
+                                            },
+                                            .None => {},
+                                        }
+                                    }
+                                },
+                                .None => {},
+                            }
+                        }
                     }
                 }
             }
@@ -791,6 +834,7 @@ pub fn discovery_loop(move args: DiscoveryArgs) needs { std.sys.Net, std.sys.Clo
         shared_separate,
         peers,
         gen,
+        services,
         stop,
     } = move args
     let beacon = encode_beacon(Beacon { kind: BEACON_KIND, robot_id, control_port, bulk_port })
@@ -804,9 +848,9 @@ pub fn discovery_loop(move args: DiscoveryArgs) needs { std.sys.Net, std.sys.Clo
         if discovery_stop_requested(stop) {
             running = false
         } else {
-            drain_discovery(own_raw, robot_id, peers, gen, mut sources)
+            drain_discovery(own_raw, robot_id, peers, gen, services, mut sources)
             if shared_separate {
-                drain_discovery(shared_raw, robot_id, peers, gen, mut sources)
+                drain_discovery(shared_raw, robot_id, peers, gen, services, mut sources)
             }
             let now = monotonic_ns()
             if now >= next_send {
@@ -825,11 +869,17 @@ pub fn discovery_loop(move args: DiscoveryArgs) needs { std.sys.Net, std.sys.Clo
                     let _ = raw_send_to(own_raw, sv[i], metadata.view_of())
                     i += 1
                 }
-                let expired = peers.with_mutex(|mut t: PeerTable| -> u64 {
-                    let gone = PeerTable.expire(mut t, now)
-                    gone.len()
+                let expired = peers.with_mutex(|mut t: PeerTable| -> Vec<PeerInfo> {
+                    PeerTable.expire(mut t, now)
                 })
-                if expired > 0u64 {
+                if expired.len() > 0u64 {
+                    let ei: u64 = 0u64
+                    while ei < expired.len() {
+                        let _ = services.with_mutex(|mut d: ServiceDirectory| -> bool {
+                            ServiceDirectory.remove_server(mut d, expired[ei].robot_id)
+                        })
+                        ei += 1u64
+                    }
                     bump_peer_gen(gen)
                 }
                 next_send = std.u64.saturating_add(now, BEACON_INTERVAL_NS)
@@ -859,6 +909,7 @@ pub fn discovery_loop(move args: DiscoveryArgs) needs { std.sys.Net, std.sys.Clo
         shared_separate,
         peers,
         gen,
+        services,
         stop,
     })
 }

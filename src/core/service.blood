@@ -14,6 +14,13 @@ pub trait Service {
     fn response_schema_id() -> u64;
 }
 
+/// Static handler for one service request/response pair. Blood function pointers
+/// cannot cross thread boundaries, so handlers are dispatched through a type
+/// (usually a zero-field struct) instead of a captured closure.
+pub trait ServiceHandler<Req, Resp> {
+    fn handle(move req: Req) -> Resp;
+}
+
 @derive(Copy, std.Eq, std.Show)
 pub enum ServiceError {
     InvalidName,

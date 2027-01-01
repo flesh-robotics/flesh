@@ -1,0 +1,371 @@
+# Flesh services — design
+
+Status: proposed for approval
+Date: 2027-01-01
+Repositories: `flesh`, `flesh-tools`, `flesh-examples`
+
+## Intent
+
+Add ROS 2-style request/reply services to Flesh:
+
+- `.srv` service definitions compiled by the existing `pulsec` toolchain.
+- Typed service servers and clients on `flesh.Node`, with blocking and
+  non-blocking calls, explicit server-wait timeouts, and reply timeouts.
+- Reliable request/reply over the existing node control endpoints without
+  requiring a new port.
+- Live discovery and CLI inspection/calling:
+  `flesh service list|type|info|call`.
+- Shell completion for commands, active services, and local service types.
+
+Services are the first of three planned follow-ons. Launch v2 (namespaces,
+remapping, respawn, includes) and live runtime parameters (`flesh param set`)
+come afterward. Services are designed so that future parameter mutation can
+be implemented as a built-in service without changing the runtime model.
+
+## Non-goals
+
+- Actions, goals, feedback, cancellation, or streaming calls.
+- Authentication, authorization, or encryption.
+- Live parameter mutation in this milestone.
+- Launch namespaces, remappings, respawn policies, or includes.
+- Service payloads larger than `MAX_SERVICE_PAYLOAD` / fragmentation.
+- Service server discovery when discovery is disabled and only static peers
+  are configured (beacon/discovery metadata is the service directory source).
+
+## Service definitions and generation
+
+### Files and syntax
+
+Services live in `<package>/services/*.srv`. `.pulse` remains the format for
+topic messages in `<package>/messages/`.
+
+```text
+# services/AddTwoInts.srv
+int64 a
+int64 b
+---
+int64 sum
+```
+
+- Field syntax, comments (`#`), and type mapping are identical to `.pulse`
+  (`type name` or `name: type`; primitive aliases, strings, lists, and message
+  type names).
+- Exactly one separator line (`---` after trimming/removing comments) is
+  required.
+- Request and response sections may be empty; an empty section generates a
+  zero-field struct.
+- Field names must be unique within each section; names may repeat across the
+  request and response sections.
+- The file stem must be a Capitalized Blood identifier and determines the
+  service type name: `AddTwoInts.srv` in package `pkg` has service type
+  `pkg.AddTwoInts`.
+- The service name used at runtime (`"add_two_ints"`) uses the same name rules
+  as topics (non-empty, at most 64 bytes, lowercase/digits/`_`/`/`/`-`).
+- Errors report `path:line:column: message` with the `.srv` file path.
+
+### Generated Blood
+
+`pulsec` remains the single definition compiler; a new `compile_services`
+entry point (plus reusable `load_service_file` and `ServiceDef` metadata)
+handles `.srv` files. `flesh build`/`check`/`test`/`run`/`launch` compile both
+`messages/` and `services/` into `build/generated/`.
+
+For `AddTwoInts.srv`, the generated file is
+`build/generated/add_two_ints.blood` with:
+
+```blood
+pub struct AddTwoIntsRequest { ... }   // derives bind.Pack, std.Eq, std.Show
+pub struct AddTwoIntsResponse { ... }  // derives bind.Pack, std.Eq, std.Show
+
+impl flesh.Message for AddTwoIntsRequest { fn schema_id() -> u64 { ... } }
+impl flesh.Message for AddTwoIntsResponse { fn schema_id() -> u64 { ... } }
+
+impl flesh.Service for AddTwoIntsRequest {
+    fn service_type_name() -> str { "pkg.AddTwoInts" }
+    fn service_schema_id() -> u64 { ... }
+    fn response_schema_id() -> u64 { ... }
+}
+```
+
+- CamelCase `AddTwoIntsRequest` / `AddTwoIntsResponse` matches Blood's
+  existing type style; the generated request/response names are checked
+  against `.pulse` message names and duplicate service names so collisions
+  fail with a clear generation error.
+- Request/response schema ids use the existing FNV-1a message canonical form
+  with their generated names. The combined service schema id hashes namespace,
+  service name, canonical request fields, and canonical response fields, so a
+  request/response shape or service type change is detected before a handler
+  runs.
+- The generated request struct carries the `flesh.Service` metadata; users
+  work with the Request/Response structs directly.
+- Empty request/response sections generate zero-field structs and still
+  implement `bind.Pack` and `Message` with valid schema ids.
+
+## Runtime API
+
+### Service metadata and registration
+
+A service registration records `ServiceMeta`:
+
+```text
+name: str                 # runtime service name, e.g. "add_two_ints"
+service_id: u32           # derived from name (same hash helper as topics)
+type_name: str            # "pkg.AddTwoInts"
+schema_id: u64            # combined service schema id
+```
+
+`Node.advertise_service<Req, Resp, Handler>(name) -> () fails { ServiceError }`:
+
+- `Req: bind.Pack + Message + Service`, `Resp: bind.Pack + Message`.
+- `Handler: flesh.ServiceHandler<Req, Resp>` is a static handler type
+  implementing `fn handle(move req: Req) -> Resp` (usually a zero-field
+  struct). Blood function pointers and capturing closures cannot cross OS
+  thread boundaries, so the handler is dispatched through a type instead of a
+  stored `fn(Req) -> Resp` value; this also matches Blood's handler service
+  convention (`http.Handler`, `grpc.ServerHandler`).
+- The service is owned by the node for its lifetime; no separate server
+  release handle is required. `Node.release`/`RunningNode.stop` shuts down
+  service worker threads.
+- Duplicate service names on one node fail with
+  `ServiceError.DuplicateService`.
+- `advertise_service` enforces service limits and records metadata before
+  `Node.start`.
+
+`Node.create_service_client<Req, Resp>(name) -> ServiceClient<Req, Resp>`
+returns a client handle created before `Node.start` (like publishers and
+subscribers). The handle shares the node's live service directory and is
+released with `client.release()`.
+
+### Calls and errors
+
+```blood
+priv struct AddTwoIntsHandler {}
+impl flesh.ServiceHandler<AddTwoIntsRequest, AddTwoIntsResponse> for AddTwoIntsHandler {
+    fn handle(move req: AddTwoIntsRequest) -> AddTwoIntsResponse {
+        AddTwoIntsResponse { sum: req.a + req.b }
+    }
+}
+node.advertise_service<AddTwoIntsRequest, AddTwoIntsResponse, AddTwoIntsHandler>("add_two_ints")?
+
+let client = node.create_service_client<AddTwoIntsRequest, AddTwoIntsResponse>("add_two_ints")?
+defer client.release()
+let run = node.start()?
+defer run.stop()
+
+if client.wait_for_service(1000u64) {
+    let response = client.call(
+        AddTwoIntsRequest { a: 2, b: 3 },
+        2000u64,
+    )?
+}
+```
+
+- `client.wait_for_service(timeout_ms) -> bool` waits up to `timeout_ms` for a
+  discovered server with matching service name **and** combined schema id.
+  It polls the live service directory; it does not send a request.
+- `client.call(request, timeout_ms) -> Resp fails { ServiceError }` uses one
+  total deadline for discovering a matching server, sending/retransmitting the
+  request, and receiving the response.
+  - Only servers advertising the matching service **schema id** are candidates;
+    mismatched servers are ignored while a matching server might still appear.
+  - If no matching server is discovered by the deadline: `NoServer` when no
+    server with that service name was seen, or
+    `SchemaMismatch { local, remote }` when only servers with a different
+    schema were seen. If both matching and mismatched servers coexist, use a
+    matching one.
+  - Once a server is selected, the call is **pinned** to that server for the
+    request id: retries go only to that endpoint and the response must come
+    from that server id/endpoint. There is no failover to another server,
+    avoiding duplicate execution of a non-idempotent handler on a second
+    server. If the pinned server disappears, the call ends with `Timeout`.
+  - If a request was sent but no valid response arrives before the deadline:
+    `ServiceError.Timeout`.
+  - Other failures: `TooLarge`, `SendFailed`, `Malformed`, `InvalidName`,
+    `DuplicateService`.
+- `client.call_async(request, timeout_ms) -> ServiceCall<Resp>` starts the
+  same work on a background worker thread and returns immediately. The
+  returned `ServiceCall<Resp>` handle exposes `wait() -> Resp fails` (waits for
+  the already-running call and consumes the handle) and `release()` (cancels
+  retries/closes the socket and joins the worker if the caller is discarding
+  it). This gives ROS 2-style non-blocking use without changing call timeout
+  semantics.
+  - `client.release()` does not cancel outstanding calls. Each in-flight
+    `ServiceCall` owns its own copy of the shared service directory, socket,
+    and deadline, so it completes or times out independently and must be
+    consumed by `wait()` or `release()`.
+  - `RunningNode.stop()` does not cancel user-owned `ServiceCall` handles
+    either; it stops discovery and service workers, while pending calls time
+    out or complete on their own schedule.
+- A node's own advertised services are inserted into its local service
+  directory as a self entry (`robot_id = self`, control endpoint
+  `127.0.0.1:<control_port>`), so a client on the same node can call a local
+  service even when discovery is disabled. The self entry is removed when the
+  node stops or is released; metadata discovery still ignores self packets as
+  before.
+- Blocking calls and service handlers run off the user's critical loop;
+  callers should not invoke blocking `call()` on a critical real-time thread.
+
+## Service transport protocol
+
+Services use a new reliable request/reply message class on the node's UDP
+control socket (no new port), with wire support added to `FrameKind` and
+`Lane`:
+
+- `FrameKind.Service` (wire tag `3`) and `Lane.Service` (wire tag `4`).
+  Existing control/tensor parsing remains unchanged; older peers reject
+  unknown service frames and ignore them.
+- `FrameHeader` reuse:
+  - `sender_id`: sender robot id;
+  - `topic_id`: `service_id` (hash of service name);
+  - `schema_id`: combined service schema id;
+  - `seq`: client request id (non-zero, unique per call; reused on retries);
+  - `send_ts_ns`: wall send time;
+  - payload: one wrapper byte `1 = request` or `2 = response`, followed by the
+    packed `Request`/`Response` bytes.
+- `MAX_SERVICE_PAYLOAD = 60_000` bytes (wrapper byte + packed body). Larger
+  requests/responses fail `ServiceError.TooLarge`; UDP checksum/length and
+  FLSH CRC validation still apply through the existing wire layer.
+
+### Reliability and server execution
+
+- A client call uses a fresh ephemeral UDP socket. It sends the request to the
+  selected server's control endpoint and retransmits the same request id every
+  100 ms until a valid matching response arrives or the total deadline expires.
+  Timeout 0 means no waiting beyond the initial send/check behavior. Request
+  ids are non-zero random 64-bit values generated per call (retries reuse the
+  same id), so a restarted client process cannot accidentally collide with a
+  retained server dedup entry.
+- The server's control receive thread routes incoming service request frames
+  to a registered service worker queue. Unknown service/schema frames are
+  ignored (clients time out).
+- Each advertised service has one dedicated worker thread and queue. It
+  decodes the request, invokes the static handler implementation, encodes the
+  response, and sends
+  the response frame back to the client's request source address/port using
+  the node's control socket (so the response comes from the server control
+  port).
+- Duplicate request handling is idempotent per request: each service worker
+  keeps a bounded cache (32 entries) keyed by
+  `(client_robot_id, source addr/port, request_id)`. A retransmit of an
+  already-completed request resends the cached response without invoking the
+  handler again. Cache entries are FIFO-evicted.
+- One service worker per service serializes handler execution for that
+  service (single-threaded executor semantics); different services on the
+  same node run independently.
+- Server queue overflow drops the request; the client retransmit covers it.
+- A handler's response is sent only if the service is still running and the
+  response encodes within `MAX_SERVICE_PAYLOAD`.
+- Shutdown semantics: `RunningNode.stop()`/`Node.release()` stops accepting
+  new service requests and drops queued but unstarted requests, then waits for
+  any currently executing handler to return before joining the service
+  worker. Handlers have no cooperative cancellation; shutdown therefore waits
+  for in-flight handlers (ROS 2 executor join semantics).
+
+### Server discovery and timeouts
+
+The existing UDP discovery metadata packet is extended to version 3 with a
+service section after topics and parameters:
+
+```text
+u16 service_count
+repeat service_count:
+    u32 service_id
+    u64 schema_id
+    u16 name_len
+    u16 type_len
+    name bytes
+    type bytes
+```
+
+- Limits: 32 services/node, service name ≤ 64 bytes, type name ≤ 128 bytes,
+  encoded service section ≤ 4096 bytes, total metadata packet ≤ 8192 bytes
+  (existing limits unchanged). `advertise_service` fails `TooLarge` when a
+  service count/name/type/section limit is exceeded; `Node.start` still fails
+  if the complete metadata packet exceeds 8192 bytes.
+- Version 3 decoders accept v1 (empty topics/params/services as before), v2
+  (topics+params, empty services), and v3. Version 2 readers reject v3
+  metadata as `BadVersion`; beacons and `BYE` remain unchanged, no dual
+  emission.
+- Core discovery updates a shared `ServiceDirectory` from accepted v3
+  metadata: server robot id, host, control port, service id, type name, and
+  schema id. Entries are removed on `BYE` or peer expiry.
+- A client with multiple matching servers chooses the lowest robot id
+  deterministically. Service calls require discovery metadata; static peers
+  without discovery cannot provide service server directory entries in this
+  milestone.
+- `wait_for_service` and the server-discovery phase of `call` poll the live
+  service directory while respecting the call deadline.
+
+## CLI and completion
+
+New top-level command `flesh service`:
+
+```sh
+flesh service list [--timeout-ms N]
+flesh service type <service> [--timeout-ms N]
+flesh service info <service> [--timeout-ms N]
+flesh service call <service> <Package.Service> <json> [--timeout-ms N]
+```
+
+- Output/behavior mirrors the inspect commands: live discovery metadata is
+  read through the existing observation machinery; default timeout 1300 ms.
+- `service list` groups active servers by `(service name, type, schema id)`
+  and prints one row per group with SERVICE, TYPE, SCHEMA (hex), and SERVERS
+  columns; the same service name with differing types/schemas appears on
+  separate rows. Empty result prints a “No active services found” line.
+- `service type` prints only `package.Service` when all active servers for
+  that service name agree on a single type name; multiple type names exit 1
+  with the variants listed. Same type name with different schema ids still
+  prints that type; schema disagreements are reported by `info`/`call`.
+- `service info` prints service id and one section per distinct
+  `(type, schema id)` group with its active servers (node name/id, host,
+  control port), so conflicting active servers are all visible.
+- `service call` finds the local `.srv` definition in current/active
+  workspaces to encode the JSON request and decode the response. It waits for
+  a matching server up to the total `--timeout-ms` budget, then uses the same
+  request/retry protocol as the core client. The response prints one
+  `field: value` line per response field (nothing for an empty response);
+  missing server/schema mismatch/timeout/decode errors exit 1, usage errors
+  exit 2. `--timeout-ms` covers both server wait and response wait.
+- JSON request values follow the existing `flesh topic pub` encoding rules.
+- Completion adds `service` plus its subcommands/flags, completes active
+  service names for `type`/`info`/`call`, and completes local
+  `Package.Service` type names for the second `service call` positional.
+- The active completion cache is extended with live service entries
+  (`service`, type, and node metadata) so service completion is available
+  without a fresh discovery window; cache TTL stays 2000 ms.
+
+## Build and tooling integration
+
+- `pulsec` gets `ServiceDef`, `load_service_file`, `compile_services`, and
+  schema/canonical helpers. Existing message compilation and `Message`
+  `schema_id` behavior are unchanged.
+- `flesh/src/main.blood` `generate_all` compiles `messages/` and `services/`
+  when those directories exist, regenerating both into `build/generated/`;
+  `flesh list`/package discovery remains unchanged.
+- `flesh-tools` gains service definition collection (for `call` and type
+  completion) analogous to `collect_pulses`.
+- Core adds `services.blood`, service wire/transport support, discovery
+  metadata v3 fields and directory parsing, and `Service` trait/error types.
+- Examples add a small `examples/add_two_ints` package (`AddTwoInts.srv`,
+  server node, client node) and CI smoke coverage; existing examples remain
+  unchanged.
+
+## Testing
+
+- `pulsec`/generation: valid `.srv` with both sections, empty request, empty
+  response, comments, multiple `---`/missing `---`, duplicate fields,
+  unknown/bad field syntax, capitalization errors, generated schema ids and
+  empty struct compilation; collision with `.pulse` names fails clearly.
+- Core: schema/encode/decode unit tests; loopback request/reply with multiple
+  services per node, multiple clients, empty request/response, large payload
+  boundary, retry/dedup (handler invoked once on duplicate request id),
+  no-server timeout, server wait timeout, response timeout, schema mismatch,
+  handler slow/pending, stop/release cleanup, async handle wait/release, and
+  metadata v1/v2/v3 compatibility and size limits.
+- Tools: metadata v3 parsing and `service list/type/info` output/errors,
+  `service call` JSON encode/decode and timeout/no-server/schema errors
+  against a synthetic UDP service responder, local `.srv` lookup, and
+  completion candidates/cache.
+- Examples CI: build the service example, start server/client, verify a
+  service response and `flesh service list/type/call` output.

@@ -66,6 +66,178 @@ test "metadata v3 carries services and enforces service limits" {
     } catch { MetadataError.TooLarge => true, _ => false })
 }
 
+@derive(bind.Pack, std.Eq, Copy, std.Show)
+pub struct AddReq { pub a: i64, pub b: i64 }
+
+impl Message for AddReq {
+    fn schema_id() -> u64 { 0x1111u64 }
+}
+
+impl Service for AddReq {
+    fn service_type_name() -> str { "test.Add".clone() }
+    fn service_schema_id() -> u64 { 0x2222u64 }
+    fn response_schema_id() -> u64 { 0x3333u64 }
+}
+
+@derive(bind.Pack, std.Eq, Copy, std.Show)
+pub struct AddResp { pub sum: i64 }
+
+impl Message for AddResp {
+    fn schema_id() -> u64 { 0x3333u64 }
+}
+
+@derive(bind.Pack, std.Eq, Copy, std.Show)
+pub struct OtherReq { pub x: i64 }
+
+impl Message for OtherReq {
+    fn schema_id() -> u64 { 0x4444u64 }
+}
+
+impl Service for OtherReq {
+    fn service_type_name() -> str { "test.Add".clone() }
+    fn service_schema_id() -> u64 { 0x5555u64 }
+    fn response_schema_id() -> u64 { 0x6666u64 }
+}
+
+@derive(bind.Pack, std.Eq, Copy, std.Show)
+pub struct OtherResp { pub y: i64 }
+
+impl Message for OtherResp {
+    fn schema_id() -> u64 { 0x6666u64 }
+}
+
+priv struct AddHandler {}
+
+impl ServiceHandler<AddReq, AddResp> for AddHandler {
+    fn handle(move req: AddReq) -> AddResp {
+        AddResp { sum: req.a + req.b }
+    }
+}
+
+test "service call round-trips through a local server with discovery disabled" {
+    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.SystemFs, FleshShm } {
+        let no_peers: Vec<PeerConfig> = []
+        let cfg = NodeConfig { robot_id: 9001u64, control_port: 17801u16, bulk_port: 17802u16, discovery_port: 0u16, peers: no_peers }
+        let n = Node.new(cfg)?
+        let client = try {
+            n.create_service_client<AddReq, AddResp>("add_two")?
+        } catch {
+            err => {
+                let _ = err
+                n.release()
+                assert false
+                return
+            },
+        }
+        let advertised: bool = try {
+            n.advertise_service<AddReq, AddResp, AddHandler>("add_two")?
+            true
+        } catch {
+            err => {
+                let _ = err
+                client.release()
+                n.release()
+                assert false
+                return
+            },
+        }
+        let run = try {
+            n.start()?
+        } catch {
+            err => {
+                let _ = err
+                client.release()
+                assert false
+                return
+            },
+        }
+        assert advertised
+        errdefer run.stop()
+        errdefer client.release()
+        assert client.wait_for_service(200u64)
+        let resp = client.call(AddReq { a: 2i64, b: 3i64 }, 1000u64)?
+        assert resp.sum == 5i64
+        let got_schema = client.call(AddReq { a: -1i64, b: 4i64 }, 1000u64)?
+        assert got_schema.sum == 3i64
+        client.release()
+        run.stop()
+    }
+}
+
+test "service call without a server times out as NoServer" {
+    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.SystemFs, FleshShm } {
+        let no_peers: Vec<PeerConfig> = []
+        let cfg = NodeConfig { robot_id: 9002u64, control_port: 17803u16, bulk_port: 17804u16, discovery_port: 0u16, peers: no_peers }
+        let n = Node.new(cfg)?
+        defer n.release()
+        let client = n.create_service_client<AddReq, AddResp>("missing_service")?
+        defer client.release()
+        let waited = client.wait_for_service(40u64)
+        assert !waited
+        let err = try {
+            let _ = client.call(AddReq { a: 1i64, b: 2i64 }, 40u64)?
+            false
+        } catch {
+            ServiceError.NoServer => true,
+            _ => false,
+        }
+        assert err
+    }
+}
+
+test "service call rejects a mismatched server schema" {
+    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.SystemFs, FleshShm } {
+        let no_peers: Vec<PeerConfig> = []
+        let cfg = NodeConfig { robot_id: 9003u64, control_port: 17805u16, bulk_port: 17806u16, discovery_port: 0u16, peers: no_peers }
+        let n = Node.new(cfg)?
+        let client = try {
+            n.create_service_client<OtherReq, OtherResp>("add_two")?
+        } catch {
+            err => {
+                let _ = err
+                n.release()
+                assert false
+                return
+            },
+        }
+        let advertised: bool = try {
+            n.advertise_service<AddReq, AddResp, AddHandler>("add_two")?
+            true
+        } catch {
+            err => {
+                let _ = err
+                client.release()
+                n.release()
+                assert false
+                return
+            },
+        }
+        let run = try {
+            n.start()?
+        } catch {
+            err => {
+                let _ = err
+                client.release()
+                assert false
+                return
+            },
+        }
+        assert advertised
+        errdefer run.stop()
+        errdefer client.release()
+        let err = try {
+            let _ = client.call(OtherReq { x: 1i64 }, 40u64)?
+            false
+        } catch {
+            ServiceError.SchemaMismatch { local, remote } => local == 0x5555u64 && remote == 0x2222u64,
+            _ => false,
+        }
+        assert err
+        client.release()
+        run.stop()
+    }
+}
+
 test "service wire frames validate kind, lane and payload limits" {
     let h = FrameHeader {
         kind: FrameKind.Service,
@@ -121,4 +293,502 @@ test "service wire frames validate kind, lane and payload limits" {
         let _ = encode_frame(too_big, big.view_of())?
         false
     } catch { FrameError.TooLarge => true, _ => false })
+}
+
+@derive(bind.Pack, std.Eq, Copy, std.Show)
+pub struct EmptyReq {}
+
+impl Message for EmptyReq {
+    fn schema_id() -> u64 { 0x1010u64 }
+}
+
+impl Service for EmptyReq {
+    fn service_type_name() -> str { "test.Empty".clone() }
+    fn service_schema_id() -> u64 { 0x2020u64 }
+    fn response_schema_id() -> u64 { 0x3030u64 }
+}
+
+@derive(bind.Pack, std.Eq, Copy, std.Show)
+pub struct EmptyResp {}
+
+impl Message for EmptyResp {
+    fn schema_id() -> u64 { 0x3030u64 }
+}
+
+priv struct EmptyHandler {}
+
+impl ServiceHandler<EmptyReq, EmptyResp> for EmptyHandler {
+    fn handle(move req: EmptyReq) -> EmptyResp {
+        let _ = req
+        EmptyResp {}
+    }
+}
+
+@derive(bind.Pack)
+pub struct BigReq { pub data: Vec<u8> }
+
+impl Message for BigReq {
+    fn schema_id() -> u64 { 0x4040u64 }
+}
+
+impl Service for BigReq {
+    fn service_type_name() -> str { "test.Big".clone() }
+    fn service_schema_id() -> u64 { 0x5050u64 }
+    fn response_schema_id() -> u64 { 0x6060u64 }
+}
+
+@derive(bind.Pack)
+pub struct BigResp { pub data: Vec<u8> }
+
+impl Message for BigResp {
+    fn schema_id() -> u64 { 0x6060u64 }
+}
+
+priv struct BigHandler {}
+
+impl ServiceHandler<BigReq, BigResp> for BigHandler {
+    fn handle(move req: BigReq) -> BigResp {
+        let _ = req
+        BigResp { data: Vec.filled<u8>(MAX_SERVICE_PAYLOAD, 0u8) }
+    }
+}
+
+@derive(bind.Pack, std.Eq, Copy, std.Show)
+pub struct SlowReq { pub spin: u64 }
+
+impl Message for SlowReq {
+    fn schema_id() -> u64 { 0x7070u64 }
+}
+
+impl Service for SlowReq {
+    fn service_type_name() -> str { "test.Slow".clone() }
+    fn service_schema_id() -> u64 { 0x8080u64 }
+    fn response_schema_id() -> u64 { 0x9090u64 }
+}
+
+@derive(bind.Pack, std.Eq, Copy, std.Show)
+pub struct SlowResp { pub acc: u64 }
+
+impl Message for SlowResp {
+    fn schema_id() -> u64 { 0x9090u64 }
+}
+
+priv fn spin_sum(n: u64) -> u64 {
+    let i: u64 = 0u64
+    let acc: u64 = 0u64
+    while i < n {
+        acc = acc ^ (i + 0x9E3779B97F4A7C15u64)
+        i += 1u64
+    }
+    acc
+}
+
+priv struct SlowHandler {}
+
+impl ServiceHandler<SlowReq, SlowResp> for SlowHandler {
+    fn handle(move req: SlowReq) -> SlowResp {
+        SlowResp { acc: spin_sum(req.spin) }
+    }
+}
+
+test "service directory chooses matching schema and tracks pinned servers" {
+    let d1 = ServiceDirectory.new()
+    let s1 = Vec.new<ServiceMeta>()
+    s1.push(ServiceMeta { name: "svc", service_id: 7u32, schema_id: 20u64, type_name: "t.A" })
+    ServiceDirectory.update_server(mut d1, 20u64, "127.0.0.1".clone(), 5000u16, move s1)
+    let s0 = Vec.new<ServiceMeta>()
+    s0.push(ServiceMeta { name: "svc", service_id: 7u32, schema_id: 10u64, type_name: "t.A" })
+    ServiceDirectory.update_server(mut d1, 10u64, "127.0.0.1".clone(), 5000u16, move s0)
+    let ep = ServiceDirectory.find_matching(d1, 7u32, 20u64)
+    assert ep is .Some(e) && e.robot_id == 20u64
+    assert ServiceDirectory.mismatch_schema(d1, 7u32, 20u64) == .Some(10u64)
+    assert ServiceDirectory.mismatch_schema(d1, 7u32, 10u64) == .Some(20u64)
+    let no_ep = ServiceDirectory.find_matching(d1, 7u32, 30u64)
+    assert no_ep is .None
+    assert ServiceDirectory.server_matches(d1, 20u64, 7u32, 20u64)
+    assert !ServiceDirectory.server_matches(d1, 20u64, 7u32, 10u64)
+    let s2 = Vec.new<ServiceMeta>()
+    s2.push(ServiceMeta { name: "svc", service_id: 7u32, schema_id: 20u64, type_name: "t.A" })
+    ServiceDirectory.update_server(mut d1, 15u64, "127.0.0.1".clone(), 5000u16, move s2)
+    let ep2 = ServiceDirectory.find_matching(d1, 7u32, 20u64)
+    assert ep2 is .Some(e) && e.robot_id == 15u64
+    assert ServiceDirectory.remove_server(mut d1, 15u64)
+    assert !ServiceDirectory.server_matches(d1, 15u64, 7u32, 20u64)
+}
+
+priv fn async_add(c: ServiceClient<AddReq, AddResp>, a: i64, b: i64) -> i64 needs { std.sys.Threads, std.sys.Net, std.sys.Clock } fails { ServiceError } {
+    let call = c.call_async(AddReq { a, b }, 1000u64)?
+    let resp = call.wait()?
+    resp.sum
+}
+
+test "multiple services clients and async calls round-trip" {
+    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.SystemFs, FleshShm } {
+        let no_peers: Vec<PeerConfig> = []
+        let cfg = NodeConfig { robot_id: 9010u64, control_port: 17820u16, bulk_port: 17821u16, discovery_port: 0u16, peers: no_peers }
+        let n = Node.new(cfg)?
+        let add_client = try {
+            n.create_service_client<AddReq, AddResp>("multi_add")?
+        } catch {
+            err => { let _ = err; n.release(); assert false; return },
+        }
+        let empty_client = try {
+            n.create_service_client<EmptyReq, EmptyResp>("multi_empty")?
+        } catch {
+            err => { let _ = err; add_client.release(); n.release(); assert false; return },
+        }
+        let advertised: bool = try {
+            n.advertise_service<AddReq, AddResp, AddHandler>("multi_add")?
+            n.advertise_service<EmptyReq, EmptyResp, EmptyHandler>("multi_empty")?
+            true
+        } catch {
+            err => { let _ = err; add_client.release(); empty_client.release(); n.release(); assert false; return },
+        }
+        let run = try {
+            n.start()?
+        } catch {
+            err => { let _ = err; add_client.release(); empty_client.release(); assert false; return },
+        }
+        assert advertised
+        errdefer run.stop()
+        errdefer add_client.release()
+        errdefer empty_client.release()
+        assert add_client.wait_for_service(200u64)
+        assert empty_client.wait_for_service(200u64)
+        let empty = empty_client.call(EmptyReq {}, 1000u64)?
+        let _ = empty
+        let s1 = async_add(add_client, 10i64, 20i64)?
+        let s2 = async_add(add_client, -5i64, 8i64)?
+        assert s1 == 30i64 && s2 == 3i64
+        let c3 = try {
+            add_client.call_async(AddReq { a: 1i64, b: 1i64 }, 1000u64)?
+        } catch {
+            err => { let _ = err; empty_client.release(); run.stop(); assert false; return },
+        }
+        add_client.release()
+        let r3: AddResp = try {
+            c3.wait()?
+        } catch {
+            err => { let _ = err; empty_client.release(); run.stop(); assert false; return },
+        }
+        assert r3.sum == 2i64
+        empty_client.release()
+        run.stop()
+    }
+}
+
+test "service requests retry cleanly and server dedupes by request id" {
+    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.SystemFs, FleshShm } {
+        let no_peers: Vec<PeerConfig> = []
+        let cfg = NodeConfig { robot_id: 9011u64, control_port: 17822u16, bulk_port: 17823u16, discovery_port: 0u16, peers: no_peers }
+        let n = Node.new(cfg)?
+        let advertised: bool = try {
+            n.advertise_service<AddReq, AddResp, AddHandler>("dedup_add")?
+            true
+        } catch {
+            err => { let _ = err; n.release(); assert false; return },
+        }
+        let run = try { n.start()? } catch {
+            err => { let _ = err; assert false; return },
+        }
+        assert advertised
+        errdefer run.stop()
+        let tx = std.sys.bind_udp(std.sys.SocketAddr.unspecified(0u16))?
+        defer std.sys.Net.close_quiet(move tx)
+        std.sys.Net.set_nonblocking(tx, true)?
+        let dst = std.sys.SocketAddr.localhost(17822u16)
+        let topic = topic_id_of("dedup_add")
+        let a = encode_packed(AddReq { a: 2i64, b: 3i64 })
+        let body_a = Vec.with_capacity_u8(a.len() + 1u64)
+        body_a.push_byte(1u8)
+        body_a.push_bytes(a.view_of())
+        let h_a = FrameHeader {
+            kind: FrameKind.Service,
+            lane: Lane.Service,
+            sender_id: 555u64,
+            topic_id: topic,
+            schema_id: 0x2222u64,
+            seq: 777u64,
+            send_ts_ns: std.time.wall_ns().to_u64(),
+            payload_len: body_a.len().to_u32(),
+            checksum: 0u32,
+        }
+        let frame_a = encode_frame(h_a, body_a.view_of())?
+        let _ = std.sys.Net.send_to(tx, dst, frame_a.view_of())?
+        let got_a = recv_add_response(tx, 777u64, 500u64)
+        assert got_a == .Some(5i64)
+        let b = encode_packed(AddReq { a: 10i64, b: 20i64 })
+        let body_b = Vec.with_capacity_u8(b.len() + 1u64)
+        body_b.push_byte(1u8)
+        body_b.push_bytes(b.view_of())
+        let h_b = FrameHeader {
+            kind: FrameKind.Service,
+            lane: Lane.Service,
+            sender_id: 555u64,
+            topic_id: topic,
+            schema_id: 0x2222u64,
+            seq: 777u64,
+            send_ts_ns: std.time.wall_ns().to_u64(),
+            payload_len: body_b.len().to_u32(),
+            checksum: 0u32,
+        }
+        let frame_b = encode_frame(h_b, body_b.view_of())?
+        let _ = std.sys.Net.send_to(tx, dst, frame_b.view_of())?
+        let got_b = recv_add_response(tx, 777u64, 500u64)
+        assert got_b == .Some(5i64)
+        let b2 = encode_packed(AddReq { a: 10i64, b: 20i64 })
+        let frame_mismatch = encode_frame(FrameHeader {
+            kind: FrameKind.Service,
+            lane: Lane.Service,
+            sender_id: 555u64,
+            topic_id: topic,
+            schema_id: 0x9999u64,
+            seq: 778u64,
+            send_ts_ns: std.time.wall_ns().to_u64(),
+            payload_len: (b2.len() + 1u64).to_u32(),
+            checksum: 0u32,
+        }, body_b.view_of())?
+        let _ = std.sys.Net.send_to(tx, dst, frame_mismatch.view_of())?
+        assert recv_add_response(tx, 778u64, 100u64) == .None
+        run.stop()
+    }
+}
+
+priv fn recv_add_response(fd: std.os.Fd, want_seq: u64, timeout_ms: u64) -> Option<i64> needs { std.sys.Net, std.sys.Clock } {
+    let deadline = std.u64.saturating_add(monotonic_ns(), timeout_ms * 1_000_000u64)
+    let buf = std.bytes.Bytes.with_capacity(HEADER_BYTES + MAX_SERVICE_PAYLOAD)
+    let out: Option<i64> = .None
+    while out == .None && monotonic_ns() < deadline {
+        buf.clear()
+        let got: Option<std.sys.DatagramInfo> = try {
+            .Some(std.sys.Net.recv_from(fd, mut buf, HEADER_BYTES + MAX_SERVICE_PAYLOAD)?)
+        } catch {
+            _ => .None,
+        }
+        match got {
+            .None => std.time.sleep(std.time.nanos(1_000_000u64)),
+            .Some(info) => {
+                if info.len >= HEADER_BYTES {
+                    let dec: Option<(FrameHeader, Vec<u8>)> = try {
+                        .Some(decode_service_frame(buf.view_of()[0u64..info.len])?)
+                    } catch {
+                        _ => .None,
+                    }
+                    match dec {
+                        .Some((rh, body)) => {
+                            if rh.seq == want_seq && body.len() >= 1u64 && body[0] == 2u8 {
+                                let resp: Option<AddResp> = try {
+                                    .Some(decode_packed<AddResp>(body.view_of()[1u64..])?)
+                                } catch {
+                                    _ => .None,
+                                }
+                                match resp {
+                                    .Some(r) => out = .Some(r.sum),
+                                    .None => {},
+                                }
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+            },
+        }
+    }
+    out
+}
+
+test "service call reports TooLarge and times out on oversized responses" {
+    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.SystemFs, FleshShm } {
+        let no_peers: Vec<PeerConfig> = []
+        let cfg = NodeConfig { robot_id: 9012u64, control_port: 17824u16, bulk_port: 17825u16, discovery_port: 0u16, peers: no_peers }
+        let n = Node.new(cfg)?
+        let client = try {
+            n.create_service_client<BigReq, BigResp>("big_service")?
+        } catch {
+            err => { let _ = err; n.release(); assert false; return },
+        }
+        let advertised: bool = try {
+            n.advertise_service<BigReq, BigResp, BigHandler>("big_service")?
+            true
+        } catch {
+            err => { let _ = err; client.release(); n.release(); assert false; return },
+        }
+        let run = try { n.start()? } catch {
+            err => { let _ = err; client.release(); assert false; return },
+        }
+        assert advertised
+        errdefer run.stop()
+        errdefer client.release()
+        let too_large = try {
+            let _ = client.call(BigReq { data: Vec.filled<u8>(MAX_SERVICE_PAYLOAD, 0u8) }, 100u64)?
+            false
+        } catch {
+            ServiceError.TooLarge => true,
+            _ => false,
+        }
+        assert too_large
+        let timed_out = try {
+            let _ = client.call(BigReq { data: Vec.new<u8>() }, 80u64)?
+            false
+        } catch {
+            ServiceError.Timeout => true,
+            _ => false,
+        }
+        assert timed_out
+        run.stop()
+        client.release()
+    }
+}
+
+test "running node stop waits for an in-flight handler" {
+    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.SystemFs, FleshShm } {
+        let no_peers: Vec<PeerConfig> = []
+        let cfg = NodeConfig { robot_id: 9013u64, control_port: 17826u16, bulk_port: 17827u16, discovery_port: 0u16, peers: no_peers }
+        let n = Node.new(cfg)?
+        let client = try {
+            n.create_service_client<SlowReq, SlowResp>("slow_service")?
+        } catch {
+            err => { let _ = err; n.release(); assert false; return },
+        }
+        let advertised: bool = try {
+            n.advertise_service<SlowReq, SlowResp, SlowHandler>("slow_service")?
+            true
+        } catch {
+            err => { let _ = err; client.release(); n.release(); assert false; return },
+        }
+        let run = try { n.start()? } catch {
+            err => { let _ = err; client.release(); assert false; return },
+        }
+        assert advertised
+        let t_probe = monotonic_ns()
+        let probe = spin_sum(1_000_000u64)
+        let _ = probe
+        let probe_ns = monotonic_ns() - t_probe
+        let per_iter = if probe_ns == 0u64 { 1u64 } else { probe_ns }
+        let scale = 150_000_000u64 / per_iter
+        let work = if scale == 0u64 { 1_000_000u64 } else { scale * 1_000_000u64 }
+        let call = try {
+            client.call_async(SlowReq { spin: work }, 2000u64)?
+        } catch {
+            err => { let _ = err; run.stop(); client.release(); assert false; return },
+        }
+        std.time.sleep(std.time.millis(30))
+        let t0 = monotonic_ns()
+        run.stop()
+        let stop_ns = monotonic_ns() - t0
+        assert stop_ns >= 5_000_000u64
+        call.release()
+        client.release()
+    }
+}
+
+test "discovery metadata v3 updates live service directory and bye removes it" {
+    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.SystemFs, FleshShm } {
+        let no_peers: Vec<PeerConfig> = []
+        let server_cfg = NodeConfig { robot_id: 9101u64, control_port: 17828u16, bulk_port: 17829u16, discovery_port: 0u16, peers: no_peers }
+        let server = Node.new(server_cfg)?
+        let sadvertised: bool = try {
+            server.advertise_service<AddReq, AddResp, AddHandler>("remote_add")?
+            true
+        } catch {
+            err => { let _ = err; server.release(); assert false; return },
+        }
+        let srun = try { server.start()? } catch {
+            err => { let _ = err; assert false; return },
+        }
+        assert sadvertised
+        errdefer srun.stop()
+        let nocli: Vec<PeerConfig> = []
+        let client_cfg = NodeConfig { robot_id: 9102u64, control_port: 17830u16, bulk_port: 17831u16, discovery_port: 17840u16, peers: nocli }
+        let cnode = Node.new(client_cfg)?
+        let client = try {
+            cnode.create_service_client<AddReq, AddResp>("remote_add")?
+        } catch {
+            err => { let _ = err; cnode.release(); assert false; return },
+        }
+        let crun = try { cnode.start()? } catch {
+            err => { let _ = err; client.release(); assert false; return },
+        }
+        errdefer crun.stop()
+        errdefer client.release()
+        let tx = std.sys.bind_udp(std.sys.SocketAddr.unspecified(0u16))?
+        defer std.sys.Net.close_quiet(move tx)
+        let dest = std.sys.SocketAddr.localhost(17840u16)
+        let beacon = encode_beacon(Beacon { kind: BEACON_KIND, robot_id: 9101u64, control_port: 17828u16, bulk_port: 17829u16 })
+        let metas = Vec.new<ServiceMeta>()
+        metas.push(ServiceMeta { name: "remote_add", service_id: topic_id_of("remote_add"), schema_id: 0x2222u64, type_name: "test.Add" })
+        let meta = NodeMeta { name: "remote", robot_id: 9101u64, topics: Vec.new<TopicMeta>(), params: Vec.new<ParamMeta>(), services: metas }
+        let mbytes = encode_metadata(meta)?
+        let _ = std.sys.Net.send_to(tx, dest, beacon.view_of())?
+        let _ = std.sys.Net.send_to(tx, dest, mbytes.view_of())?
+        assert client.wait_for_service(1500u64)
+        let resp = client.call(AddReq { a: 7i64, b: 8i64 }, 1000u64)?
+        assert resp.sum == 15i64
+        let bye = encode_beacon(Beacon { kind: BYE_KIND, robot_id: 9101u64, control_port: 17828u16, bulk_port: 17829u16 })
+        let _ = std.sys.Net.send_to(tx, dest, bye.view_of())?
+        std.time.sleep(std.time.millis(100))
+        assert !client.wait_for_service(80u64)
+        crun.stop()
+        client.release()
+        srun.stop()
+    }
+}
+
+test "advertise service validates names duplicates and limits" {
+    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.SystemFs, FleshShm } {
+        let no_peers: Vec<PeerConfig> = []
+        let cfg = NodeConfig { robot_id: 9014u64, control_port: 17832u16, bulk_port: 17833u16, discovery_port: 0u16, peers: no_peers }
+        let n = Node.new(cfg)?
+        let bad_name = try {
+            n.advertise_service<AddReq, AddResp, AddHandler>("Bad Name")?
+            false
+        } catch {
+            ServiceError.InvalidName => true,
+            _ => false,
+        }
+        assert bad_name
+        let long_name = try {
+            n.advertise_service<AddReq, AddResp, AddHandler>("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")?
+            false
+        } catch {
+            ServiceError.TooLarge => true,
+            _ => false,
+        }
+        assert long_name
+        let first: bool = try {
+            n.advertise_service<AddReq, AddResp, AddHandler>("dup_name")?
+            true
+        } catch {
+            err => { let _ = err; n.release(); assert false; return },
+        }
+        assert first
+        let dup = try {
+            n.advertise_service<AddReq, AddResp, AddHandler>("dup_name")?
+            false
+        } catch {
+            ServiceError.DuplicateService => true,
+            _ => false,
+        }
+        assert dup
+        let i: u64 = 0u64
+        while i < 31u64 {
+            let ok: bool = try {
+                n.advertise_service<AddReq, AddResp, AddHandler>("limit_${i}")?
+                true
+            } catch {
+                err => { let _ = err; n.release(); assert false; return },
+            }
+            assert ok
+            i += 1u64
+        }
+        let full = try {
+            n.advertise_service<AddReq, AddResp, AddHandler>("limit_over")?
+            false
+        } catch {
+            ServiceError.TooLarge => true,
+            _ => false,
+        }
+        assert full
+        n.release()
+    }
 }
