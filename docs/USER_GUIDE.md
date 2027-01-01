@@ -258,6 +258,7 @@ flesh completion bash > ~/.local/share/bash-completion/completions/flesh
 
 For zsh/fish use `~/.zfunc/_flesh` (with `~/.zfunc` on `fpath`) and
 `~/.config/fish/completions/flesh.fish`. Completion is dynamic: it completes
-commands, subcommands, pulse/message names, topic names and known node names
-from the current directory.
+commands and subcommands (`list`, `pub`, `echo`, `hz`, `info`, ...), run entry
+names, flagged option values (`--lane critical|best-effort`), Pulse/message
+names, topic names, and known node names/ids from the current directory.
 

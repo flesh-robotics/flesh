@@ -152,8 +152,10 @@ flesh completion zsh  > ~/.zfunc/_flesh      # if ~/.zfunc is on your fpath
 flesh completion fish > ~/.config/fish/completions/flesh.fish
 ```
 
-The bash completion installed for this account is already active in new
-shells; open a new terminal (or source the file) after rebuilding.
+The bash completion installed for this account completes commands and
+subcommands, `run` entries, topics, Pulses, node names/ids, and common flags.
+It is active in new shells; open a new terminal (or source the file) after
+rebuilding.
 
 ## Quickstart
 
