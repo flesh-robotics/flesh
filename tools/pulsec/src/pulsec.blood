@@ -1,20 +1,13 @@
 /// pulsec -- compile .pulse message definitions into Blood source files.
 ///
-/// Usage:
-///     blood run tools/pulsec.blood -- [--namespace NS] MESSAGES_DIR OUT_DIR
-///
-/// Each `*.pulse` file defines one message; the file stem is the type name.
+/// Library used by the Nerve workspace CLI (`pulsec.compile(ns, messages_dir,
+/// out_dir)`). Each `*.pulse` file defines one message; the file stem is the
+/// type name.
 /// Lines are `type name` (ROS 2 style) or `name: type`; `#` starts a comment.
 /// The generated struct derives bind.Pack, std.Eq and std.Show and implements
 /// `flesh.Message` with an FNV-1a 64 schema id computed from the namespace,
 /// message name and canonical field list.
 namespace pulsec
-
-priv struct Args {
-    ns: str,
-    messages_dir: str,
-    out_dir: str,
-}
 
 priv struct Field {
     name: str,
@@ -30,12 +23,6 @@ priv enum TypeMap {
     Ok { ty: str },
     FixedArray,
     Unknown { tok: str },
-}
-
-priv enum ParsedArgs {
-    Ok { args: Args },
-    Help,
-    Bad { msg: str },
 }
 
 priv fn say(s: str) needs { std.sys.Stdio } {
@@ -345,60 +332,24 @@ priv fn is_pulse_file(name: str) -> bool {
     std.text.ends_with(name, ".pulse")
 }
 
-priv fn parse_args(argv: Vec<str>) -> ParsedArgs needs { std.sys.Stdio } {
-    let ns = "messages"
-    let positional = Vec.new<str>()
-    let i: u64 = 0u64
-    while i < argv.len() {
-        let a = argv[i]
-        if a == "--help" || a == "-h" {
-            return .Help
-        }
-        if a == "--namespace" {
-            if i + 1u64 >= argv.len() {
-                return .Bad { msg: "--namespace requires a value" }
-            }
-            i += 1u64
-            ns = argv[i].clone()
-        } else if std.text.starts_with(a, "--namespace=") {
-            ns = try {
-                std.text.strip_prefix(a, "--namespace=")?
-            } catch {
-                _ => "",
-            }
-        } else if std.text.starts_with(a, "-") {
-            return .Bad { msg: "unknown option: $a" }
-        } else {
-            positional.push(a.clone())
-        }
-        i += 1u64
+pub fn compile(ns: str, messages_dir: str, out_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let code = try {
+        run_dir(ns, messages_dir, out_dir)?
+    } catch {
+        e => {
+            eprint("pulsec: $e\n")
+            1u8
+        },
     }
-    if !valid_namespace(ns) {
-        return .Bad { msg: "bad namespace: $ns" }
-    }
-    if positional.len() != 2u64 {
-        return .Bad { msg: "expected MESSAGES_DIR OUT_DIR" }
-    }
-    .Ok {
-        args: Args {
-            ns,
-            messages_dir: positional[0].clone(),
-            out_dir: positional[1].clone(),
-        }
-    }
+    code
 }
 
-priv fn usage() needs { std.sys.Stdio } {
-    eprint("usage: pulsec [--namespace NS] MESSAGES_DIR OUT_DIR\n")
-    eprint("  --namespace NS  Blood namespace for generated types (default: messages)\n")
-}
-
-priv fn run(args: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    if !std.sys.Fs.exists(args.messages_dir)? {
-        eprint("pulsec: messages directory not found: ${args.messages_dir}\n")
+priv fn run_dir(ns: str, messages_dir: str, out_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(messages_dir)? {
+        eprint("pulsec: messages directory not found: ${messages_dir}\n")
         return 1u8
     }
-    let entries = std.sys.Fs.list(args.messages_dir)?
+    let entries = std.sys.Fs.list(messages_dir)?
     let files = Vec.new<str>()
     let ei: u64 = 0u64
     while ei < entries.len() {
@@ -408,10 +359,10 @@ priv fn run(args: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sy
         ei += 1u64
     }
     if files.len() == 0u64 {
-        eprint("pulsec: no .pulse files in ${args.messages_dir}\n")
+        eprint("pulsec: no .pulse files in ${messages_dir}\n")
         return 1u8
     }
-    std.sys.Fs.make_dir_all(args.out_dir)?
+    std.sys.Fs.make_dir_all(out_dir)?
     let generated = ""
     let count: u64 = 0u64
     let i: u64 = 0u64
@@ -422,7 +373,7 @@ priv fn run(args: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sy
         } catch {
             _ => "",
         }
-        let in_path = "${args.messages_dir}/${fname}"
+        let in_path = "${messages_dir}/${fname}"
         if !is_capitalized(stem) {
             eprint("${in_path}: message file name must be a Capitalized identifier\n")
             return 1u8
@@ -445,8 +396,8 @@ priv fn run(args: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sy
                 match parse_message(in_path, stem, source) {
                     .None => return 1u8,
                     .Some(msg) => {
-                        let content = generate(args.ns, msg, fname)
-                        let out_path = "${args.out_dir}/${snake_case(stem)}.blood"
+                        let content = generate(ns, msg, fname)
+                        let out_path = "${out_dir}/${snake_case(stem)}.blood"
                         std.sys.Fs.write(out_path, std.bytes.of_str(content))?
                         if count > 0u64 {
                             generated.push(", ")
@@ -461,30 +412,4 @@ priv fn run(args: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sy
     }
     say("pulsec: generated ${count} file(s): ${generated}\n")
     0u8
-}
-
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let argv = std.os.args()
-    match parse_args(argv) {
-        .Help => {
-            usage()
-            0u8
-        },
-        .Bad { msg } => {
-            eprint("pulsec: ${msg}\n")
-            usage()
-            2u8
-        },
-        .Ok { args } => {
-            let code = try {
-                run(args)?
-            } catch {
-                e => {
-                    eprint("pulsec: $e\n")
-                    1u8
-                },
-            }
-            code
-        },
-    }
 }

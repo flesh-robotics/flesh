@@ -1,4 +1,5 @@
 bench/acceptance/out/
+/nerve
 build/
 __pycache__/
 *.pyc

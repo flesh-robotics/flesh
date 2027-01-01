@@ -8,10 +8,10 @@ critical thread takes `cmd` and records deadline misses with
 camera tensor, burns 5 ms as fake inference, and never runs on the critical
 thread.
 
-The message lives in `messages/DriveCmd.pulse` and is compiled by the Blood
-generator `tools/pulsec.blood` into `build/generated/drive_cmd.blood`
-(`DriveCmd` + `impl flesh.Message`); the build tool `tools/flesh.blood` runs
-it automatically and the generated file is ignored by git. Node code contains
+The message lives in `messages/DriveCmd.pulse` and is compiled by the Pulse
+compiler (`tools/pulsec`) into `build/generated/drive_cmd.blood`
+(`DriveCmd` + `impl flesh.Message`); the Nerve CLI `./nerve` runs it
+automatically and the generated file is ignored by git. Node code contains
 no addresses or ports: it calls `flesh.Node.open("robot-a")` /
 `flesh.Node.open("robot-b")`, and transport settings come from `FLESH_*`
 environment variables.
@@ -21,7 +21,7 @@ environment variables.
 From the repository root:
 
 ```sh
-./tools/flesh.blood
+./nerve build
 ```
 
 That regenerates the message code and builds `two_robot.main` into
@@ -43,9 +43,9 @@ line.
 
 ## Two-host procedure
 
-Build on each robot with `blood run tools/flesh.blood -- build` from the
-repository root (or `blood run ../../tools/flesh.blood -- build .` from this
-directory), then copy `build/two_robot`. Ports used in this demo: A control
+Build on each robot with `./nerve build` from the repository root (or
+`../../nerve build .` from this directory), then copy `build/two_robot`.
+Ports used in this demo: A control
 17460 / bulk 17463; B control 17461 / bulk 17462 (set through `FLESH_*`
 environment variables).
 

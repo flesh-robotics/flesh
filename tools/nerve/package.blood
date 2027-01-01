@@ -1,0 +1,6 @@
+Package {
+    name: "nerve"
+    src: "src"
+    caps: [.Env, .Fs, .Process, .Stdio]
+    deps: [Dep { name: "pulsec", caps: [.Fs, .Stdio] }]
+}

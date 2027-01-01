@@ -1,19 +1,17 @@
-#!/usr/bin/env -S blood run
-/// flesh -- discover and build all Flesh packages under a directory.
+/// nerve -- workspace CLI for Flesh: discover, build, check, test and run.
 ///
 /// Usage:
-///   ./tools/flesh.blood
-///       Build every package under `.` (like `colcon build`).
-///   blood run tools/flesh.blood -- build [DIR] [blood build flags...]
-///   blood run tools/flesh.blood -- check [DIR] [blood check flags...]
-///   blood run tools/flesh.blood -- test  [DIR] [blood test flags...]
+///   nerve build [DIR] [blood build flags...]
+///   nerve check [DIR] [blood check flags...]
+///   nerve test  [DIR] [blood test flags...]
+///   nerve run   [blood run args...]
 ///
 /// DIR defaults to `.` and is searched recursively for `package.blood` files.
 /// Every package's `.pulse` messages are regenerated into
 /// `<package>/build/generated` before building. Packages are ordered from the
 /// `deps` declared in `package.blood`; all `pub fn main` entries in a package
 /// are built to `<package>/build/<entry>`.
-namespace flesh_build
+namespace nerve
 
 priv struct PackageInfo {
     name: str,
@@ -89,11 +87,11 @@ priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdi
         .Some(std.sys.Fs.read_text(path)?)
     } catch {
         std.Malformed { .. } => {
-            eprint("flesh: invalid UTF-8 in ${path}\n")
+            eprint("nerve: invalid UTF-8 in ${path}\n")
             .None
         },
         std.sys.IoError { .. } => {
-            eprint("flesh: cannot read ${path}\n")
+            eprint("nerve: cannot read ${path}\n")
             .None
         },
     }
@@ -222,7 +220,7 @@ priv fn load_package(dir: str) -> Option<PackageInfo> needs { std.sys.Fs, std.sy
     let name = match find_quoted_value(clean, "name:", 0u64) {
         .Some(hit) => hit.value,
         .None => {
-            eprint("flesh: ${path}: missing package name\n")
+            eprint("nerve: ${path}: missing package name\n")
             return .None
         },
     }
@@ -244,7 +242,7 @@ priv fn scan_package_dirs(dir: str, mut out: Vec<str>) -> bool needs { std.sys.F
         std.sys.Fs.list(dir)?
     } catch {
         std.sys.IoError { .. } => {
-            eprint("flesh: cannot list ${dir}\n")
+            eprint("nerve: cannot list ${dir}\n")
             return false
         },
     }
@@ -261,8 +259,11 @@ priv fn scan_package_dirs(dir: str, mut out: Vec<str>) -> bool needs { std.sys.F
                 _ => false,
             }
             if is_dir {
-                if !scan_package_dirs(path, mut out) {
-                    return false
+                let nested_ws = join_path(path, "workspace.blood")
+                if !path_exists(nested_ws) {
+                    if !scan_package_dirs(path, mut out) {
+                        return false
+                    }
                 }
             }
         }
@@ -340,7 +341,7 @@ priv fn scan_entries_dir(
         std.sys.Fs.list(cur)?
     } catch {
         std.sys.IoError { .. } => {
-            eprint("flesh: cannot list ${cur}\n")
+            eprint("nerve: cannot list ${cur}\n")
             return false
         },
     }
@@ -449,76 +450,30 @@ priv fn topo_order(packages: Vec<PackageInfo>) -> Option<Vec<u64>> needs { std.s
         }
     }
     if order.len() != n {
-        eprint("flesh: dependency cycle among workspace packages\n")
+        eprint("nerve: dependency cycle among workspace packages\n")
         return .None
     }
     .Some(order)
 }
 
-priv fn find_pulsec_up(start: str) -> Option<str> needs { std.sys.Fs } {
-    let cur = start.clone()
+priv fn find_workspace_root() -> str needs { std.sys.Fs } {
+    let cwd = try {
+        std.sys.Fs.resolve(".")?
+    } catch {
+        _ => return ".".clone(),
+    }
+    let cur = cwd
     let going: bool = true
     while going {
-        let candidate = join_path(cur, "tools/pulsec.blood")
-        if path_exists(candidate) {
-            return .Some(candidate)
+        if path_exists(join_path(cur, "workspace.blood")) {
+            return cur
         }
         match parent_dir(cur) {
             .Some(p) => cur = p,
             .None => going = false,
         }
     }
-    .None
-}
-
-priv fn find_pulsec(base: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    match std.sys.Env.var_non_empty("FLESH_PULSEC") {
-        .Some(p) => {
-            if path_exists(p) {
-                return .Some(p)
-            }
-        },
-        .None => {}
-    }
-    let cwd = try {
-        std.sys.Fs.resolve(".")?
-    } catch {
-        _ => "",
-    }
-    if std.text.len(cwd) > 0u64 {
-        match find_pulsec_up(cwd) {
-            .Some(p) => return .Some(p),
-            .None => {}
-        }
-    }
-    let base_abs = try {
-        std.sys.Fs.resolve(base)?
-    } catch {
-        _ => "",
-    }
-    if std.text.len(base_abs) > 0u64 {
-        match find_pulsec_up(base_abs) {
-            .Some(p) => return .Some(p),
-            .None => {}
-        }
-    }
-    .None
-}
-
-priv fn has_pulse_files(dir: str) -> bool needs { std.sys.Fs } {
-    let entries = try {
-        std.sys.Fs.list(dir)?
-    } catch {
-        _ => return false,
-    }
-    let i: u64 = 0u64
-    while i < entries.len() {
-        if std.text.ends_with(entries[i].name, ".pulse") {
-            return true
-        }
-        i += 1u64
-    }
-    false
+    ".".clone()
 }
 
 priv fn run_blood(args: Vec<str>, cwd: str) -> bool needs { std.sys.Process, std.sys.Stdio } {
@@ -538,28 +493,18 @@ priv fn run_blood(args: Vec<str>, cwd: str) -> bool needs { std.sys.Process, std
     } catch {
         std.sys.Nonzero { .. } => false,
         std.sys.IoError { .. } => {
-            eprint("flesh: failed to execute `blood` (is it on PATH?)\n")
+            eprint("nerve: failed to execute `blood` (is it on PATH?)\n")
             false
         },
     }
 }
 
-priv fn generate_all(
-    packages: Vec<PackageInfo>,
-    base: str,
-) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+priv fn generate_all(packages: Vec<PackageInfo>) -> bool needs { std.sys.Fs, std.sys.Stdio } {
     let i: u64 = 0u64
     while i < packages.len() {
         let pkg = packages[i]
         let messages = join_path(pkg.dir, "messages")
-        if path_exists(messages) && has_pulse_files(messages) {
-            let pulsec = match find_pulsec(base) {
-                .Some(p) => p,
-                .None => {
-                    eprint("flesh: tools/pulsec.blood not found (set FLESH_PULSEC)\n")
-                    return false
-                },
-            }
+        if path_exists(messages) {
             let out = join_path(pkg.dir, "build/generated")
             if path_exists(out) {
                 let removed = try {
@@ -567,7 +512,7 @@ priv fn generate_all(
                     true
                 } catch {
                     std.sys.IoError { .. } => {
-                        eprint("flesh: cannot clear ${out}\n")
+                        eprint("nerve: cannot clear ${out}\n")
                         false
                     },
                 }
@@ -575,17 +520,8 @@ priv fn generate_all(
                     return false
                 }
             }
-            let args: Vec<str> = [
-                "run".clone(),
-                pulsec,
-                "--".clone(),
-                "--namespace".clone(),
-                pkg.name.clone(),
-                messages,
-                out,
-            ]
-            if !run_blood(args, ".") {
-                eprint("flesh: message generation failed for package ${pkg.name}\n")
+            if pulsec.compile(pkg.name, messages, out) != 0u8 {
+                eprint("nerve: message generation failed for package ${pkg.name}\n")
                 return false
             }
         }
@@ -613,7 +549,7 @@ priv fn build_packages(
             if !run_blood(args, pkg.dir) {
                 return false
             }
-            say("flesh: checked ${pkg.name} (no executable entries)\n")
+            say("nerve: checked ${pkg.name} (no executable entries)\n")
         } else {
             let out_dir = join_path(pkg.dir, "build")
             let made = try {
@@ -621,7 +557,7 @@ priv fn build_packages(
                 true
             } catch {
                 std.sys.IoError { .. } => {
-                    eprint("flesh: cannot create ${out_dir}\n")
+                    eprint("nerve: cannot create ${out_dir}\n")
                     false
                 },
             }
@@ -643,10 +579,10 @@ priv fn build_packages(
                     x += 1u64
                 }
                 if !run_blood(args, pkg.dir) {
-                    eprint("flesh: build failed for ${e.symbol}\n")
+                    eprint("nerve: build failed for ${e.symbol}\n")
                     return false
                 }
-                say("flesh: built ${e.symbol} -> ${pkg.dir}/${target}\n")
+                say("nerve: built ${e.symbol} -> ${pkg.dir}/${target}\n")
                 ei += 1u64
             }
         }
@@ -693,11 +629,12 @@ priv fn check_or_test(
 }
 
 priv fn usage() needs { std.sys.Stdio } {
-    eprint("usage: ./tools/flesh.blood\n")
-    eprint("       blood run tools/flesh.blood -- build [DIR] [blood build flags...]\n")
-    eprint("       blood run tools/flesh.blood -- check [DIR] [blood check flags...]\n")
-    eprint("       blood run tools/flesh.blood -- test  [DIR] [blood test flags...]\n")
+    eprint("usage: nerve build [DIR] [blood build flags...]\n")
+    eprint("       nerve check [DIR] [blood check flags...]\n")
+    eprint("       nerve test  [DIR] [blood test flags...]\n")
+    eprint("       nerve run   [blood run args...]\n")
     eprint("  DIR defaults to `.`; packages are found recursively via package.blood\n")
+    eprint("  `nerve run` regenerates the workspace messages before running `blood run`.\n")
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
@@ -712,60 +649,97 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
         usage()
         return 0u8
     }
-    if command != "build" && command != "check" && command != "test" {
-        eprint("flesh: unknown command '${command}'\n")
+    if command != "build" && command != "check" && command != "test" && command != "run" {
+        eprint("nerve: unknown command '${command}'\n")
         usage()
         return 2u8
     }
-    let i: u64 = 1u64
-    while i < argv.len() {
-        let a = argv[i]
-        if i == 1u64 && !std.text.starts_with(a, "-") {
-            base = a.clone()
-        } else if a == "-h" || a == "--help" {
+    if command == "run" {
+        if argv.len() < 2u64 {
+            eprint("nerve: run requires a blood run entry\n")
             usage()
-            return 0u8
-        } else {
-            extra.push(a.clone())
+            return 2u8
         }
-        i += 1u64
-    }
-    if !path_exists(base) {
-        eprint("flesh: directory not found: ${base}\n")
-        return 1u8
-    }
-    let dirs = Vec.new<str>()
-    if !scan_package_dirs(base, mut dirs) {
-        return 1u8
-    }
-    if dirs.len() == 0u64 {
-        eprint("flesh: no package.blood found under ${base}\n")
-        return 1u8
-    }
-    let packages = Vec.new<PackageInfo>()
-    let di: u64 = 0u64
-    while di < dirs.len() {
-        match load_package(dirs[di]) {
-            .Some(p) => packages.push(p),
+        let run_args = Vec.new<str>()
+        run_args.push("run".clone())
+        let ri: u64 = 1u64
+        while ri < argv.len() {
+            run_args.push(argv[ri].clone())
+            ri += 1u64
+        }
+        let ws = find_workspace_root()
+        let dirs = Vec.new<str>()
+        if !scan_package_dirs(ws, mut dirs) {
+            return 1u8
+        }
+        let packages = Vec.new<PackageInfo>()
+        let di: u64 = 0u64
+        while di < dirs.len() {
+            match load_package(dirs[di]) {
+                .Some(p) => packages.push(p),
+                .None => return 1u8,
+            }
+            di += 1u64
+        }
+        if !generate_all(packages) {
+            return 1u8
+        }
+        if run_blood(run_args, ".") {
+            0u8
+        } else {
+            1u8
+        }
+    } else {
+        let i: u64 = 1u64
+        while i < argv.len() {
+            let a = argv[i]
+            if i == 1u64 && !std.text.starts_with(a, "-") {
+                base = a.clone()
+            } else if a == "-h" || a == "--help" {
+                usage()
+                return 0u8
+            } else {
+                extra.push(a.clone())
+            }
+            i += 1u64
+        }
+        if !path_exists(base) {
+            eprint("nerve: directory not found: ${base}\n")
+            return 1u8
+        }
+        let dirs = Vec.new<str>()
+        if !scan_package_dirs(base, mut dirs) {
+            return 1u8
+        }
+        if dirs.len() == 0u64 {
+            eprint("nerve: no package.blood found under ${base}\n")
+            return 1u8
+        }
+        let packages = Vec.new<PackageInfo>()
+        let di: u64 = 0u64
+        while di < dirs.len() {
+            match load_package(dirs[di]) {
+                .Some(p) => packages.push(p),
+                .None => return 1u8,
+            }
+            di += 1u64
+        }
+        let order = match topo_order(packages) {
+            .Some(o) => o,
             .None => return 1u8,
         }
-        di += 1u64
-    }
-    let order = match topo_order(packages) {
-        .Some(o) => o,
-        .None => return 1u8,
-    }
-    if !generate_all(packages, base) {
-        return 1u8
-    }
-    let ok = if command == "build" {
-        build_packages(packages, order, base, extra)
-    } else {
-        check_or_test(packages, order, base, command, extra)
-    }
-    if ok {
-        0u8
-    } else {
-        1u8
+        if !generate_all(packages) {
+            return 1u8
+        }
+        let ok = if command == "build" {
+            build_packages(packages, order, base, extra)
+        } else {
+            check_or_test(packages, order, base, command, extra)
+        }
+        if ok {
+            0u8
+        } else {
+            1u8
+        }
     }
 }

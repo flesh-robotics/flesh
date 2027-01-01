@@ -9,21 +9,20 @@ A minimal publisher/subscriber pair, the Flesh equivalent of the ROS 2
 - **listener**: subscribes to `chatter` and prints `I heard: Hello World: N`
   for each message.
 
-The message is defined in `messages/HelloMsg.pulse` and compiled by the Blood
-generator `tools/pulsec.blood` into `build/generated/hello_msg.blood` (the
-root build tool `tools/flesh.blood` does this automatically before building).
-Both programs call `flesh.Node.open("talker")` /
-`flesh.Node.open("listener")`; addresses, ports and peers come from `FLESH_*`
-environment variables, not from code.
+The message is defined in `messages/HelloMsg.pulse` and compiled by the Pulse
+compiler (`tools/pulsec`) into `build/generated/hello_msg.blood` (the Nerve
+CLI `./nerve` does this automatically before building). Both programs call
+`flesh.Node.open("talker")` / `flesh.Node.open("listener")`; addresses, ports
+and peers come from `FLESH_*` environment variables, not from code.
 
 ## Build
 
 From the repository root:
 
 ```sh
-./tools/flesh.blood                  # all packages
+./nerve build                        # all packages
 # or only this example:
-blood run tools/flesh.blood -- build examples/talker_listener
+./nerve build examples/talker_listener
 ```
 
 Both programs are built into `examples/talker_listener/build/listener` and
@@ -36,10 +35,10 @@ another:
 
 ```sh
 # shell 1
-blood run talker_listener.listener.main
+./nerve run talker_listener.listener.main
 
 # shell 2
-blood run talker_listener.talker.main
+./nerve run talker_listener.talker.main
 ```
 
 Each node derives its robot id and default ports from its name and discovery
@@ -54,7 +53,7 @@ To exit automatically after N messages, give the two nodes explicit ports and
 point the talker at the listener. From the repository root:
 
 ```sh
-blood run tools/flesh.blood -- build examples/talker_listener
+./nerve build examples/talker_listener
 
 # shell 1
 FLESH_ROBOT_ID=2 FLESH_CONTROL_PORT=17465 FLESH_BULK_PORT=17467 \
@@ -66,14 +65,14 @@ FLESH_PEERS="127.0.0.1:17465:17467" \
 examples/talker_listener/build/talker --count 5
 ```
 
-You can also run the entries directly through `blood run` after building:
+You can also run the entries directly through `nerve run` after building:
 
 ```sh
 FLESH_ROBOT_ID=2 FLESH_CONTROL_PORT=17465 FLESH_BULK_PORT=17467 \
-blood run talker_listener.listener.main -- --count 5
+./nerve run talker_listener.listener.main -- --count 5
 FLESH_ROBOT_ID=1 FLESH_CONTROL_PORT=17464 FLESH_BULK_PORT=17466 \
 FLESH_PEERS="127.0.0.1:17465:17467" \
-blood run talker_listener.talker.main -- --count 5
+./nerve run talker_listener.talker.main -- --count 5
 ```
 
 ## Two hosts

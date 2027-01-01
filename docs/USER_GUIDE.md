@@ -3,8 +3,8 @@
 User code should not contain addresses, ports or schema numbers. A node is
 opened by name (`flesh.Node.open`) with transport settings coming from the
 deployment environment, and messages come from small `.pulse` definitions that
-the Blood `pulsec` compiler (`tools/pulsec.blood`) turns into Blood types with
-their schema id at build time.
+the Pulse compiler (`tools/pulsec`) turns into Blood types with their schema id
+at build time.
 
 Working examples:
 
@@ -33,9 +33,10 @@ Package {
   `provide { flesh.FleshShm } { ... }`, and list
   `std.sys.Env, std.sys.Net, std.sys.Threads, std.sys.Clock, std.sys.Poll, std.sys.Fs`
   in `needs` (plus `std.sys.Stdio` to print).
-- Register the package in `workspace.blood` and use
-  `blood run tools/flesh.blood -- check` (or run `./tools/flesh.blood` to build
-  all packages) so generated message code exists.
+- Register the package in `workspace.blood` and use `./nerve check` (or
+  `./nerve build` to build all packages) so generated message code exists.
+  `nerve` is the compiled workspace CLI in `tools/nerve`; see the repository
+  README for the one-time tools bootstrap command.
 
 ## 2. Define a message in `.pulse`
 
@@ -54,19 +55,13 @@ message type names; append `[]` for a variable-length list (`f32[]` →
 `Vec<f32>`). ROS-style aliases (`uint64`, `float32`, `int32`, ...) are
 accepted. Fixed-size arrays `[N]` are not supported.
 
-Blood has no pre-build hook, so the repository's colcon-like build tool
-`tools/flesh.blood` runs `pulsec` before building. `./tools/flesh.blood`
-builds all packages under the current directory; to build one directory:
-`blood run tools/flesh.blood -- build examples/minimal_node`. It regenerates
+Blood has no pre-build hook, so the Nerve CLI (`./nerve`) runs Pulse before
+building. `./nerve build` builds all packages under the current directory; to
+build one directory use `./nerve build examples/minimal_node`. It regenerates
 every discovered package's messages into that package's `build/generated/`
 directory (the namespace is taken from `package.blood`), orders packages by
-their `deps`, and builds every executable entry into `build/<entry>`. To run
-the generator directly:
-
-```sh
-blood run tools/pulsec.blood -- --namespace minimal_node \
-    examples/minimal_node/messages examples/minimal_node/build/generated
-```
+their `deps`, checks library packages, and builds every executable entry into
+`build/<entry>`.
 
 For `DriveCmd.pulse` this writes `build/generated/drive_cmd.blood`:
 
@@ -92,8 +87,8 @@ impl flesh.Message for DriveCmd {
   fields, computed by the generator; changing a field changes the id, so
   mismatched versions are rejected automatically.
 - Generated files live under `build/generated/` (ignored by git) and are
-  rebuilt from the `.pulse` files on every `tools/flesh.blood` invocation; do
-  not edit them or run bare `blood check`/`blood build`/`blood run` on a fresh
+  rebuilt from the `.pulse` files on every `./nerve build` invocation; do not
+  edit them or run bare `blood check`/`blood build`/`blood run` on a fresh
   checkout without generating first.
 - Endpoints that use a generated message do not pass a schema id:
   `node.advertise<DriveCmd>("cmd", flesh.Lane.Critical)` looks it up through
@@ -201,10 +196,10 @@ it pins loopback ports for repeatable measurements.
 ## 6. Run the examples
 
 ```sh
-./tools/flesh.blood                   # regenerate messages + build all packages
+./nerve build                         # regenerate messages + build all packages
 FLESH_CONTROL_PORT=17476 FLESH_BULK_PORT=17477 ./examples/minimal_node/build/minimal_node
 
 # no-config two-terminal pair (discovery on 7401, ports derived from names)
-blood run talker_listener.listener.main
-blood run talker_listener.talker.main
+./nerve run talker_listener.listener.main
+./nerve run talker_listener.talker.main
 ```

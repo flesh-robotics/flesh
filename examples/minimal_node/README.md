@@ -8,30 +8,29 @@ f32 vx
 f32 omega
 ```
 
-The Blood compiler `tools/pulsec.blood` compiles it into
+The Pulse compiler (`tools/pulsec`) compiles it into
 `build/generated/drive_cmd.blood` (`DriveCmd` struct + `impl flesh.Message`
-carrying the schema id); the root build tool `tools/flesh.blood` runs that
-generator automatically before building. The generated file is ignored by
-git. The node code in `src/main.blood` has no addresses or ports: it calls
+carrying the schema id); the Nerve CLI (`./nerve`) runs that generator
+automatically before building. The generated file is ignored by git. The node code in `src/main.blood` has no addresses or ports: it calls
 `flesh.Node.open("minimal_node")` and `node.advertise<DriveCmd>("cmd", ...)`.
 
 ## Build and run
 
 ```sh
-./tools/flesh.blood                  # pulsec + build all packages under .
+./nerve build                        # regenerate messages + build all packages under .
 ./examples/minimal_node/build/minimal_node
 ```
 
 To build only this package:
 
 ```sh
-blood run tools/flesh.blood -- build examples/minimal_node
+./nerve build examples/minimal_node
 ```
 
 From this directory the same is:
 
 ```sh
-blood run ../../tools/flesh.blood -- build .
+../../nerve build .
 ```
 
 The package uses `src: "."` so Blood sees `build/generated/`.

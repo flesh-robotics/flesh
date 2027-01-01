@@ -45,8 +45,9 @@ tests/         all `flesh` tests, mirroring src/ subdirectories
 examples/two_robot/              two-robot demo and runbook
 examples/talker_listener/        minimal talker/listener pair (ROS 2 tutorial style)
 examples/minimal_node/           minimal node using a generated .pulse message
-tools/flesh.blood                 colcon-like workspace build tool (Blood)
-tools/pulsec.blood                Blood .pulse message compiler
+tools/                           compiled Blood tools workspace (nested)
+  nerve/                         colcon-like workspace CLI: build/check/test/run
+  pulsec/                        .pulse message compiler library
 bench/acceptance/                Flesh workload (src/ + tests/), ROS 2 baseline,
                                  orchestrator, RESULTS.md
 docs/superpowers/specs/          approved design spec
@@ -57,7 +58,8 @@ docs/DEPLOYMENT.md               Linux deployment, ports, two-host notes
 The root `package.blood` sets `src: "."` so the top-level `tests/` directory
 belongs to the `flesh` package beside `src/`; workspace members under
 `examples/` and `bench/` have their own `package.blood` and stay separate
-packages.
+packages. `tools/` is its own nested workspace (Pulse + Nerve) so the tools
+compile before the Flesh packages.
 
 ## Toolchain
 
@@ -80,21 +82,34 @@ There are no `CMakeLists.txt` or `package.xml` files. Blood replaces them with:
 Dependencies are declared in each package's `deps` — all examples and the
 benchmark workload declare `Dep { name: "flesh", ... }`. Blood reads that
 graph and builds/checks dependencies automatically, so there is no manual
-compile order to maintain. `tools/flesh.blood` is the Blood-native build tool
-that discovers packages recursively, regenerates their `.pulse` messages,
-orders them by `deps` and builds every executable entry. `tools/pulsec.blood`
-is a standalone std-only script invoked by the build tool.
+compile order to maintain.
+
+The colcon-like CLI is **Nerve** (`tools/nerve`), with the **Pulse** compiler
+(`tools/pulsec`) as its library dependency. Tools live in their own `tools/`
+workspace, so they compile first, before any Flesh packages:
+
+```sh
+cd tools/nerve
+blood build nerve.main -o ../../nerve     # builds pulsec + nerve
+cd ../..
+```
+
+That produces the `./nerve` binary (ignored by git). Nerve discovers packages
+recursively from `package.blood`, orders them by `deps`, regenerates `.pulse`
+messages into each package's `build/generated/`, and builds every executable
+entry into `build/<entry>`.
 
 Common commands from the repository root:
 
 ```sh
-./tools/flesh.blood                     # like colcon build: all packages under .
-blood run tools/flesh.blood -- build examples/minimal_node
-blood run tools/flesh.blood -- check    # check all workspace members
-blood run tools/flesh.blood -- test     # run all workspace tests
+./nerve build                           # like colcon build: all packages under .
+./nerve build examples/minimal_node     # only packages under a directory
+./nerve check                           # check all workspace members
+./nerve test                            # run all workspace tests
+./nerve run talker_listener.talker.main -- --count 5
 ```
 
-`./tools/flesh.blood` (or `blood run tools/flesh.blood -- build DIR`) builds:
+`./nerve build` (or `./nerve build DIR`) builds:
 
 | Entry | Output |
 | --- | --- |
@@ -109,27 +124,28 @@ blood run tools/flesh.blood -- test     # run all workspace tests
 From the repository root:
 
 ```sh
-./tools/flesh.blood                     # regenerate messages + build all packages
-blood run tools/flesh.blood -- check    # check all workspace members
-blood run tools/flesh.blood -- test     # run all workspace tests
+cd tools/nerve && blood build nerve.main -o ../../nerve && cd ../..
+./nerve build                           # regenerate messages + build all packages
+./nerve check                           # check all workspace members
+./nerve test                            # run all workspace tests
 ```
 
-`./tools/flesh.blood` is a colcon-like Blood build tool: it scans the current
-directory recursively for `package.blood` files, builds their dependency
-order, regenerates every package's `.pulse` message code into that package's
+`./nerve` is the colcon-like Blood CLI: it scans the current directory
+recursively for `package.blood` files, builds their dependency order,
+regenerates every package's `.pulse` message code into that package's
 `build/generated/` directory, and builds every `pub fn main` entry into
 `build/<entry>`. Blood has no pre-build hook, so run it after editing `.pulse`
 files or on a fresh checkout.
 
 To try the basic talker/listener pair interactively (after building), run
-`blood run talker_listener.listener.main` in one terminal and
-`blood run talker_listener.talker.main` in another (see
+`./nerve run talker_listener.listener.main` in one terminal and
+`./nerve run talker_listener.talker.main` in another (see
 `examples/talker_listener/README.md`). Both nodes derive distinct default
 ids/ports from their names and find each other through UDP discovery on
 port 7401; `FLESH_*` environment variables override ids, ports and peers.
 
 Run the acceptance comparison on loopback (build the benchmark binary with
-`./tools/flesh.blood` first, which produces
+`./nerve build` first, which produces
 `bench/acceptance/flesh_workload/build/bench_flesh`):
 
 ```sh
@@ -143,8 +159,7 @@ pass rules hold (a 1-trial/2 s run is a smoke test; use `--trials 30
 ## V1 API overview
 
 Messages are defined in `.pulse` files (ROS-2-style `type name` lines) and
-compiled into Blood structs with a schema id by the Blood compiler
-`tools/pulsec.blood`:
+compiled into Blood structs with a schema id by Pulse (`tools/pulsec`):
 
 ```blood
 // messages/DriveCmd.pulse
@@ -153,16 +168,9 @@ f32 vx
 f32 omega
 ```
 
-`./tools/flesh.blood` runs `pulsec` for every package with a `messages/`
-directory and writes the generated source to `<package>/build/generated/`
-(ignored by git) before invoking `blood`. To run the generator by hand:
-
-```sh
-blood run tools/pulsec.blood -- --namespace minimal_node \
-    examples/minimal_node/messages examples/minimal_node/build/generated
-```
-
-The generator emits `@derive(bind.Pack, std.Eq, std.Show) pub struct DriveCmd
+`./nerve build` runs Pulse for every package with a `messages/` directory and
+writes the generated source to `<package>/build/generated/` (ignored by git)
+before invoking `blood`. Pulse emits `@derive(bind.Pack, std.Eq, std.Show) pub struct DriveCmd
 { ... }` plus `impl flesh.Message for DriveCmd` carrying the FNV-1a schema id.
 Node code then contains no addresses, ports or schema numbers:
 
@@ -198,7 +206,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Thr
 - Messages are plain Blood structs deriving `bind.Pack`; see
   `examples/minimal_node` and `examples/talker_listener`. Generated message
   code lives in `build/generated/` and is never committed; re-run
-  `./tools/flesh.blood` after editing `.pulse` files.
+  `./nerve build` after editing `.pulse` files.
 
 ## Limits (V1)
 
