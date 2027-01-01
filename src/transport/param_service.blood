@@ -1,0 +1,153 @@
+/// Built-in service worker for live node parameter mutation.
+namespace flesh
+
+pub struct ParamWorkerArgs {
+    pub service_id: u32,
+    pub schema_id: u64,
+    pub self_id: u64,
+    pub chan: std.sync.Channel<ServiceRawRequest>,
+    pub fd_raw: i32,
+    pub stop: Shared<std.sync.Atomic<u32>>,
+    pub state: Shared<std.sync.Mutex<ParamState>>,
+}
+
+priv struct ParamCacheEntry {
+    client_id: u64,
+    addr: std.sys.SocketAddr,
+    request_id: u64,
+    response: Vec<u8>,
+}
+
+priv fn param_apply(state: Shared<std.sync.Mutex<ParamState>>, name: str, raw: str) -> (bool, str, str) {
+    state.with_mutex(|mut s: ParamState| -> (bool, str, str) {
+        let found: bool = false
+        let ok: bool = false
+        let out_value = "".clone()
+        let out_error = "unknown parameter".clone()
+        let i: u64 = 0u64
+        while i < s.params.len() && !found {
+            if s.params[i].name == name {
+                found = true
+                let kind = s.params[i].kind
+                match param_coerce_raw(kind, raw) {
+                    .Some(v) => {
+                        s.params[i].value = v.clone()
+                        s.version += 1u64
+                        ok = true
+                        out_value = v
+                        out_error = "".clone()
+                    },
+                    .None => {
+                        ok = false
+                        out_value = "".clone()
+                        out_error = "invalid value".clone()
+                    },
+                }
+            }
+            i += 1u64
+        }
+        (ok, out_value, out_error)
+    })
+}
+
+pub fn param_worker_loop(move args: ParamWorkerArgs) needs { std.sys.Net, std.sys.Clock } {
+    let ParamWorkerArgs {
+        service_id,
+        schema_id,
+        self_id,
+        chan,
+        fd_raw,
+        stop,
+        state,
+    } = move args
+    let cache = Vec.new<ParamCacheEntry>()
+    let running: bool = true
+    while running {
+        if service_stop_requested(stop) {
+            running = false
+        } else {
+            match chan.recv_timeout(5_000_000u64) {
+                Result.Ok(req) => {
+                    if service_stop_requested(stop) {
+                        running = false
+                    } else {
+                        let cached: bool = false
+                        let ci: u64 = 0u64
+                        while ci < cache.len() {
+                            if cache[ci].client_id == req.client_id
+                                && cache[ci].request_id == req.request_id
+                                && cache[ci].addr == req.addr
+                            {
+                                if !service_stop_requested(stop) {
+                                    service_send_response(
+                                        fd_raw,
+                                        self_id,
+                                        service_id,
+                                        schema_id,
+                                        req.request_id,
+                                        req.addr.clone(),
+                                        cache[ci].response.view_of(),
+                                    )
+                                }
+                                cached = true
+                                ci = cache.len()
+                            } else {
+                                ci += 1u64
+                            }
+                        }
+                        if !cached {
+                            let decoded: Option<SetParameterRequest> = try {
+                                .Some(decode_packed<SetParameterRequest>(req.payload.view_of())?)
+                            } catch {
+                                _ => .None,
+                            }
+                            match decoded {
+                                .Some(request) => {
+                                    let result = param_apply(state, request.name.clone(), request.value.clone())
+                                    let response = SetParameterResponse {
+                                        ok: result.0,
+                                        value: result.1,
+                                        error: result.2,
+                                    }
+                                    let packed = encode_packed(move response)
+                                    if packed.len() + 1u64 <= MAX_SERVICE_PAYLOAD
+                                        && !service_stop_requested(stop)
+                                    {
+                                        service_send_response(
+                                            fd_raw,
+                                            self_id,
+                                            service_id,
+                                            schema_id,
+                                            req.request_id,
+                                            req.addr.clone(),
+                                            packed.view_of(),
+                                        )
+                                        if cache.len() >= SERVICE_CACHE_CAP {
+                                            let _ = try {
+                                                Vec.remove<ParamCacheEntry>(mut cache, 0u64)?
+                                                true
+                                            } catch {
+                                                _ => false,
+                                            }
+                                        }
+                                        cache.push(ParamCacheEntry {
+                                            client_id: req.client_id,
+                                            addr: req.addr,
+                                            request_id: req.request_id,
+                                            response: packed,
+                                        })
+                                    }
+                                },
+                                .None => {},
+                            }
+                        }
+                    }
+                },
+                Result.Err { .. } => {},
+            }
+        }
+    }
+    std.sync.Channel.release(move chan)
+    Shared.release_atomic(move stop)
+    std.sync.Shared.release_mutex(move state)
+}

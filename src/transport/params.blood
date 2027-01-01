@@ -166,3 +166,65 @@ pub fn format_param_f64(x: f64) -> str {
     std.text.push_f64_shortest(mut out, x)
     out
 }
+
+pub struct ParamState {
+    pub params: Vec<ParamMeta>,
+    pub version: u64,
+}
+
+pub fn ParamState.new(move params: Vec<ParamMeta>) -> ParamState {
+    ParamState { params, version: 0u64 }
+}
+
+/// Coerce a raw CLI/service value string to the canonical text for a declared parameter type.
+pub fn param_coerce_raw(kind: ParamType, raw: str) -> Option<str> {
+    match kind {
+        .Bool => {
+            let t = std.text.trim(raw)
+            if t == "true" {
+                .Some("true".clone())
+            } else if t == "false" {
+                .Some("false".clone())
+            } else {
+                .None
+            }
+        },
+        .U64 => {
+            let t = std.text.trim(raw)
+            try {
+                let v = std.num.parse_u64(t)?
+                .Some("${v}")
+            } catch {
+                _ => .None,
+            }
+        },
+        .I64 => {
+            let t = std.text.trim(raw)
+            try {
+                let v = std.num.parse_i64(t)?
+                .Some("${v}")
+            } catch {
+                _ => .None,
+            }
+        },
+        .F64 => {
+            let t = std.text.trim(raw)
+            let parsed: Option<f64> = try {
+                .Some(std.num.parse_f64(t)?)
+            } catch {
+                _ => .None,
+            }
+            match parsed {
+                .Some(x) => if std.f64.is_finite(x) { .Some(format_param_f64(x)) } else { .None },
+                .None => .None,
+            }
+        },
+        .Str => {
+            if param_text_len(raw) <= MAX_PARAM_VALUE {
+                .Some(raw.clone())
+            } else {
+                .None
+            }
+        },
+    }
+}

@@ -25,6 +25,7 @@ src/
     schema.blood         deterministic FNV-1a schema/topic ids
     message.blood        flesh.Message trait
     service.blood        Service trait, ServiceHandler trait, errors and limits
+    param_service.blood  built-in SetParameter service request/response types
     remap.blood          launch namespace and remapping name resolution
     topic.blood          topic-name validation
     tensor.blood         Tensor buffers, dtypes and shapes
@@ -41,6 +42,7 @@ src/
     node.blood           Node, NodeConfig, Publisher/Subscriber, services, startup, params, namespace/remap wiring
     params.blood         typed parameter metadata, coercion and limits
     service.blood        service directory, client calls and server worker loop
+    param_service.blood  built-in parameter setter service worker
     control.blood        UDP control receive loop and routing
     bulk.blood           TCP tensor listener/writer and shared-memory slots
     discovery.blood      UDP beacons and node/topic/parameter/service metadata packets
@@ -110,10 +112,12 @@ overridden at startup by `FLESH_PARAMS` JSON (set by `flesh run --param` or a
 YAML launch file), and recorded by the node for metadata announcements.
 
 The `flesh` CLI consumes this live metadata for `node list/info`, `topic
-list/info`, `param get/list/dump`, `service list/type/info/call`, and active
-completion candidates. Generated `.srv` code comes from `pulsec`; the core
-implements the `Service`/`ServiceHandler` traits, typed clients and service
-transport.
+list/info`, `param get/set/list/dump`, `service list/type/info/call`, and
+active completion candidates. Metadata is re-encoded and re-announced
+immediately when a node's live parameter state changes. Generated `.srv` code
+comes from `pulsec`; the core implements the `Service`/`ServiceHandler`
+traits, typed clients, service transport and the built-in
+`flesh.SetParameter` live-parameter service.
 
 ## Workspace builds
 

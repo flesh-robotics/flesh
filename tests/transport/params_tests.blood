@@ -142,3 +142,66 @@ test "FLESH_PARAMS rejects invalid JSON, shapes and value types" {
         assert bad_float
     }
 }
+
+test "builtin parameter service updates declared parameters" {
+    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.SystemFs, FleshShm } {
+        let no_peers: Vec<PeerConfig> = []
+        let cfg = NodeConfig { robot_id: 9601u64, control_port: 17640u16, bulk_port: 17641u16, discovery_port: 0u16, peers: no_peers }
+        let n = Node.new(cfg)?
+        let declared: bool = try {
+            let _ = n.param_u64("rate_hz", 10u64)?
+            let _ = n.param_bool("enabled", true)?
+            let _ = n.param_i64("offset", -2i64)?
+            let _ = n.param_f64("gain", 1.0f64)?
+            let _ = n.param_str("label", "arm".clone())?
+            true
+        } catch {
+            err => {
+                let _ = err
+                n.release()
+                assert false
+                return
+            },
+        }
+        assert declared
+        let client: ServiceClient<SetParameterRequest, SetParameterResponse> = try {
+            n.create_service_client<SetParameterRequest, SetParameterResponse>(PARAM_SERVICE_NAME)?
+        } catch {
+            err => {
+                let _ = err
+                n.release()
+                assert false
+                return
+            },
+        }
+        let run: RunningNode = try {
+            n.start()?
+        } catch {
+            err => {
+                let _ = err
+                client.release()
+                assert false
+                return
+            },
+        }
+        errdefer run.stop()
+        errdefer client.release()
+        assert client.wait_for_service(200u64)
+        let ok1 = client.call(SetParameterRequest { name: "rate_hz".clone(), value: "25".clone() }, 1000u64)?
+        assert ok1.ok && ok1.value == "25" && ok1.error == ""
+        let ok2 = client.call(SetParameterRequest { name: "enabled".clone(), value: "false".clone() }, 1000u64)?
+        assert ok2.ok && ok2.value == "false"
+        let ok3 = client.call(SetParameterRequest { name: "offset".clone(), value: "-7".clone() }, 1000u64)?
+        assert ok3.ok && ok3.value == "-7"
+        let ok4 = client.call(SetParameterRequest { name: "gain".clone(), value: "1.25".clone() }, 1000u64)?
+        assert ok4.ok && ok4.value == "1.25"
+        let ok5 = client.call(SetParameterRequest { name: "label".clone(), value: "rover".clone() }, 1000u64)?
+        assert ok5.ok && ok5.value == "rover"
+        let bad_value = client.call(SetParameterRequest { name: "rate_hz".clone(), value: "nope".clone() }, 1000u64)?
+        assert !bad_value.ok && bad_value.error == "invalid value"
+        let missing = client.call(SetParameterRequest { name: "absent".clone(), value: "1".clone() }, 1000u64)?
+        assert !missing.ok && missing.error == "unknown parameter"
+        run.stop()
+        client.release()
+    }
+}

@@ -243,7 +243,19 @@ flesh param dump talker
 
 `get` prints only the value; `list` prints names and types; `dump` prints
 names, types and values. Use the node id if two active nodes share a name.
-Parameters are startup-only in this version (read-only live inspection).
+Parameters can also be changed on a live node:
+
+```sh
+flesh param set talker rate_hz 10
+flesh param get talker rate_hz
+```
+
+`param set` calls a built-in `flesh.SetParameter` service
+(`flesh/set_parameter`) that every node declaring parameters advertises. The
+node coerces the string to the declared type (rejecting unknown names or
+invalid values), updates its runtime parameter state, and immediately
+re-announces discovery metadata so `param get/list/dump` observe the new
+canonical value. Namespaced nodes match with or without a leading `/`.
 
 ### Services
 
@@ -513,6 +525,7 @@ flesh node info <name|id> [--timeout-ms N]
 flesh topic list [DIR] [--timeout-ms N]
 flesh topic info <topic> [--timeout-ms N]
 flesh param get <name|id> <param-name> [--timeout-ms N]
+flesh param set <name|id> <param-name> <value> [--timeout-ms N]
 flesh param list <name|id> [--timeout-ms N]
 flesh param dump <name|id> [--timeout-ms N]
 flesh service list [--timeout-ms N]
@@ -566,6 +579,10 @@ flesh topic hz chatter --count 5
   line per response field (nothing for an empty response). Missing
   definitions, no server, schema mismatch, timeout or decode failures exit 1;
   usage errors exit 2.
+- Nodes with declared parameters advertise the built-in
+  `flesh/set_parameter` (`flesh.SetParameter`) service in discovery metadata
+  v3; `flesh param set` targets that node-specific service and prints
+  `<name> = <canonical value>`.
 
 ## 9. Shell completion
 
@@ -591,7 +608,7 @@ commands and subcommands (`list`, `pub`, `echo`, `hz`, `info`, `launch`,
 `param`, `service`, ...), run packages/nodes, launch packages/files and build
 flags, flagged option values (`--lane critical|best-effort`), Pulse/message
 names, topic names, active node names/ids for `node info`/`param`, active
-parameter names for `param get`, active service names for
+parameter names for `param get/set`, active service names for
 `service type/info/call`, and local `Package.Service` names for the second
 `service call` argument (active metadata from the live discovery cache).
 

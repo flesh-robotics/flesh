@@ -90,6 +90,13 @@ id (same hash as topic ids), combined service schema id, client request id
   in-flight handler. Async `ServiceCall` handles own their deadline/socket and
   are not cancelled by client or node release; callers consume them with
   `wait()` or `release()`.
+- Nodes declaring parameters automatically advertise a built-in
+  `flesh/set_parameter` service of type `flesh.SetParameter`. It shares the
+  service worker/cache/shutdown machinery, updates the shared runtime
+  `ParamState` (canonicalized per declared type), and increments a version.
+  The discovery thread re-encodes `FLMD` v3 metadata immediately when that
+  version changes (as well as on its 1 s beacon cadence), so live parameter
+  values propagate to `param get/list/dump` without restarting the node.
 
 ## Same-host shared memory (FFI, implemented)
 

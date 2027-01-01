@@ -652,7 +652,10 @@ pub struct DiscoveryArgs {
     pub robot_id: u64,
     pub control_port: u16,
     pub bulk_port: u16,
-    pub metadata: Vec<u8>,
+    pub name: str,
+    pub topics: Vec<TopicMeta>,
+    pub advertised_services: Vec<ServiceMeta>,
+    pub params: Shared<std.sync.Mutex<ParamState>>,
     pub own_port: u16,
     pub own_raw: i32,
     pub shared_raw: i32,
@@ -664,7 +667,7 @@ pub struct DiscoveryArgs {
 }
 
 pub fn cleanup_discovery_args(move args: DiscoveryArgs) needs { std.sys.Net } {
-    let DiscoveryArgs { own_raw, shared_raw, shared_separate, peers, gen, services, stop, .. } = move args
+    let DiscoveryArgs { own_raw, shared_raw, shared_separate, peers, gen, services, params, stop, .. } = move args
     let own_f = std.os.from_raw(own_raw)
     std.sys.Net.close_quiet(move own_f)
     if shared_separate {
@@ -674,6 +677,7 @@ pub fn cleanup_discovery_args(move args: DiscoveryArgs) needs { std.sys.Net } {
     std.sync.Shared.release_mutex(move peers)
     Shared.release_atomic(move gen)
     std.sync.Shared.release_mutex(move services)
+    Shared.release_mutex(move params)
     Shared.release(move stop)
 }
 
@@ -827,7 +831,10 @@ pub fn discovery_loop(move args: DiscoveryArgs) needs { std.sys.Net, std.sys.Clo
         robot_id,
         control_port,
         bulk_port,
-        metadata,
+        name,
+        topics,
+        advertised_services,
+        params,
         own_port,
         own_raw,
         shared_raw,
@@ -844,6 +851,7 @@ pub fn discovery_loop(move args: DiscoveryArgs) needs { std.sys.Net, std.sys.Clo
     let group_shared = std.sys.SocketAddr.v4(group, DISCOVERY_PORT)
     let running: bool = true
     let next_send = monotonic_ns()
+    let last_version = params.with_mutex(|mut s: ParamState| -> u64 { s.version })
     while running {
         if discovery_stop_requested(stop) {
             running = false
@@ -853,36 +861,63 @@ pub fn discovery_loop(move args: DiscoveryArgs) needs { std.sys.Net, std.sys.Clo
                 drain_discovery(shared_raw, robot_id, peers, gen, services, mut sources)
             }
             let now = monotonic_ns()
-            if now >= next_send {
+            let version_now = params.with_mutex(|mut s: ParamState| -> u64 { s.version })
+            let periodic = now >= next_send
+            let changed = version_now != last_version
+            if periodic || changed {
+                let snapshot = params.with_mutex(|mut s: ParamState| -> Vec<ParamMeta> { s.params.clone() })
+                let meta_opt: Option<Vec<u8>> = try {
+                    .Some(encode_metadata(NodeMeta {
+                        name: name.clone(),
+                        robot_id,
+                        topics: topics.clone(),
+                        params: snapshot,
+                        services: advertised_services.clone(),
+                    })?)
+                } catch {
+                    _ => .None,
+                }
                 let _ = raw_send_to(own_raw, group_own, beacon.view_of())
-                let _ = raw_send_to(own_raw, group_own, metadata.view_of())
                 if own_port != DISCOVERY_PORT {
-                    // Shared rendezvous beacon; loopback fallback also unicasts to
-                    // sources whose port was learned from received beacons.
                     let _ = raw_send_to(own_raw, group_shared, beacon.view_of())
-                    let _ = raw_send_to(own_raw, group_shared, metadata.view_of())
                 }
                 let sv = sources.view_of()
                 let i: u64 = 0
                 while i < sv.len() {
                     let _ = raw_send_to(own_raw, sv[i], beacon.view_of())
-                    let _ = raw_send_to(own_raw, sv[i], metadata.view_of())
-                    i += 1
+                    i += 1u64
                 }
-                let expired = peers.with_mutex(|mut t: PeerTable| -> Vec<PeerInfo> {
-                    PeerTable.expire(mut t, now)
-                })
-                if expired.len() > 0u64 {
-                    let ei: u64 = 0u64
-                    while ei < expired.len() {
-                        let _ = services.with_mutex(|mut d: ServiceDirectory| -> bool {
-                            ServiceDirectory.remove_server(mut d, expired[ei].robot_id)
-                        })
-                        ei += 1u64
+                match meta_opt {
+                    .Some(meta_bytes) => {
+                        let _ = raw_send_to(own_raw, group_own, meta_bytes.view_of())
+                        if own_port != DISCOVERY_PORT {
+                            let _ = raw_send_to(own_raw, group_shared, meta_bytes.view_of())
+                        }
+                        let si: u64 = 0
+                        while si < sv.len() {
+                            let _ = raw_send_to(own_raw, sv[si], meta_bytes.view_of())
+                            si += 1u64
+                        }
+                    },
+                    .None => {},
+                }
+                if periodic {
+                    let expired = peers.with_mutex(|mut t: PeerTable| -> Vec<PeerInfo> {
+                        PeerTable.expire(mut t, now)
+                    })
+                    if expired.len() > 0u64 {
+                        let ei: u64 = 0u64
+                        while ei < expired.len() {
+                            let _ = services.with_mutex(|mut d: ServiceDirectory| -> bool {
+                                ServiceDirectory.remove_server(mut d, expired[ei].robot_id)
+                            })
+                            ei += 1u64
+                        }
+                        bump_peer_gen(gen)
                     }
-                    bump_peer_gen(gen)
                 }
                 next_send = std.u64.saturating_add(now, BEACON_INTERVAL_NS)
+                last_version = version_now
             }
             std.time.sleep(std.time.nanos(1_000_000))
         }
@@ -902,7 +937,10 @@ pub fn discovery_loop(move args: DiscoveryArgs) needs { std.sys.Net, std.sys.Clo
         robot_id,
         control_port,
         bulk_port,
-        metadata,
+        name,
+        topics,
+        advertised_services,
+        params,
         own_port,
         own_raw,
         shared_raw,

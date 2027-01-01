@@ -741,7 +741,113 @@ priv fn spawn_recv(move args: RecvArgs) -> std.sys.Thread<()> needs { std.sys.Th
     }
 }
 
+priv fn add_builtin_param_service(
+    mut n: Node,
+    state: Shared<std.sync.Mutex<ParamState>>,
+) -> () needs { std.sys.Threads, std.sys.Net, std.sys.Clock } fails { ServiceError } {
+    let resolved_name = resolve_name(n.node_namespace, n.remappings, PARAM_SERVICE_NAME)
+    try {
+        check_topic_name(resolved_name)?
+    } catch {
+        TopicError.NameTooLong => fail ServiceError.TooLarge,
+        _ => fail ServiceError.InvalidName,
+    }
+    let i: u64 = 0u64
+    while i < n.services.len() {
+        if n.services[i].name == resolved_name {
+            fail ServiceError.DuplicateService
+        }
+        i += 1u64
+    }
+    if n.services.len() >= MAX_SERVICE_COUNT {
+        fail ServiceError.TooLarge
+    }
+    let response_schema = Message.schema_id<SetParameterResponse>()
+    let expected_response = Service.response_schema_id<SetParameterRequest>()
+    if response_schema != expected_response {
+        fail ServiceError.SchemaMismatch { local: expected_response, remote: response_schema }
+    }
+    let type_name = Service.service_type_name<SetParameterRequest>()
+    let schema_id = Service.service_schema_id<SetParameterRequest>()
+    let name_bytes = std.bytes.of_str(resolved_name)
+    let name_len = name_bytes.view_of().len()
+    let type_bytes = std.bytes.of_str(type_name)
+    let type_len = type_bytes.view_of().len()
+    if name_len == 0u64 || name_len > MAX_SERVICE_NAME || type_len == 0u64
+        || type_len > MAX_SERVICE_TYPE
+    {
+        fail ServiceError.TooLarge
+    }
+    let entry_len = 16u64 + name_len + type_len
+    if n.service_section_bytes + entry_len > MAX_SERVICE_SECTION {
+        fail ServiceError.TooLarge
+    }
+    let service_id = topic_id_of(resolved_name)
+    let ch = std.sync.Channel.new<ServiceRawRequest>(64u64)
+    let sink = ch.sink()
+    let args = ParamWorkerArgs {
+        service_id,
+        schema_id,
+        self_id: n.config.robot_id,
+        chan: ch,
+        fd_raw: n.control_raw,
+        stop: Shared.share(n.service_stop),
+        state: Shared.share(state),
+    }
+    match std.sys.Thread.spawn(move args, { move a => param_worker_loop(move a) }) {
+        Result.Ok(worker) => {
+            n.service_workers.push_linear(move worker)
+        },
+        Result.Err(err) => {
+            let std.sys.Thread.SpawnError { arg, error } = move err
+            let _ = error
+            let ParamWorkerArgs {
+                chan,
+                stop: worker_stop,
+                state: worker_state,
+                ..
+            } = move arg
+            std.sync.Channel.release(move chan)
+            Shared.release_atomic(move worker_stop)
+            Shared.release_mutex(move worker_state)
+            std.sync.Sink.release(move sink)
+            fail ServiceError.SendFailed
+        },
+    }
+    n.service_section_bytes += entry_len
+    n.services.push(ServiceMeta {
+        name: resolved_name.clone(),
+        service_id,
+        schema_id,
+        type_name: type_name.clone(),
+    })
+    n.service_routes.push(ServiceRoute { service_id, schema_id, sink })
+    let snapshot = n.services.clone()
+    let rid = n.config.robot_id
+    let cport = n.config.control_port
+    let _ = n.service_directory.with_mutex(|mut d: ServiceDirectory| -> bool {
+        ServiceDirectory.update_server(mut d, rid, "127.0.0.1".clone(), cport, snapshot)
+        true
+    })
+    ()
+}
+
 pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Threads, std.sys.Clock, std.sys.Poll, std.sys.Fs, FleshShm } fails { std.sys.IoError } {
+    let param_state = Shared.new_mutex<ParamState>(ParamState { params: n.params.clone(), version: 0u64 })
+    if n.params.len() > 0u64 {
+        let added: bool = try {
+            add_builtin_param_service(mut n, param_state)?
+            true
+        } catch {
+            err => {
+                let _ = err
+                Shared.release_mutex(move param_state)
+                Node.release(move n)
+                fail std.sys.io(std.sys.IoKind.Invalid, "cannot advertise parameter service")
+            },
+        }
+        let _ = added
+    }
     let meta_probe = NodeMeta {
         name: n.name.clone(),
         robot_id: n.config.robot_id,
@@ -755,18 +861,22 @@ pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Thre
         e => {
             let _ = e
             Node.release(move n)
+            Shared.release_mutex(move param_state)
             fail std.sys.io(std.sys.IoKind.Invalid, "node metadata exceeds size limit")
         },
     }
     let Node {
+        name,
         config,
         fd,
         tcp,
         peers,
         peer_gen,
+        entries,
         routes,
         tensor_routes,
         tensor_sends,
+        services,
         service_directory,
         service_routes,
         service_workers,
@@ -794,6 +904,7 @@ pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Thre
             std.sync.Shared.release_atomic(move peer_gen)
             std.sync.Shared.release_atomic(move service_stop)
             std.sync.Shared.release_atomic(move stop)
+            Shared.release_mutex(move param_state)
             fail err
         },
     }
@@ -813,6 +924,7 @@ pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Thre
             std.sync.Shared.release_atomic(move peer_gen)
             std.sync.Shared.release_atomic(move service_stop)
             std.sync.Shared.release_atomic(move stop)
+            Shared.release_mutex(move param_state)
             fail err
         },
     }
@@ -844,6 +956,7 @@ pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Thre
                 std.sync.Shared.release_atomic(move peer_gen)
                 std.sync.Shared.release_atomic(move service_stop)
                 std.sync.Shared.release_atomic(move stop)
+                Shared.release_mutex(move param_state)
                 fail std.sys.io(std.sys.IoKind.Invalid, "writer outbox")
             }
             .Some(ob) => {
@@ -874,6 +987,7 @@ pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Thre
                         std.sync.Shared.release_atomic(move peer_gen)
                         std.sync.Shared.release_atomic(move service_stop)
                         std.sync.Shared.release_atomic(move stop)
+                        Shared.release_mutex(move param_state)
                         fail err
                     },
                 }
@@ -888,6 +1002,7 @@ pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Thre
     if discovery_port == 0u16 {
         std.sync.Shared.release_mutex(move peers)
         std.sync.Shared.release_atomic(move peer_gen)
+        Shared.release_mutex(move param_state)
         RunningNode {
             handle,
             bulk_handle,
@@ -917,6 +1032,7 @@ pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Thre
                 std.sync.Shared.release_atomic(move peer_gen)
                 std.sync.Shared.release_atomic(move service_stop)
                 std.sync.Shared.release_atomic(move stop)
+                Shared.release_mutex(move param_state)
                 fail err
             },
         }
@@ -924,7 +1040,10 @@ pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Thre
             robot_id,
             control_port,
             bulk_port,
-            metadata: metadata_bytes,
+            name,
+            topics: entries,
+            advertised_services: services,
+            params: Shared.share(param_state),
             own_port: discovery_port,
             own_raw: socks.own_raw,
             shared_raw: socks.shared_raw,
@@ -949,10 +1068,11 @@ pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Thre
                 std.sync.Shared.release_mutex(move service_directory)
                 std.sync.Shared.release_atomic(move service_stop)
                 std.sync.Shared.release_atomic(move stop)
+                Shared.release_mutex(move param_state)
                 fail err
             },
         }
-        RunningNode {
+        let running = RunningNode {
             handle,
             bulk_handle,
             writers,
@@ -963,6 +1083,8 @@ pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Thre
             stop,
             service_stop,
         }
+        Shared.release_mutex(move param_state)
+        running
     }
 }
 

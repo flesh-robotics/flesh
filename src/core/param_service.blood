@@ -1,0 +1,42 @@
+/// Built-in parameter mutation service types and names.
+namespace flesh
+
+pub const PARAM_SERVICE_NAME: str = "flesh/set_parameter";
+pub const PARAM_SERVICE_TYPE: str = "flesh.SetParameter";
+
+@derive(bind.Pack, std.Show)
+pub struct SetParameterRequest {
+    pub name: str,
+    pub value: str,
+}
+
+impl Message for SetParameterRequest {
+    fn schema_id() -> u64 {
+        schema_id("flesh.SetParameterRequest{name:str;value:str;}")
+    }
+}
+
+impl Service for SetParameterRequest {
+    fn service_type_name() -> str {
+        PARAM_SERVICE_TYPE.clone()
+    }
+    fn service_schema_id() -> u64 {
+        schema_id("flesh.SetParameter{request:name:str;value:str;response:ok:bool;value:str;error:str;}")
+    }
+    fn response_schema_id() -> u64 {
+        schema_id("flesh.SetParameterResponse{ok:bool;value:str;error:str;}")
+    }
+}
+
+@derive(bind.Pack, std.Show)
+pub struct SetParameterResponse {
+    pub ok: bool,
+    pub value: str,
+    pub error: str,
+}
+
+impl Message for SetParameterResponse {
+    fn schema_id() -> u64 {
+        schema_id("flesh.SetParameterResponse{ok:bool;value:str;error:str;}")
+    }
+}
