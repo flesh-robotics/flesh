@@ -349,6 +349,142 @@ test "bulk keeps one TCP connection across frames" {
     }
 }
 
+struct SlowReaderArgs {
+    raw: i32,
+    chunk_bytes: u64,
+    pause_ms: u64,
+    deadline_ns: u64,
+    stop_bytes: u64,
+}
+
+priv fn slow_bulk_reader(move args: SlowReaderArgs) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let SlowReaderArgs { raw, chunk_bytes, pause_ms, deadline_ns, stop_bytes } = move args
+    let listener = std.os.from_raw(raw)
+    let accepted: i32 = -1i32
+    let searching: bool = true
+    while searching && monotonic_ns() < deadline_ns {
+        let next: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept_nonblocking(listener)?)
+        } catch {
+            _ => .None,
+        }
+        match next {
+            .Some(c) => {
+                accepted = std.os.into_raw(move c)
+                searching = false
+            },
+            .None => std.time.sleep(std.time.nanos(2_000_000u64)),
+        }
+    }
+    let total: u64 = 0u64
+    if accepted >= 0i32 {
+        let fd = std.os.from_raw(accepted)
+        let _ = try {
+            std.sys.Net.set_nonblocking(fd, true)?
+            true
+        } catch {
+            _ => false,
+        }
+        let buf = std.bytes.Bytes.with_capacity(chunk_bytes)
+        let since_pause: u64 = 0u64
+        let reading: bool = true
+        while reading && total < stop_bytes && monotonic_ns() < deadline_ns {
+            if since_pause >= chunk_bytes {
+                std.time.sleep(std.time.millis(pause_ms.to_i64()))
+                since_pause = 0u64
+            }
+            buf.clear()
+            let n_opt: Option<u64> = try {
+                .Some(std.sys.Net.recv(fd, mut buf)?)
+            } catch {
+                err => match err.kind {
+                    std.sys.IoKind.WouldBlock => .None,
+                    _ => .Some(0u64),
+                },
+            }
+            match n_opt {
+                .None => std.time.sleep(std.time.nanos(1_000_000u64)),
+                .Some(0u64) => reading = false,
+                .Some(n) => {
+                    total += n
+                    since_pause += n
+                },
+            }
+        }
+        std.sys.Net.close_quiet(move fd)
+    }
+    std.sys.Net.close_quiet(move listener)
+    total
+}
+
+test "slow but progressing bulk peer completes a large frame" {
+    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.SystemFs, FleshShm } {
+        let listener: std.os.Fd = try {
+            std.sys.Net.listen(std.sys.SocketAddr.localhost(17484), std.sys.ListenOptions {})?
+        } catch {
+            _ => {
+                assert false
+                return
+            },
+        }
+        let nb_ok: bool = try {
+            std.sys.Net.set_nonblocking(listener, true)?
+            true
+        } catch {
+            _ => false
+        }
+        if !nb_ok {
+            std.sys.Net.close_quiet(move listener)
+            assert false
+            return
+        }
+        let lraw = std.os.into_raw(move listener)
+        let peers_a: Vec<PeerConfig> = [PeerConfig { robot_id: 2u64, host: "127.0.0.1", control_port: 17485u16, bulk_port: 17484u16 }]
+        let a_cfg = NodeConfig { robot_id: 1u64, control_port: 17480u16, bulk_port: 17481u16, discovery_port: 0u16, peers: peers_a }
+        let a = Node.new(a_cfg)?
+        let pub_a: TensorPublisher = try {
+            a.advertise_tensor("camera")?
+        } catch {
+            err => { let _ = err; a.release(); close_raw_fd(lraw); assert false; return },
+        }
+        defer pub_a.release()
+        let run = a.start()?
+        defer run.stop()
+        let shape: Vec<u64> = [4_194_300u64]
+        let t = Tensor.zeros(DType.F32, move shape)?
+        let t0 = monotonic_ns()
+        let sargs = SlowReaderArgs {
+            raw: lraw,
+            chunk_bytes: 1_048_576u64,
+            pause_ms: 100u64,
+            deadline_ns: std.u64.saturating_add(t0, 4_000_000_000u64),
+            stop_bytes: 16_777_266u64,
+        }
+        let reader: std.sys.Thread<u64> = match std.sys.Thread.spawn(move sargs, { move x => slow_bulk_reader(move x) }) {
+            Result.Ok(t) => t,
+            Result.Err(e) => {
+                let _ = e
+                close_raw_fd(lraw)
+                assert false
+                return
+            },
+        }
+        let published: bool = try {
+            pub_a.publish(move t)?
+            true
+        } catch {
+            _ => false,
+        }
+        let nread = std.sys.Thread.join(move reader)
+        let elapsed = monotonic_ns() - t0
+        std.time.sleep(std.time.millis(50))
+        assert published
+        assert nread > 16_000_000u64
+        assert elapsed > 500_000_000u64
+        assert pub_a.stats().sent == 1u64
+    }
+}
+
 test "per-topic bulk writers deliver two tensor topics" {
     provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.SystemFs, FleshShm } {
         let sa: Vec<u64> = [2u64, 2u64]

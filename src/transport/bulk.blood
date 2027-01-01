@@ -3,7 +3,7 @@ namespace flesh
 
 pub const TENSOR_META_CAP: u64 = 4096;
 pub const TENSOR_BULK_TAG: u8 = 2;
-/// Per-peer deadline for writing one bulk frame after the connection is made.
+/// Idle write timeout for one bulk frame; resets while bytes make progress.
 pub const BULK_WRITE_TIMEOUT_NS: u64 = 500_000_000;
 
 pub fn tensor_schema_id() -> u64 {
@@ -1086,15 +1086,21 @@ priv fn prune_tx(mut tx: TxState, route: view BulkSendRoute, live: [std.sys.Sock
     }
 }
 
-/// Writes `bytes` on a non-blocking socket before `deadline_ns` (monotonic).
-/// A peer that stops reading only fails its frame instead of blocking the
-/// shared bulk writer thread.
-priv fn send_bytes_by(fd: std.os.Fd, bytes: std.bytes.Bytes, deadline_ns: u64) -> bool needs { std.sys.Net, std.sys.Clock } {
+/// Writes `bytes` on a non-blocking socket with an idle timeout. The deadline
+/// resets whenever bytes are accepted, so a slow but progressing peer can
+/// finish a large frame while a stalled or stopped writer fails promptly.
+priv fn send_bytes_by(
+    fd: std.os.Fd,
+    bytes: std.bytes.Bytes,
+    timeout_ns: u64,
+    stop: Shared<std.sync.Atomic<u32>>,
+) -> bool needs { std.sys.Net, std.sys.Clock } {
     let total = bytes.len()
     let off: u64 = 0
     let ok: bool = true
+    let deadline = std.u64.saturating_add(monotonic_ns(), timeout_ns)
     while ok && off < total {
-        if monotonic_ns() >= deadline_ns {
+        if bulk_stop_requested(stop) || monotonic_ns() >= deadline {
             ok = false
         } else {
             let moved: Option<u64> = try {
@@ -1114,6 +1120,7 @@ priv fn send_bytes_by(fd: std.os.Fd, bytes: std.bytes.Bytes, deadline_ns: u64) -
                         std.time.sleep(std.time.nanos(200_000u64))
                     } else {
                         off += n
+                        deadline = std.u64.saturating_add(monotonic_ns(), timeout_ns)
                     }
                 }
             }
@@ -1128,6 +1135,7 @@ priv fn send_peer_frame(
     small: std.bytes.Bytes,
     data: std.bytes.Bytes,
     mut tx: TxState,
+    stop: Shared<std.sync.Atomic<u32>>,
 ) -> bool needs { std.sys.Net, std.sys.Clock } {
     let idx = conn_index_for(mut tx.conns, dest)
     if tx.conns[idx].raw < 0 {
@@ -1137,8 +1145,8 @@ priv fn send_peer_frame(
         return false
     }
     let fd = std.os.from_raw(tx.conns[idx].raw)
-    let deadline = std.u64.saturating_add(monotonic_ns(), BULK_WRITE_TIMEOUT_NS)
-    let ok = send_bytes_by(fd, small, deadline) && send_bytes_by(fd, data, deadline)
+    let ok = send_bytes_by(fd, small, BULK_WRITE_TIMEOUT_NS, stop)
+        && send_bytes_by(fd, data, BULK_WRITE_TIMEOUT_NS, stop)
     if ok {
         tx.conns[idx].raw = std.os.into_raw(move fd)
         let _ = route.stats.with(|s: TopicStats| -> u64 { s.add_sent(); 0u64 })
@@ -1160,6 +1168,7 @@ priv fn send_peer_bulk(
     data: std.bytes.Bytes,
     seq: u64,
     mut tx: TxState,
+    stop: Shared<std.sync.Atomic<u32>>,
 ) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Fs, FleshShm } {
     if small.len() + data.len() <= SHM_SLOT_CAP {
         let si = shm_index_for(mut tx.shms, dest)
@@ -1205,7 +1214,7 @@ priv fn send_peer_bulk(
             tx.shms[si].next_version = 0u64
         }
     }
-    send_peer_frame(route, dest, small, data, mut tx)
+    send_peer_frame(route, dest, small, data, mut tx, stop)
 }
 
 priv fn send_tensor_frame(
@@ -1214,6 +1223,7 @@ priv fn send_tensor_frame(
     seq: u64,
     live: [std.sys.SocketAddr],
     mut tx: TxState,
+    stop: Shared<std.sync.Atomic<u32>>,
 ) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Fs, FleshShm } {
     let meta = encode_tensor_meta(t)
     let meta_len = meta.len()
@@ -1250,7 +1260,7 @@ priv fn send_tensor_frame(
     let sv = route.static_dests.view_of()
     let j: u64 = 0
     while j < sv.len() {
-        if send_peer_bulk(route, sv[j], small, data, seq, mut tx) {
+        if send_peer_bulk(route, sv[j], small, data, seq, mut tx, stop) {
             wrote = true
         }
         j += 1u64
@@ -1258,7 +1268,7 @@ priv fn send_tensor_frame(
     let k: u64 = 0
     while k < live.len() {
         if !route.static_dests.contains(live[k]) {
-            if send_peer_bulk(route, live[k], small, data, seq, mut tx) {
+            if send_peer_bulk(route, live[k], small, data, seq, mut tx, stop) {
                 wrote = true
             }
         }
@@ -1310,7 +1320,7 @@ pub fn bulk_writer_loop(move args: BulkWriterArgs) needs { std.sys.Net, std.sys.
                 }
                 .Some(t) => {
                     seqs += 1u64
-                    let _ = send_tensor_frame(route, move t, seqs, state.live_dests.view_of(), mut state.tx)
+                    let _ = send_tensor_frame(route, move t, seqs, state.live_dests.view_of(), mut state.tx, stop)
                 }
             }
         }

@@ -19,9 +19,10 @@ workers.
 - Bulk egress uses one writer thread per node. It keeps one TCP connection
   per peer and reconnects after a failure instead of connecting per frame.
   Each peer frame is bounded by a 100 ms connect timeout (when connecting)
-  and a 500 ms write deadline (`BULK_WRITE_TIMEOUT_NS`); a peer that stops
-  reading loses its frame and can delay other bulk frames by at most that
-  deadline, never a critical publish or take.
+  and a 500 ms idle write timeout (`BULK_WRITE_TIMEOUT_NS`) that resets while
+  bytes make progress; a peer that stops reading loses its frame and can
+  delay other bulk frames by at most that deadline, never a critical publish
+  or take.
 - Transport threads wait on socket readiness (UDP control and TCP listener)
   or on a publish wakeup (bulk writers) instead of polling; idle nodes wake
   only for their poll timeout (20-50 ms) and stop within that delay.

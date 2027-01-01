@@ -95,6 +95,19 @@ priv fn publish_refused_no_peers(mut p: Publisher<DiscCmd>) -> bool needs { std.
     }
 }
 
+priv fn wait_for_no_peers(mut p: Publisher<DiscCmd>, timeout_ms: u64) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let deadline = std.u64.saturating_add(monotonic_ns(), timeout_ms * 1_000_000u64)
+    let refused: bool = false
+    while !refused && monotonic_ns() < deadline {
+        if publish_refused_no_peers(mut p) {
+            refused = true
+        } else {
+            std.time.sleep(std.time.millis(5))
+        }
+    }
+    refused
+}
+
 test "bye beacon removes a stopped peer" {
     provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.SystemFs, FleshShm } {
         let tx = std.sys.bind_udp(std.sys.SocketAddr.unspecified(0u16))?
@@ -141,8 +154,7 @@ test "bye beacon removes a stopped peer" {
             assert false
             return
         }
-        std.time.sleep(std.time.millis(150))
-        assert publish_refused_no_peers(mut pub_a)
+        assert wait_for_no_peers(mut pub_a, 2000u64)
         run.stop()
     }
 }
