@@ -80,10 +80,11 @@ pub struct TensorPublisher {
     pub queue: Shared<std.sync.Mutex<Staging<Tensor>>>,
     pub stats: Shared<TopicStats>,
     pub peer_count: u64,
+    pub peers: Shared<std.sync.Mutex<PeerTable>>,
 }
 
 pub fn TensorPublisher.publish(p: TensorPublisher, move t: Tensor) fails { PublishError } {
-    if p.peer_count == 0 {
+    if p.peer_count == 0 && !has_live_peers(p.peers) {
         fail PublishError.NoPeers
     }
     let total = 4u64 + 2u64 + t.shape.view_of().len() * 8u64 + t.byte_len()
@@ -106,8 +107,9 @@ pub fn TensorPublisher.stats(p: TensorPublisher) -> StatsSnapshot {
 }
 
 pub fn TensorPublisher.release(move p: TensorPublisher) {
-    let TensorPublisher { queue, stats, .. } = move p
+    let TensorPublisher { queue, stats, peers, .. } = move p
     std.sync.Shared.release_mutex(move queue)
+    std.sync.Shared.release_mutex(move peers)
     Shared.release(move stats)
 }
 
@@ -151,7 +153,8 @@ pub struct BulkSendRoute {
     pub topic_id: u32,
     pub schema_id: u64,
     pub sender_id: u64,
-    pub dests: Vec<std.sys.SocketAddr>,
+    pub static_dests: Vec<std.sys.SocketAddr>,
+    pub peers: Shared<std.sync.Mutex<PeerTable>>,
     pub queue: Shared<std.sync.Mutex<Staging<Tensor>>>,
     pub stats: Shared<TopicStats>,
 }
@@ -593,8 +596,9 @@ pub struct BulkWriterArgs {
 pub fn cleanup_bulk_writer_args(move args: BulkWriterArgs) {
     let BulkWriterArgs { routes, stop } = move args
     Vec.drain_with<BulkSendRoute>(move routes, |move r: BulkSendRoute| {
-        let BulkSendRoute { queue, stats, .. } = move r
+        let BulkSendRoute { queue, peers, stats, .. } = move r
         std.sync.Shared.release_mutex(move queue)
+        std.sync.Shared.release_mutex(move peers)
         Shared.release(move stats)
     })
     Shared.release(move stop)
@@ -622,6 +626,35 @@ priv fn send_bytes_all(fd: std.os.Fd, bytes: std.bytes.Bytes) -> bool needs { st
         }
     }
     ok
+}
+
+priv fn send_peer_frame(
+    route: view BulkSendRoute,
+    dest: std.sys.SocketAddr,
+    small: std.bytes.Bytes,
+    data: std.bytes.Bytes,
+) -> bool needs { std.sys.Net } {
+    let timeout: Option<std.os.Timespec> = .Some(std.os.Timespec { sec: 0i64, nsec: 100_000_000i64 })
+    let fd: Option<std.os.Fd> = try {
+        let f = std.sys.Net.connect(dest, timeout)?
+        .Some(f)
+    } catch {
+        _ => .None,
+    }
+    match fd {
+        .None => false,
+        .Some(f) => {
+            let ok1 = send_bytes_all(f, small)
+            let ok2 = if ok1 { send_bytes_all(f, data) } else { false }
+            std.sys.Net.close_quiet(move f)
+            if ok2 {
+                let _ = route.stats.with(|s: TopicStats| -> u64 { s.add_sent(); 0u64 })
+                true
+            } else {
+                false
+            }
+        }
+    }
 }
 
 priv fn send_tensor_frame(route: view BulkSendRoute, move t: Tensor, seq: u64) -> bool needs { std.sys.Net, std.sys.Clock } {
@@ -656,30 +689,25 @@ priv fn send_tensor_frame(route: view BulkSendRoute, move t: Tensor, seq: u64) -
         checksum32_finish(c)
     }
     small.put_u32_le(48u64, crc)
-    let dests = route.dests.view_of()
     let wrote: bool = false
+    let sv = route.static_dests.view_of()
     let j: u64 = 0
-    let timeout: Option<std.os.Timespec> = .Some(std.os.Timespec { sec: 0i64, nsec: 100_000_000i64 })
-    while j < dests.len() {
-        let fd: Option<std.os.Fd> = try {
-            let f = std.sys.Net.connect(dests[j], timeout)?
-            .Some(f)
-        } catch {
-            _ => .None,
-        }
-        match fd {
-            .None => {}
-            .Some(f) => {
-                let ok1 = send_bytes_all(f, small)
-                let ok2 = if ok1 { send_bytes_all(f, data) } else { false }
-                std.sys.Net.close_quiet(move f)
-                if ok2 {
-                    wrote = true
-                    let _ = route.stats.with(|s: TopicStats| -> u64 { s.add_sent(); 0u64 })
-                }
-            }
+    while j < sv.len() {
+        if send_peer_frame(route, sv[j], small, data) {
+            wrote = true
         }
         j += 1
+    }
+    let live = resolve_live_dests(route.peers, route.sender_id, true)
+    let lv = live.view_of()
+    let k: u64 = 0
+    while k < lv.len() {
+        if !route.static_dests.contains(lv[k]) {
+            if send_peer_frame(route, lv[k], small, data) {
+                wrote = true
+            }
+        }
+        k += 1
     }
     wrote
 }

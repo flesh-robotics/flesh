@@ -40,6 +40,8 @@ struct TopicDef {
 
 pub struct Publisher<M> {
     priv dests: Vec<std.sys.SocketAddr>,
+    priv static_dests: Vec<std.sys.SocketAddr>,
+    priv peers: Shared<std.sync.Mutex<PeerTable>>,
     priv lane: Lane,
     priv sender_id: u64,
     priv topic_id: u32,
@@ -61,6 +63,7 @@ pub struct Node {
     priv config: NodeConfig,
     priv fd: std.os.Fd,
     priv tcp: std.os.Fd,
+    priv peers: Shared<std.sync.Mutex<PeerTable>>,
     priv entries: Vec<TopicDef>,
     priv routes: Vec<SubRoute>,
     priv tensor_routes: Vec<TensorRoute>,
@@ -71,6 +74,7 @@ pub struct RunningNode {
     priv handle: std.sys.Thread<()>,
     priv bulk_handle: std.sys.Thread<()>,
     priv writer_handle: std.sys.Thread<()>,
+    priv discovery: Option<std.sys.Thread<()>>,
     priv stop: Shared<std.sync.Atomic<u32>>,
 }
 
@@ -88,40 +92,44 @@ priv fn bind_bulk(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.
     fd
 }
 
-priv fn peer_bulk_dests(peers: Vec<PeerConfig>) -> Vec<std.sys.SocketAddr> {
+priv fn peer_bulk_dests(peers: Vec<PeerConfig>, self_id: u64) -> Vec<std.sys.SocketAddr> {
     let out = Vec.new<std.sys.SocketAddr>()
     let view = peers.view_of()
     let i: u64 = 0
     while i < view.len() {
-        let host = view[i].host.clone()
-        let parsed: Option<std.sys.SocketAddr> = try {
-            .Some(std.sys.SocketAddr.parse_ip(host, view[i].bulk_port)?)
-        } catch {
-            std.Malformed { .. } => .None,
-        }
-        match parsed {
-            .Some(a) => out.push(a),
-            .None => {}
+        if view[i].robot_id != self_id {
+            let host = view[i].host.clone()
+            let parsed: Option<std.sys.SocketAddr> = try {
+                .Some(std.sys.SocketAddr.parse_ip(host, view[i].bulk_port)?)
+            } catch {
+                std.Malformed { .. } => .None,
+            }
+            match parsed {
+                .Some(a) => out.push(a),
+                .None => {}
+            }
         }
         i += 1
     }
     out
 }
 
-priv fn peer_dests(peers: Vec<PeerConfig>) -> Vec<std.sys.SocketAddr> {
+priv fn peer_dests(peers: Vec<PeerConfig>, self_id: u64) -> Vec<std.sys.SocketAddr> {
     let out = Vec.new<std.sys.SocketAddr>()
     let view = peers.view_of()
     let i: u64 = 0
     while i < view.len() {
-        let host = view[i].host.clone()
-        let parsed: Option<std.sys.SocketAddr> = try {
-            .Some(std.sys.SocketAddr.parse_ip(host, view[i].control_port)?)
-        } catch {
-            std.Malformed { .. } => .None,
-        }
-        match parsed {
-            .Some(a) => out.push(a),
-            .None => {}
+        if view[i].robot_id != self_id {
+            let host = view[i].host.clone()
+            let parsed: Option<std.sys.SocketAddr> = try {
+                .Some(std.sys.SocketAddr.parse_ip(host, view[i].control_port)?)
+            } catch {
+                std.Malformed { .. } => .None,
+            }
+            match parsed {
+                .Some(a) => out.push(a),
+                .None => {}
+            }
         }
         i += 1
     }
@@ -153,6 +161,8 @@ pub fn Node.new(config: NodeConfig) -> Node needs { std.sys.Net } fails { std.sy
     let fd = bind_control(config.control_port)?
     errdefer std.sys.Net.close_quiet(move fd)
     let tcp = bind_bulk(config.bulk_port)?
+    errdefer std.sys.Net.close_quiet(move tcp)
+    let peers = std.sync.Shared.new_mutex<PeerTable>(PeerTable.new())
     let cfg = NodeConfig {
         robot_id: config.robot_id,
         control_port: config.control_port,
@@ -164,6 +174,7 @@ pub fn Node.new(config: NodeConfig) -> Node needs { std.sys.Net } fails { std.sy
         config: cfg,
         fd,
         tcp,
+        peers,
         entries: Vec.new<TopicDef>(),
         routes: Vec.new<SubRoute>(),
         tensor_routes: Vec.new<TensorRoute>(),
@@ -176,9 +187,11 @@ pub fn Node.advertise<M: bind.Pack>(mut n: Node, name: str, lane: Lane, schema_i
         fail TopicError.LaneNotDatagram
     }
     let tid = note_topic(mut n, name, lane, schema_id)?
-    let dests = peer_dests(n.config.peers)
+    let dests = peer_dests(n.config.peers, n.config.robot_id)
     let p: Publisher<M> = Publisher {
-        dests,
+        dests: Vec.new<std.sys.SocketAddr>(),
+        static_dests: dests,
+        peers: Shared.share(n.peers),
         lane,
         sender_id: n.config.robot_id,
         topic_id: tid,
@@ -214,7 +227,7 @@ pub fn Node.subscribe<M: bind.Pack>(mut n: Node, name: str, lane: Lane, schema_i
 pub fn Node.advertise_tensor(mut n: Node, name: str) -> TensorPublisher fails { TopicError } {
     let sid = tensor_schema_id()
     let tid = note_topic(mut n, name, Lane.Bulk, sid)?
-    let dests = peer_bulk_dests(n.config.peers)
+    let dests = peer_bulk_dests(n.config.peers, n.config.robot_id)
     let peer_count = dests.len()
     let queue = std.sync.Shared.new_mutex<Staging<Tensor>>(Staging.new<Tensor>(2u64))
     let stats = Shared.new<TopicStats>(TopicStats.new())
@@ -222,12 +235,14 @@ pub fn Node.advertise_tensor(mut n: Node, name: str) -> TensorPublisher fails { 
         queue: std.sync.Shared.share(queue),
         stats: Shared.share(stats),
         peer_count,
+        peers: Shared.share(n.peers),
     }
     n.tensor_sends.push(BulkSendRoute {
         topic_id: tid,
         schema_id: sid,
         sender_id: n.config.robot_id,
-        dests,
+        static_dests: dests,
+        peers: Shared.share(n.peers),
         queue,
         stats,
     })
@@ -250,9 +265,10 @@ pub fn Node.subscribe_tensor(mut n: Node, name: str) -> TensorSubscriber fails {
 }
 
 pub fn Node.release(move n: Node) needs { std.sys.Net } {
-    let Node { fd, tcp, routes, tensor_routes, tensor_sends, .. } = move n
+    let Node { fd, tcp, peers, routes, tensor_routes, tensor_sends, .. } = move n
     std.sys.Net.close_quiet(move fd)
     std.sys.Net.close_quiet(move tcp)
+    std.sync.Shared.release_mutex(move peers)
     Vec.drain_with<SubRoute>(move routes, |move r: SubRoute| {
         let SubRoute { tx, stats, .. } = move r
         LatestProducer.release(move tx)
@@ -264,8 +280,9 @@ pub fn Node.release(move n: Node) needs { std.sys.Net } {
         Shared.release(move stats)
     })
     Vec.drain_with<BulkSendRoute>(move tensor_sends, |move r: BulkSendRoute| {
-        let BulkSendRoute { queue, stats, .. } = move r
+        let BulkSendRoute { queue, peers, stats, .. } = move r
         std.sync.Shared.release_mutex(move queue)
+        std.sync.Shared.release_mutex(move peers)
         Shared.release(move stats)
     })
 }
@@ -286,7 +303,11 @@ priv fn spawn_recv(move args: RecvArgs) -> std.sys.Thread<()> needs { std.sys.Th
 }
 
 pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Threads, std.sys.Clock } fails { std.sys.IoError } {
-    let Node { fd, tcp, routes, tensor_routes, tensor_sends, .. } = move n
+    let Node { config, fd, tcp, peers, routes, tensor_routes, tensor_sends, .. } = move n
+    let robot_id = config.robot_id
+    let control_port = config.control_port
+    let bulk_port = config.bulk_port
+    let discovery_port = config.discovery_port
     let stop = std.sync.Shared.new_atomic<u32>(0u32)
     let udp_args = RecvArgs { fd, routes, stop: std.sync.Shared.share(stop) }
     let bulk_args = BulkListenArgs { listener: tcp, routes: tensor_routes, stop: std.sync.Shared.share(stop) }
@@ -297,6 +318,7 @@ pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Thre
         err => {
             cleanup_bulk_listen_args(move bulk_args)
             cleanup_bulk_writer_args(move writer_args)
+            std.sync.Shared.release_mutex(move peers)
             std.sync.Shared.release_atomic(move stop)
             fail err
         },
@@ -308,6 +330,7 @@ pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Thre
             cleanup_bulk_writer_args(move writer_args)
             let _ = stop.with(|a: std.sync.Atomic<u32>| -> u32 { a.store(1u32, std.sync.Ordering.Release); 0u32 })
             let _ = std.sys.Thread.join(move handle)
+            std.sync.Shared.release_mutex(move peers)
             std.sync.Shared.release_atomic(move stop)
             fail err
         },
@@ -319,19 +342,67 @@ pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Thre
             let _ = stop.with(|a: std.sync.Atomic<u32>| -> u32 { a.store(1u32, std.sync.Ordering.Release); 0u32 })
             let _ = std.sys.Thread.join(move bulk_handle)
             let _ = std.sys.Thread.join(move handle)
+            std.sync.Shared.release_mutex(move peers)
             std.sync.Shared.release_atomic(move stop)
             fail err
         },
     }
-    RunningNode { handle, bulk_handle, writer_handle, stop }
+    if discovery_port == 0u16 {
+        std.sync.Shared.release_mutex(move peers)
+        RunningNode { handle, bulk_handle, writer_handle, discovery: .None, stop }
+    } else {
+        let socks = try {
+            open_discovery(discovery_port)?
+        } catch {
+            err => {
+                let _ = stop.with(|a: std.sync.Atomic<u32>| -> u32 { a.store(1u32, std.sync.Ordering.Release); 0u32 })
+                let _ = std.sys.Thread.join(move writer_handle)
+                let _ = std.sys.Thread.join(move bulk_handle)
+                let _ = std.sys.Thread.join(move handle)
+                std.sync.Shared.release_mutex(move peers)
+                std.sync.Shared.release_atomic(move stop)
+                fail err
+            },
+        }
+        let disc_args = DiscoveryArgs {
+            robot_id,
+            control_port,
+            bulk_port,
+            own_port: discovery_port,
+            own_raw: socks.own_raw,
+            shared_raw: socks.shared_raw,
+            shared_separate: socks.shared_separate,
+            peers,
+            stop: std.sync.Shared.share(stop),
+        }
+        let disc_handle: std.sys.Thread<()> = try {
+            spawn_discovery(move disc_args)?
+        } catch {
+            err => {
+                let _ = stop.with(|a: std.sync.Atomic<u32>| -> u32 { a.store(1u32, std.sync.Ordering.Release); 0u32 })
+                let _ = std.sys.Thread.join(move writer_handle)
+                let _ = std.sys.Thread.join(move bulk_handle)
+                let _ = std.sys.Thread.join(move handle)
+                std.sync.Shared.release_atomic(move stop)
+                fail err
+            },
+        }
+        RunningNode { handle, bulk_handle, writer_handle, discovery: .Some(disc_handle), stop }
+    }
 }
 
 pub fn RunningNode.stop(move r: RunningNode) {
-    let RunningNode { handle, bulk_handle, writer_handle, stop } = move r
+    let RunningNode { handle, bulk_handle, writer_handle, discovery, stop } = move r
     let _ = stop.with(|a: std.sync.Atomic<u32>| -> u32 { a.store(1u32, std.sync.Ordering.Release); 0u32 })
     let _ = std.sys.Thread.join(move writer_handle)
     let _ = std.sys.Thread.join(move bulk_handle)
     let _ = std.sys.Thread.join(move handle)
+    match move discovery {
+        .Some(dh) => {
+            let _ = std.sys.Thread.join(move dh)
+        }
+        .None => {}
+    }
     std.sync.Shared.release_atomic(move stop)
 }
 
@@ -349,6 +420,22 @@ priv fn frame_error(e: FrameError) -> PublishError {
 }
 
 pub fn Publisher.publish<M: bind.Pack>(mut p: Publisher<M>, move message: M) needs { std.sys.Net, std.sys.Clock } fails { PublishError } {
+    p.dests.clear()
+    let sv = p.static_dests.view_of()
+    let si: u64 = 0
+    while si < sv.len() {
+        p.dests.push(sv[si])
+        si += 1
+    }
+    let live = resolve_live_dests(p.peers, p.sender_id, false)
+    let lv = live.view_of()
+    let li: u64 = 0
+    while li < lv.len() {
+        if !p.dests.contains(lv[li]) {
+            p.dests.push(lv[li])
+        }
+        li += 1
+    }
     if p.dests.len() == 0 {
         fail PublishError.NoPeers
     }
@@ -408,6 +495,11 @@ pub fn Publisher.stats<M>(p: Publisher<M>) -> StatsSnapshot {
         deadline_misses: 0,
         worst_late_ns: 0,
     }
+}
+
+pub fn Publisher.release<M>(move p: Publisher<M>) {
+    let Publisher { peers, .. } = move p
+    std.sync.Shared.release_mutex(move peers)
 }
 
 pub fn Subscriber.take_envelope<M: bind.Pack>(s: Subscriber<M>) -> Option<MessageEnvelope<M>> {

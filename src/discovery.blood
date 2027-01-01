@@ -1,0 +1,481 @@
+/// UDP beacon discovery and the dynamic peer table.
+namespace flesh
+
+pub const DISCOVERY_MAGIC: [u8] = [0x46, 0x4C, 0x42, 0x45]
+pub const DISCOVERY_VERSION: u8 = 1
+pub const BEACON_KIND: u8 = 1
+pub const BYE_KIND: u8 = 2
+pub const BEACON_INTERVAL_NS: u64 = 1_000_000_000
+pub const PEER_EXPIRY_NS: u64 = 3_000_000_000
+pub const DISCOVERY_PORT: u16 = 7401
+pub const DISCOVERY_GROUP_OCTETS: [u8; 4] = [239u8, 255u8, 77u8, 77u8]
+
+@derive(Copy, std.Eq, std.Show)
+pub struct Beacon {
+    pub kind: u8,
+    pub robot_id: u64,
+    pub control_port: u16,
+    pub bulk_port: u16,
+}
+
+pub fn encode_beacon(b: view Beacon) -> Vec<u8> {
+    let out = Vec.with_capacity_u8(18u64)
+    out.push_bytes(DISCOVERY_MAGIC)
+    out.push_byte(DISCOVERY_VERSION)
+    out.push_byte(b.kind)
+    out.push_u64_le(b.robot_id)
+    out.push_u16_le(b.control_port)
+    out.push_u16_le(b.bulk_port)
+    out
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum DiscoveryError {
+    TooShort,
+    BadMagic,
+    BadVersion,
+    BadKind,
+}
+
+pub fn decode_beacon(bytes: [u8]) -> Beacon fails { DiscoveryError } {
+    if bytes.len() != 18u64 {
+        fail DiscoveryError.TooShort
+    }
+    if bytes[0] != DISCOVERY_MAGIC[0] || bytes[1] != DISCOVERY_MAGIC[1]
+        || bytes[2] != DISCOVERY_MAGIC[2] || bytes[3] != DISCOVERY_MAGIC[3] {
+        fail DiscoveryError.BadMagic
+    }
+    if bytes[4] != DISCOVERY_VERSION {
+        fail DiscoveryError.BadVersion
+    }
+    let kind = bytes[5]
+    if kind != BEACON_KIND && kind != BYE_KIND {
+        fail DiscoveryError.BadKind
+    }
+    Beacon {
+        kind,
+        robot_id: std.bytes.load_u64_le(bytes, 6u64),
+        control_port: std.bytes.load_u16_le(bytes, 14u64),
+        bulk_port: std.bytes.load_u16_le(bytes, 16u64),
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub struct PeerInfo {
+    pub robot_id: u64,
+    pub host: str,
+    pub control_port: u16,
+    pub bulk_port: u16,
+    pub last_seen_ns: u64,
+}
+
+pub struct PeerTable {
+    entries: Vec<PeerInfo>,
+}
+
+pub fn PeerTable.new() -> PeerTable {
+    PeerTable { entries: Vec.new<PeerInfo>() }
+}
+
+pub fn PeerTable.upsert(mut t: PeerTable, move info: PeerInfo) {
+    let rid = info.robot_id
+    let idx: u64 = 0
+    let found: bool = false
+    let i: u64 = 0
+    while i < t.entries.len() {
+        let v = t.entries.view_of()
+        if v[i].robot_id == rid {
+            idx = i
+            found = true
+        }
+        i += 1
+    }
+    if found {
+        let old: Option<PeerInfo> = try {
+            let p = Vec.remove<PeerInfo>(mut t.entries, idx)?
+            .Some(p)
+        } catch {
+            _ => .None,
+        }
+        match old {
+            .Some(p) => { let _ = p },
+            .None => {},
+        }
+    }
+    t.entries.push(move info)
+}
+
+pub fn PeerTable.get(t: view PeerTable, robot_id: u64) -> Option<PeerInfo> {
+    let v = t.entries.view_of()
+    let i: u64 = 0
+    while i < v.len() {
+        if v[i].robot_id == robot_id {
+            return .Some(PeerInfo {
+                robot_id: v[i].robot_id,
+                host: v[i].host.clone(),
+                control_port: v[i].control_port,
+                bulk_port: v[i].bulk_port,
+                last_seen_ns: v[i].last_seen_ns,
+            })
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn PeerTable.expire(mut t: PeerTable, now_ns: u64) -> Vec<PeerInfo> {
+    let removed = Vec.new<PeerInfo>()
+    let i: u64 = 0
+    while i < t.entries.len() {
+        let stale = {
+            let v = t.entries.view_of()
+            let seen = v[i].last_seen_ns
+            now_ns >= seen && now_ns - seen >= PEER_EXPIRY_NS
+        }
+        if stale {
+            let gone: Option<PeerInfo> = try {
+                let p = Vec.remove<PeerInfo>(mut t.entries, i)?
+                .Some(p)
+            } catch {
+                _ => .None,
+            }
+            match gone {
+                .Some(p) => removed.push(move p),
+                .None => {},
+            }
+        } else {
+            i += 1
+        }
+    }
+    removed
+}
+
+pub fn PeerTable.len(t: view PeerTable) -> u64 {
+    t.entries.len()
+}
+
+pub fn PeerTable.snapshot(t: view PeerTable) -> Vec<PeerInfo> {
+    let v = t.entries.view_of()
+    let out = Vec.with_capacity<PeerInfo>(v.len())
+    let i: u64 = 0
+    while i < v.len() {
+        out.push(PeerInfo {
+            robot_id: v[i].robot_id,
+            host: v[i].host.clone(),
+            control_port: v[i].control_port,
+            bulk_port: v[i].bulk_port,
+            last_seen_ns: v[i].last_seen_ns,
+        })
+        i += 1
+    }
+    out
+}
+
+/// Parses live discovered peers into socket addresses for one endpoint class.
+pub fn resolve_live_dests(peers: Shared<std.sync.Mutex<PeerTable>>, self_id: u64, bulk: bool) -> Vec<std.sys.SocketAddr> {
+    peers.with_mutex(|mut t: PeerTable| -> Vec<std.sys.SocketAddr> {
+        let out = Vec.new<std.sys.SocketAddr>()
+        let v = t.entries.view_of()
+        let i: u64 = 0
+        while i < v.len() {
+            if v[i].robot_id != self_id {
+                let port = if bulk { v[i].bulk_port } else { v[i].control_port }
+                let host = v[i].host.clone()
+                let parsed: Option<std.sys.SocketAddr> = try {
+                    .Some(std.sys.SocketAddr.parse_ip(host, port)?)
+                } catch {
+                    std.Malformed { .. } => .None,
+                }
+                match parsed {
+                    .Some(a) => out.push(a),
+                    .None => {}
+                }
+            }
+            i += 1
+        }
+        out
+    })
+}
+
+pub fn has_live_peers(peers: Shared<std.sync.Mutex<PeerTable>>) -> bool {
+    peers.with_mutex(|mut t: PeerTable| -> bool { PeerTable.len(t) > 0 })
+}
+
+pub struct DiscoverySockets {
+    pub own_raw: i32,
+    pub shared_raw: i32,
+    pub shared_separate: bool,
+}
+
+priv fn multicast_addr() -> std.sys.Ipv4Addr {
+    std.sys.Ipv4Addr.from_octets(DISCOVERY_GROUP_OCTETS)
+}
+
+pub fn multicast_interface() -> std.sys.Ipv4Addr needs { std.sys.Net } {
+    let addrs: Vec<std.sys.Ipv4Addr> = try {
+        std.sys.Net.local_addrs()?
+    } catch {
+        _ => return std.sys.Ipv4Addr.UNSPECIFIED,
+    }
+    let v = addrs.view_of()
+    let chosen = std.sys.Ipv4Addr.UNSPECIFIED
+    let found: bool = false
+    let i: u64 = 0
+    while i < v.len() {
+        let oct = v[i].octets()
+        if !found && oct[0] != 127u8 {
+            chosen = v[i]
+            found = true
+        }
+        i += 1
+    }
+    chosen
+}
+
+/// Opens the node's discovery socket and, when the configured port differs from
+/// the well-known rendezvous port, an extra shared rendezvous socket if free.
+pub fn open_discovery(own_port: u16) -> DiscoverySockets needs { std.sys.Net } fails { std.sys.IoError } {
+    let own = std.sys.bind_udp(std.sys.SocketAddr.unspecified(own_port))?
+    errdefer std.sys.Net.close_quiet(move own)
+    std.sys.Net.set_nonblocking(own, true)?
+    let iface = multicast_interface()
+    let grp = multicast_addr()
+    let _ = try {
+        std.sys.Net.join_multicast_v4(own, grp, iface)?
+        true
+    } catch {
+        _ => try {
+            std.sys.Net.join_multicast_v4(own, grp, std.sys.Ipv4Addr.UNSPECIFIED)?
+            true
+        } catch {
+            _ => false,
+        },
+    }
+    let own_raw = std.os.into_raw(move own)
+    let shared_raw: i32 = -1
+    let shared_separate: bool = false
+    if own_port != DISCOVERY_PORT {
+        let shared_opt: Option<std.os.Fd> = try {
+            let s = std.sys.bind_udp(std.sys.SocketAddr.unspecified(DISCOVERY_PORT))?
+            .Some(s)
+        } catch {
+            _ => .None,
+        }
+        match shared_opt {
+            .Some(s) => {
+                let nb: bool = try {
+                    std.sys.Net.set_nonblocking(s, true)?
+                    true
+                } catch {
+                    _ => false,
+                }
+                if nb {
+                    let _ = try {
+                        std.sys.Net.join_multicast_v4(s, grp, iface)?
+                        true
+                    } catch {
+                        _ => try {
+                            std.sys.Net.join_multicast_v4(s, grp, std.sys.Ipv4Addr.UNSPECIFIED)?
+                            true
+                        } catch {
+                            _ => false,
+                        },
+                    }
+                    shared_raw = std.os.into_raw(move s)
+                    shared_separate = true
+                } else {
+                    std.sys.Net.close_quiet(move s)
+                }
+            }
+            .None => {}
+        }
+    }
+    DiscoverySockets { own_raw, shared_raw, shared_separate }
+}
+
+pub struct DiscoveryArgs {
+    pub robot_id: u64,
+    pub control_port: u16,
+    pub bulk_port: u16,
+    pub own_port: u16,
+    pub own_raw: i32,
+    pub shared_raw: i32,
+    pub shared_separate: bool,
+    pub peers: Shared<std.sync.Mutex<PeerTable>>,
+    pub stop: Shared<std.sync.Atomic<u32>>,
+}
+
+pub fn cleanup_discovery_args(move args: DiscoveryArgs) needs { std.sys.Net } {
+    let DiscoveryArgs { own_raw, shared_raw, shared_separate, peers, stop, .. } = move args
+    let own_f = std.os.from_raw(own_raw)
+    std.sys.Net.close_quiet(move own_f)
+    if shared_separate {
+        let sf = std.os.from_raw(shared_raw)
+        std.sys.Net.close_quiet(move sf)
+    }
+    std.sync.Shared.release_mutex(move peers)
+    Shared.release(move stop)
+}
+
+priv fn discovery_stop_requested(stop: Shared<std.sync.Atomic<u32>>) -> bool {
+    let v = stop.with(|a: std.sync.Atomic<u32>| -> u32 { a.load(std.sync.Ordering.Acquire) })
+    v != 0
+}
+
+priv fn raw_send_to(raw: i32, addr: std.sys.SocketAddr, bytes: [u8]) -> bool needs { std.sys.Net } {
+    let f = std.os.from_raw(raw)
+    let ok: bool = try {
+        let _ = std.sys.Net.send_to(f, addr, bytes)?
+        true
+    } catch {
+        _ => false,
+    }
+    let _ = std.os.into_raw(move f)
+    ok
+}
+
+priv fn note_source(mut sources: Vec<std.sys.SocketAddr>, addr: std.sys.SocketAddr) {
+    let found: bool = false
+    let i: u64 = 0
+    while i < sources.len() {
+        if sources[i] == addr {
+            found = true
+        }
+        i += 1
+    }
+    if !found && sources.len() < 64u64 {
+        sources.push(addr)
+    }
+}
+
+priv fn drain_discovery(
+    raw: i32,
+    robot_id: u64,
+    peers: Shared<std.sync.Mutex<PeerTable>>,
+    mut sources: Vec<std.sys.SocketAddr>,
+) needs { std.sys.Net, std.sys.Clock } {
+    let f = std.os.from_raw(raw)
+    let buf = std.bytes.Bytes.with_capacity(64u64)
+    let draining: bool = true
+    while draining {
+        buf.clear()
+        let info: Option<std.sys.DatagramInfo> = try {
+            let got = std.sys.Net.recv_from(f, mut buf, 64u64)?
+            .Some(got)
+        } catch {
+            _ => .None,
+        }
+        match info {
+            .Some(info) => {
+                let n = info.len
+                if n > 0u64 {
+                    let decoded: Option<Beacon> = try {
+                        let b = decode_beacon(buf.view_of()[0..n])?
+                        .Some(b)
+                    } catch {
+                        _ => .None,
+                    }
+                    match decoded {
+                        .Some(b) => {
+                            if b.robot_id != robot_id && b.kind == BEACON_KIND {
+                                let host = info.addr.ip().text()
+                                let seen = monotonic_ns()
+                                let pinfo = PeerInfo {
+                                    robot_id: b.robot_id,
+                                    host,
+                                    control_port: b.control_port,
+                                    bulk_port: b.bulk_port,
+                                    last_seen_ns: seen,
+                                }
+                                let _ = peers.with_mutex(|mut t: PeerTable| -> bool {
+                                    PeerTable.upsert(mut t, move pinfo)
+                                    true
+                                })
+                            }
+                            note_source(mut sources, info.addr)
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            .None => {
+                draining = false
+            }
+        }
+    }
+    let _ = std.os.into_raw(move f)
+}
+
+pub fn discovery_loop(move args: DiscoveryArgs) needs { std.sys.Net, std.sys.Clock } {
+    let DiscoveryArgs {
+        robot_id,
+        control_port,
+        bulk_port,
+        own_port,
+        own_raw,
+        shared_raw,
+        shared_separate,
+        peers,
+        stop,
+    } = move args
+    let beacon = encode_beacon(Beacon { kind: BEACON_KIND, robot_id, control_port, bulk_port })
+    let sources = Vec.new<std.sys.SocketAddr>()
+    let group = multicast_addr()
+    let group_own = std.sys.SocketAddr.v4(group, own_port)
+    let group_shared = std.sys.SocketAddr.v4(group, DISCOVERY_PORT)
+    let running: bool = true
+    let next_send = monotonic_ns()
+    while running {
+        if discovery_stop_requested(stop) {
+            running = false
+        } else {
+            drain_discovery(own_raw, robot_id, peers, mut sources)
+            if shared_separate {
+                drain_discovery(shared_raw, robot_id, peers, mut sources)
+            }
+            let now = monotonic_ns()
+            if now >= next_send {
+                let _ = raw_send_to(own_raw, group_own, beacon.view_of())
+                if own_port != DISCOVERY_PORT {
+                    // Shared rendezvous beacon; loopback fallback also unicasts to
+                    // sources whose port was learned from received beacons.
+                    let _ = raw_send_to(own_raw, group_shared, beacon.view_of())
+                }
+                let sv = sources.view_of()
+                let i: u64 = 0
+                while i < sv.len() {
+                    let _ = raw_send_to(own_raw, sv[i], beacon.view_of())
+                    i += 1
+                }
+                let _ = peers.with_mutex(|mut t: PeerTable| -> u64 {
+                    let _ = PeerTable.expire(mut t, now)
+                    0u64
+                })
+                next_send = std.u64.saturating_add(now, BEACON_INTERVAL_NS)
+            }
+            std.time.sleep(std.time.nanos(1_000_000))
+        }
+    }
+    cleanup_discovery_args(DiscoveryArgs {
+        robot_id,
+        control_port,
+        bulk_port,
+        own_port,
+        own_raw,
+        shared_raw,
+        shared_separate,
+        peers,
+        stop,
+    })
+}
+
+pub fn spawn_discovery(move args: DiscoveryArgs) -> std.sys.Thread<()> needs { std.sys.Threads, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    match std.sys.Thread.spawn(move args, { move a => discovery_loop(move a) }) {
+        Result.Ok(t) => t,
+        Result.Err(err) => {
+            let std.sys.Thread.SpawnError { arg, error } = move err
+            cleanup_discovery_args(move arg)
+            fail error
+        },
+    }
+}

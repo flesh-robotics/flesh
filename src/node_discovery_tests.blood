@@ -1,0 +1,41 @@
+namespace flesh
+
+@derive(bind.Pack, std.Eq, Copy, std.Show)
+pub struct DiscCmd { pub seq: u64 }
+
+test "two nodes discover each other over loopback multicast and exchange a message" {
+    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live } {
+        let no_peers: Vec<PeerConfig> = []
+        let b_cfg = NodeConfig { robot_id: 2, control_port: 17451, bulk_port: 17452, discovery_port: 17440, peers: no_peers }
+        let b = Node.new(b_cfg)?
+        let sub: Subscriber<DiscCmd> = try {
+            b.subscribe<DiscCmd>("cmd", .Critical, 0x1111)?
+        } catch {
+            err => { let _ = err; b.release(); assert false; return },
+        }
+        defer sub.release()
+        let b_run = b.start()?
+        defer b_run.stop()
+        let no_peers_a: Vec<PeerConfig> = []
+        let a_cfg = NodeConfig { robot_id: 1, control_port: 17450, bulk_port: 17453, discovery_port: 17441, peers: no_peers_a }
+        let a = Node.new(a_cfg)?
+        let pub_a: Publisher<DiscCmd> = try {
+            a.advertise<DiscCmd>("cmd", .Critical, 0x1111)?
+        } catch {
+            err => { let _ = err; a.release(); assert false; return },
+        }
+        defer pub_a.release()
+        let a_run = a.start()?
+        defer a_run.stop()
+        std.time.sleep(std.time.millis(1500))
+        pub_a.publish(DiscCmd { seq: 1 })?
+        let got: Option<DiscCmd> = .None
+        let i: u64 = 0
+        while got == .None && i < 150 {
+            if sub.take() is .Some(m) { got = .Some(m) }
+            std.time.sleep(std.time.millis(20))
+            i += 1
+        }
+        assert got == .Some(DiscCmd { seq: 1 })
+    }
+}

@@ -1,0 +1,33 @@
+namespace flesh
+
+test "beacon round-trips and rejects malformed datagrams" {
+    let b = Beacon { kind: 1, robot_id: 7, control_port: 7400, bulk_port: 17412 }
+    let bytes = encode_beacon(b)
+    assert bytes.len() == 18
+    assert bytes[0] == 0x46 && bytes[1] == 0x4C && bytes[4] == 1
+    let got = decode_beacon(bytes.view_of())?
+    assert got.kind == 1 && got.robot_id == 7 && got.control_port == 7400 && got.bulk_port == 17412
+    let short: Vec<u8> = [0x46, 0x4C]
+    assert (try { let _ = decode_beacon(short.view_of())?; false } catch { DiscoveryError.TooShort => true, _ => false })
+    let bad = bytes.clone()
+    bad[0] = 0
+    assert (try { let _ = decode_beacon(bad.view_of())?; false } catch { DiscoveryError.BadMagic => true, _ => false })
+}
+
+test "peer table upserts, gets, and expires at the boundary" {
+    let table = PeerTable.new()
+    table.upsert(PeerInfo { robot_id: 1, host: "127.0.0.1", control_port: 1, bulk_port: 2, last_seen_ns: 0 })
+    table.upsert(PeerInfo { robot_id: 2, host: "127.0.0.1", control_port: 3, bulk_port: 4, last_seen_ns: 0 })
+    assert table.len() == 2
+    let .Some(p1) = table.get(1) else { assert false; return }
+    assert p1.control_port == 1
+    table.upsert(PeerInfo { robot_id: 1, host: "127.0.0.1", control_port: 9, bulk_port: 2, last_seen_ns: 500_000_000 })
+    let .Some(p1b) = table.get(1) else { assert false; return }
+    assert p1b.control_port == 9 && table.len() == 2
+    let removed = table.expire(3_000_000_000)
+    assert removed.len() == 1 && removed[0].robot_id == 2
+    assert table.get(2) == .None && table.get(1) is .Some(_)
+    let removed2 = table.expire(3_500_000_000)
+    assert removed2.len() == 1 && removed2[0].robot_id == 1
+    assert table.len() == 0
+}

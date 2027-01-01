@@ -34,6 +34,7 @@ test "critical messages cross loopback and newest wins" {
         } catch {
             err => { let _ = err; a.release(); b_run.stop(); assert false; return },
         }
+        defer pub_a.release()
         let a_run = a.start()?
         errdefer a_run.stop()
         pub_a.publish(CmdMsg { seq: 1 })?
@@ -71,6 +72,7 @@ test "schema mismatch is rejected and counted" {
         } catch {
             err => { let _ = err; a.release(); b_run.stop(); assert false; return },
         }
+        defer pub_a.release()
         let a_run = a.start()?
         errdefer a_run.stop()
         pub_a.publish(CmdMsg { seq: 1 })?
@@ -104,6 +106,7 @@ test "lane mismatch is rejected and counted" {
         } catch {
             err => { let _ = err; a.release(); b_run.stop(); assert false; return },
         }
+        defer pub_a.release()
         let a_run = a.start()?
         errdefer a_run.stop()
         pub_a.publish(CmdMsg { seq: 1 })?
@@ -153,6 +156,7 @@ test "publish without peers fails NoPeers" {
         } catch {
             err => { let _ = err; a.release(); assert false; return },
         }
+        defer pub_a.release()
         let refused = try {
             pub_a.publish(CmdMsg { seq: 1 })?
             false
@@ -178,9 +182,10 @@ test "local class and schema mismatches are rejected" {
         } catch {
             err => { let _ = err; a.release(); assert false; return },
         }
-        let _ = pub_a
+        defer pub_a.release()
         let class_bad = try {
-            let _ = a.advertise<CmdMsg>("cmd", .BestEffort, 0x1111)?
+            let dup_pub: Publisher<CmdMsg> = a.advertise<CmdMsg>("cmd", .BestEffort, 0x1111)?
+            dup_pub.release()
             false
         } catch {
             TopicError.ClassMismatch { local, remote } => local == .BestEffort && remote == .Critical,
