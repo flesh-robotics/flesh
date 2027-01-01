@@ -1,22 +1,170 @@
 # Flesh
 
-Flesh is a Blood-native robotics middleware: AI-aware, real-time inside each
-robot with isolated critical work, and peer-to-peer over Ethernet and WiFi for
-multi-robot systems. It targets three weaknesses of ROS 2: no awareness of AI
-workloads, soft real-time when a node runs many callbacks, and heavy DDS
-communication.
+Flesh is a Blood-native robotics middleware with three goals:
+
+1. **AI-aware transport**: tensors are a first-class endpoint type with their
+   own Bulk lane, separate from control messages, so camera images and other
+   large payloads never sit in front of control deadlines.
+2. **Real-time inside each robot**: every node runs its critical loop on a
+   dedicated thread while inference and transport workers sit beside it, so a
+   100 Hz control loop keeps its deadline when workers are saturated.
+3. **Fast multi-robot communication**: peer-to-peer frames over UDP
+   (control plane) and TCP (bulk plane) on Ethernet or WiFi, with optional
+   UDP multicast beacon discovery and a static-peer fallback.
+
+Flesh is a standalone middleware: robot code is written in Blood against
+Flesh's `Node` API, not bridged to ROS 2. A ROS 2 Jazzy baseline lives only
+in `bench/acceptance/` for comparison.
+
+## Workspace layout
+
+```
+package.blood, workspace.blood   core package `flesh` (caps: Clock, Net, Scheduler)
+src/                             core sources and unit tests
+  tensor.blood    DType, TensorBuf, Tensor
+  lane.blood      Critical, BestEffort, Bulk endpoint classes
+  wire.blood      FLSH frame header, CRC32 IEEE, encode/decode
+  schema.blood    FNV-1a 64 schema ids; message.blood Pack helpers
+  latest.blood    single-slot latest-value mailbox
+  staging.blood   bounded drop-oldest queue
+  deadline.blood, periodic.blood, stats.blood
+  topic.blood     topic name rules and ids
+  control.blood   UDP control plane receive/routing
+  bulk.blood      TCP bulk plane for tensors
+  discovery.blood UDP beacons and dynamic peer table
+  node.blood      Node, Publisher/Subscriber, TensorPublisher/TensorSubscriber
+examples/two_robot/              two-robot demo, run_local.sh, runbook
+bench/acceptance/                Flesh workload, ROS 2 baseline, orchestrator, RESULTS.md
+docs/superpowers/specs/          approved design spec
+docs/superpowers/plans/          implementation plan
+docs/DEPLOYMENT.md               Linux deployment, ports, two-host notes
+```
 
 ## Toolchain
 
-- Blood 0.0.28 (pinned, unmodified)
-- Clang 16+ (`$BLOOD_CC` may point to it)
+- Blood **0.0.28** (pinned, unmodified)
+- Clang 16 or newer (`$BLOOD_CC` may point to it)
 - Linux x86-64 or arm64
 
+If Blood or Clang are installed under `~/.local/bin`, put them on `PATH`
+first (`export PATH="$HOME/.local/bin:$PATH"`).
+
 ## Quickstart
+
+From the repository root:
 
 ```sh
 blood check
 blood test
+./examples/two_robot/run_local.sh
 ```
 
-Design: `docs/superpowers/specs/2026-12-31-flesh-robotics-middleware-design.md`
+Run the acceptance comparison on loopback (build the Flesh benchmark binary
+first):
+
+```sh
+(cd bench/acceptance/flesh_workload && blood build bench_flesh.main -o .build/bench_flesh)
+(cd bench/acceptance && python3 run_acceptance.py --trials 1 --seconds 2)
+```
+
+`run_acceptance.py` writes `bench/acceptance/RESULTS.md` and exits 0 iff the
+pass rules hold (a 1-trial/2 s run is a smoke test; use `--trials 30
+--seconds 5` for the full report).
+
+## V1 API overview
+
+Messages are plain Blood structs that derive `bind.Pack`; endpoints are typed
+by the message, and the schema id is a 64-bit FNV-1a hash of a canonical
+string (`schema_id("my.Msg.v1")`).
+
+```blood
+namespace robot
+
+@derive(bind.Pack, std.Eq, Copy, std.Show)
+pub struct DriveCmd {
+    pub seq: u64,
+    pub vx: f32,
+    pub omega: f32,
+}
+
+// Inside a node setup function (error cleanup elided; see examples/two_robot):
+let peers: Vec<flesh.PeerConfig> = [
+    flesh.PeerConfig { robot_id: 2, host: "192.168.1.20", control_port: 17461, bulk_port: 17462 },
+]
+let cfg = flesh.NodeConfig {
+    robot_id: 1,
+    control_port: 17460,
+    bulk_port: 17463,
+    discovery_port: 0,        // 0 disables beacons; e.g. 7401 enables discovery
+    peers,
+}
+let node = flesh.Node.new(cfg)?
+let cmd: flesh.Publisher<DriveCmd> =
+    node.advertise<DriveCmd>("cmd", flesh.Lane.Critical, 0x4242)?
+let camera: flesh.TensorPublisher = node.advertise_tensor("camera")?
+let run = node.start()?          // UDP control, TCP bulk, optional discovery threads
+defer run.stop()
+
+// Publish a control message and a 480x640 F32 frame on the Bulk lane:
+cmd.publish(DriveCmd { seq: 1, vx: 0.5, omega: 0.1 })?
+let shape: Vec<u64> = [480, 640]
+let frame = flesh.Tensor.zeros(flesh.DType.F32, move shape)?
+camera.publish(move frame)?      // queues (capacity 2, drop-oldest); never blocks on TCP
+```
+
+The sketch omits error cleanup: fallible setup steps fail with
+`std.sys.IoError` or `TopicError`, and `node`/endpoints must be released on
+error paths (the demo uses explicit `try ... catch` blocks and `defer`).
+The receiving side mirrors it with `node.subscribe<DriveCmd>("cmd",
+flesh.Lane.Critical, 0x4242)` and `node.subscribe_tensor("camera")`; `take()`
+/ `take_envelope()` return the newest control message (decoded, with `seq`,
+`send_ts_ns`, `recv_wall_ns`), and `take_latest()` /
+`take_latest_envelope()` return the newest tensor or `TensorEnvelope`.
+`stats()` on either side returns a `StatsSnapshot` (sent, received, gaps,
+superseded, dropped, rejected, staleness, deadline misses).
+
+Key types and helpers:
+
+- `Tensor`, `DType`, `TensorBuf`: typed shape + byte buffer; `zeros`,
+  `with_buf`, `bytes`, `bytes_mut`, `numel`, `byte_len`.
+- `Lane`: `Critical` and `BestEffort` run on UDP control (max 1024-byte
+  payload), `Bulk` runs on TCP streams (max 16,777,216-byte frames) and is
+  the lane used by `TensorPublisher` / `TensorSubscriber`.
+- `NodeConfig` / `PeerConfig`: robot id, control/bulk ports, discovery
+  port, static peers. Publishers send to the union of static and live
+  discovered peers, excluding the node's own robot id.
+- `MessageEnvelope<M>` and `TensorEnvelope`: value plus `seq`,
+  `send_ts_ns`, `recv_wall_ns`.
+- `DeadlineTracker`, `PeriodicClock`: deadline miss/worst-late accounting
+  and periodic cycle arithmetic; put `@budget(max_heap_allocs: 0)` on
+  critical hot helpers.
+- `schema_id`, `topic_id_of`, `check_topic_name`: schema/topic identity.
+
+Background threads are exposed through a `RunningNode` handle; stop it with
+`run.stop()` and release endpoints with `.release()` where the type is
+linear (`Publisher`, `Subscriber`, `TensorPublisher`, `TensorSubscriber`,
+`Node` before `start`). Stop the node before releasing subscribers.
+
+## Limits (V1)
+
+- No model hosting or inference runtime: V1 is transport-first AI awareness
+  (tensors on their own lane). A custom model format is future work.
+- No clock synchronization between hosts: staleness is computed from the
+  sender's wall timestamp and the receiver's wall clock, so it is an
+  estimate.
+- No security: frames are checksummed for corruption, not authenticated or
+  encrypted.
+- No shared memory: transport is UDP/TCP over the network stack, including
+  on loopback.
+- Linux only (x86-64/arm64).
+- No receive-buffer pooling, subscription manifests, or 64-byte tensor
+  alignment in V1.
+
+## Links
+
+- Design spec: `docs/superpowers/specs/2026-12-31-flesh-robotics-middleware-design.md`
+- Implementation plan: `docs/superpowers/plans/2026-12-31-flesh-v1.md`
+- Two-robot demo: `examples/two_robot/README.md`
+- Acceptance benchmark and results: `bench/acceptance/README.md`,
+  `bench/acceptance/RESULTS.md`
+- Deployment notes: `docs/DEPLOYMENT.md`
