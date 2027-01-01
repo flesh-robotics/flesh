@@ -4,7 +4,8 @@ namespace flesh
 pub const DISCOVERY_MAGIC: [u8] = [0x46, 0x4C, 0x42, 0x45]
 pub const DISCOVERY_VERSION: u8 = 1
 pub const METADATA_MAGIC: [u8] = [0x46, 0x4C, 0x4D, 0x44]
-pub const METADATA_VERSION: u8 = 1
+pub const METADATA_VERSION_V1: u8 = 1
+pub const METADATA_VERSION: u8 = 2
 pub const BEACON_KIND: u8 = 1
 pub const BYE_KIND: u8 = 2
 pub const BEACON_INTERVAL_NS: u64 = 1_000_000_000
@@ -75,6 +76,7 @@ pub struct NodeMeta {
     pub name: str,
     pub robot_id: u64,
     pub topics: Vec<TopicMeta>,
+    pub params: Vec<ParamMeta>,
 }
 
 @derive(Copy, std.Eq, std.Show)
@@ -95,7 +97,11 @@ priv fn meta_str(bytes: [u8]) -> str fails { MetadataError } {
     }
 }
 
-pub fn encode_metadata(m: view NodeMeta) -> Vec<u8> {
+pub fn encode_metadata(m: view NodeMeta) -> Vec<u8> fails { MetadataError } {
+    let params = m.params.view_of()
+    if params.len() > MAX_PARAM_COUNT {
+        fail MetadataError.TooLarge
+    }
     let out = Vec.with_capacity_u8(64u64)
     out.push_bytes(METADATA_MAGIC)
     out.push_byte(METADATA_VERSION)
@@ -127,10 +133,50 @@ pub fn encode_metadata(m: view NodeMeta) -> Vec<u8> {
         out.push_bytes(tm)
         i += 1u64
     }
+    out.push_u16_le(params.len().to_u16())
+    let mut_section: u64 = 2u64
+    let p: u64 = 0u64
+    while p < params.len() {
+        let pm = params[p]
+        let pnb = std.bytes.of_str(pm.name)
+        let pn = pnb.view_of()
+        if pn.len() == 0u64 || pn.len() > MAX_PARAM_NAME {
+            fail MetadataError.TooLarge
+        }
+        let pvb = std.bytes.of_str(pm.value)
+        let pv = pvb.view_of()
+        if pv.len() > MAX_PARAM_VALUE {
+            fail MetadataError.TooLarge
+        }
+        let q: u64 = 0u64
+        while q < p {
+            if params[q].name == pm.name {
+                fail MetadataError.Malformed
+            }
+            q += 1u64
+        }
+        let entry_len = 5u64 + pn.len() + pv.len()
+        mut_section += entry_len
+        if mut_section > MAX_PARAM_SECTION {
+            fail MetadataError.TooLarge
+        }
+        out.push_u16_le(pn.len().to_u16())
+        out.push_byte(pm.kind.wire_tag())
+        out.push_u16_le(pv.len().to_u16())
+        out.push_bytes(pn)
+        out.push_bytes(pv)
+        p += 1u64
+    }
+    if out.len() > MAX_METADATA_PACKET {
+        fail MetadataError.TooLarge
+    }
     out
 }
 
 pub fn decode_metadata(bytes: [u8]) -> NodeMeta fails { MetadataError } {
+    if bytes.len() > MAX_METADATA_PACKET {
+        fail MetadataError.TooLarge
+    }
     if bytes.len() < 16u64 {
         fail MetadataError.TooShort
     }
@@ -139,7 +185,8 @@ pub fn decode_metadata(bytes: [u8]) -> NodeMeta fails { MetadataError } {
     {
         fail MetadataError.BadMagic
     }
-    if bytes[4] != METADATA_VERSION {
+    let version = bytes[4]
+    if version != METADATA_VERSION_V1 && version != METADATA_VERSION {
         fail MetadataError.BadVersion
     }
     let robot_id = std.bytes.load_u64_le(bytes, 6u64)
@@ -183,10 +230,59 @@ pub fn decode_metadata(bytes: [u8]) -> NodeMeta fails { MetadataError } {
         })
         i += 1u64
     }
+    let params = Vec.new<ParamMeta>()
+    if version == METADATA_VERSION {
+        if mut_pos + 2u64 > bytes.len() {
+            fail MetadataError.TooShort
+        }
+        let pcount = std.bytes.load_u16_le(bytes, mut_pos).to_u64()
+        mut_pos += 2u64
+        if pcount > MAX_PARAM_COUNT {
+            fail MetadataError.TooLarge
+        }
+        let mut_section: u64 = 2u64
+        let p: u64 = 0u64
+        while p < pcount {
+            if mut_pos + 5u64 > bytes.len() {
+                fail MetadataError.TooShort
+            }
+            let plen = std.bytes.load_u16_le(bytes, mut_pos).to_u64()
+            let type_tag = bytes[mut_pos + 2u64]
+            let vlen = std.bytes.load_u16_le(bytes, mut_pos + 3u64).to_u64()
+            mut_pos += 5u64
+            if plen == 0u64 || plen > MAX_PARAM_NAME || vlen > MAX_PARAM_VALUE {
+                fail MetadataError.TooLarge
+            }
+            if mut_pos + plen + vlen > bytes.len() {
+                fail MetadataError.TooShort
+            }
+            let kind = match ParamType.from_wire_tag(type_tag) {
+                .Some(k) => k,
+                .None => fail MetadataError.Malformed,
+            }
+            let pname = meta_str(bytes[mut_pos..mut_pos + plen])?
+            mut_pos += plen
+            let pvalue = meta_str(bytes[mut_pos..mut_pos + vlen])?
+            mut_pos += vlen
+            mut_section += 5u64 + plen + vlen
+            if mut_section > MAX_PARAM_SECTION {
+                fail MetadataError.TooLarge
+            }
+            let q: u64 = 0u64
+            while q < params.len() {
+                if params[q].name == pname {
+                    fail MetadataError.Malformed
+                }
+                q += 1u64
+            }
+            params.push(ParamMeta { name: pname, kind, value: pvalue })
+            p += 1u64
+        }
+    }
     if mut_pos != bytes.len() {
         fail MetadataError.TooLarge
     }
-    NodeMeta { name, robot_id, topics }
+    NodeMeta { name, robot_id, topics, params }
 }
 
 @derive(std.Eq, std.Show)
@@ -460,7 +556,7 @@ pub struct DiscoveryArgs {
     pub robot_id: u64,
     pub control_port: u16,
     pub bulk_port: u16,
-    pub meta: NodeMeta,
+    pub metadata: Vec<u8>,
     pub own_port: u16,
     pub own_raw: i32,
     pub shared_raw: i32,
@@ -526,12 +622,12 @@ priv fn drain_discovery(
     mut sources: Vec<std.sys.SocketAddr>,
 ) needs { std.sys.Net, std.sys.Clock } {
     let f = std.os.from_raw(raw)
-    let buf = std.bytes.Bytes.with_capacity(2048u64)
+    let buf = std.bytes.Bytes.with_capacity(MAX_METADATA_PACKET)
     let draining: bool = true
     while draining {
         buf.clear()
         let info: Option<std.sys.DatagramInfo> = try {
-            let got = std.sys.Net.recv_from(f, mut buf, 2048u64)?
+            let got = std.sys.Net.recv_from(f, mut buf, MAX_METADATA_PACKET)?
             .Some(got)
         } catch {
             _ => .None,
@@ -592,7 +688,7 @@ pub fn discovery_loop(move args: DiscoveryArgs) needs { std.sys.Net, std.sys.Clo
         robot_id,
         control_port,
         bulk_port,
-        meta,
+        metadata,
         own_port,
         own_raw,
         shared_raw,
@@ -602,7 +698,6 @@ pub fn discovery_loop(move args: DiscoveryArgs) needs { std.sys.Net, std.sys.Clo
         stop,
     } = move args
     let beacon = encode_beacon(Beacon { kind: BEACON_KIND, robot_id, control_port, bulk_port })
-    let metadata = encode_metadata(meta)
     let sources = Vec.new<std.sys.SocketAddr>()
     let group = multicast_addr()
     let group_own = std.sys.SocketAddr.v4(group, own_port)
@@ -661,7 +756,7 @@ pub fn discovery_loop(move args: DiscoveryArgs) needs { std.sys.Net, std.sys.Clo
         robot_id,
         control_port,
         bulk_port,
-        meta,
+        metadata,
         own_port,
         own_raw,
         shared_raw,

@@ -62,8 +62,9 @@ test "node metadata announces name, topics and roles" {
         published: false,
         subscribed: true,
     })
-    let meta = NodeMeta { name: "talker", robot_id: 7u64, topics }
-    let bytes = encode_metadata(meta)
+    let params = Vec.new<ParamMeta>()
+    let meta = NodeMeta { name: "talker", robot_id: 7u64, topics, params }
+    let bytes = encode_metadata(meta)?
     let got = decode_metadata(bytes.view_of())?
     assert got.name == "talker"
     assert got.robot_id == 7u64
@@ -79,4 +80,64 @@ test "node metadata announces name, topics and roles" {
     let bad = bytes.clone()
     bad[0] = 0u8
     assert (try { let _ = decode_metadata(bad.view_of())?; false } catch { MetadataError.BadMagic => true, _ => false })
+}
+
+test "metadata v2 carries parameters and decodes v1" {
+    let topics = Vec.new<TopicMeta>()
+    let params = Vec.new<ParamMeta>()
+    params.push(ParamMeta { name: "rate_hz", kind: ParamType.U64, value: "10" })
+    params.push(ParamMeta { name: "enabled", kind: ParamType.Bool, value: "true" })
+    params.push(ParamMeta { name: "gain", kind: ParamType.F64, value: "1.5" })
+    let meta = NodeMeta { name: "talker", robot_id: 7u64, topics, params }
+    let bytes = encode_metadata(meta)?
+    assert bytes[4] == 2u8
+    let got = decode_metadata(bytes.view_of())?
+    assert got.params.len() == 3u64
+    let pv = got.params.view_of()
+    assert pv[0].name == "rate_hz" && pv[0].kind == ParamType.U64 && pv[0].value == "10"
+    assert pv[1].name == "enabled" && pv[1].kind == ParamType.Bool && pv[1].value == "true"
+    assert pv[2].name == "gain" && pv[2].kind == ParamType.F64 && pv[2].value == "1.5"
+
+    let empty_topics = Vec.new<TopicMeta>()
+    let empty_params = Vec.new<ParamMeta>()
+    let v2_empty = encode_metadata(NodeMeta { name: "v1", robot_id: 9u64, topics: empty_topics, params: empty_params })?
+    let v1 = Vec.with_capacity_u8(v2_empty.len() - 2u64)
+    let i: u64 = 0u64
+    while i < v2_empty.len() - 2u64 {
+        v1.push(v2_empty[i])
+        i += 1u64
+    }
+    v1[4] = 1u8
+    let v1_got = decode_metadata(v1.view_of())?
+    assert v1_got.name == "v1" && v1_got.robot_id == 9u64 && v1_got.params.len() == 0u64
+}
+
+test "metadata v2 rejects malformed and oversized parameter sections" {
+    let topics = Vec.new<TopicMeta>()
+    let params = Vec.new<ParamMeta>()
+    let mut_i: u64 = 0u64
+    while mut_i < 33u64 {
+        params.push(ParamMeta { name: "p${mut_i}", kind: ParamType.U64, value: "1" })
+        mut_i += 1u64
+    }
+    assert (try { let _ = encode_metadata(NodeMeta { name: "n", robot_id: 1u64, topics: topics.clone(), params })?; false } catch { MetadataError.TooLarge => true, _ => false })
+
+    let bad_names = Vec.new<ParamMeta>()
+    let long_name = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    bad_names.push(ParamMeta { name: long_name, kind: ParamType.Str, value: "v" })
+    assert (try { let _ = encode_metadata(NodeMeta { name: "n", robot_id: 1u64, topics: topics.clone(), params: bad_names })?; false } catch { MetadataError.TooLarge => true, _ => false })
+
+    let good = Vec.new<ParamMeta>()
+    good.push(ParamMeta { name: "x", kind: ParamType.I64, value: "-2" })
+    let bytes = encode_metadata(NodeMeta { name: "n", robot_id: 1u64, topics, params: good })?
+    let truncated = Vec.with_capacity_u8(bytes.len() - 1u64)
+    let k: u64 = 0u64
+    while k < bytes.len() - 1u64 {
+        truncated.push(bytes[k])
+        k += 1u64
+    }
+    assert (try { let _ = decode_metadata(truncated.view_of())?; false } catch { MetadataError.TooShort => true, _ => false })
+    let extra = bytes.clone()
+    extra.push(0u8)
+    assert (try { let _ = decode_metadata(extra.view_of())?; false } catch { MetadataError.TooLarge => true, _ => false })
 }

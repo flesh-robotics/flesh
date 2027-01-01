@@ -1,0 +1,168 @@
+/// Typed node parameters and their discovery metadata representation.
+namespace flesh
+
+pub const MAX_PARAM_COUNT: u64 = 32u64
+pub const MAX_PARAM_NAME: u64 = 64u64
+pub const MAX_PARAM_VALUE: u64 = 256u64
+pub const MAX_PARAM_SECTION: u64 = 4096u64
+pub const MAX_METADATA_PACKET: u64 = 8192u64
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ParamType {
+    Bool,
+    U64,
+    I64,
+    F64,
+    Str,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ParamError {
+    InvalidName,
+    Duplicate,
+    TooLarge,
+    BadJson,
+    InvalidValue,
+}
+
+pub fn ParamType.wire_tag(t: ParamType) -> u8 {
+    match t {
+        .Bool => 1u8,
+        .U64 => 2u8,
+        .I64 => 3u8,
+        .F64 => 4u8,
+        .Str => 5u8,
+    }
+}
+
+pub fn ParamType.from_wire_tag(tag: u8) -> Option<ParamType> {
+    match tag {
+        1u8 => .Some(ParamType.Bool),
+        2u8 => .Some(ParamType.U64),
+        3u8 => .Some(ParamType.I64),
+        4u8 => .Some(ParamType.F64),
+        5u8 => .Some(ParamType.Str),
+        _ => .None,
+    }
+}
+
+pub fn ParamType.label(t: ParamType) -> str {
+    match t {
+        .Bool => "bool".clone(),
+        .U64 => "u64".clone(),
+        .I64 => "i64".clone(),
+        .F64 => "f64".clone(),
+        .Str => "str".clone(),
+    }
+}
+
+pub struct ParamMeta {
+    pub name: str,
+    pub kind: ParamType,
+    pub value: str,
+}
+
+pub fn param_text_len(s: str) -> u64 {
+    let b = std.bytes.of_str(s)
+    b.view_of().len()
+}
+
+pub fn param_override(env: Option<str>, name: str) -> Option<std.json.Value> fails { ParamError } {
+    let raw = match env {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let doc = try {
+        std.json.Doc.parse(raw)?
+    } catch {
+        _ => fail ParamError.BadJson,
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail ParamError.BadJson
+    }
+    match root.get(name) {
+        .Some(node) => .Some(node.to_value()),
+        .None => .None,
+    }
+}
+
+pub fn coerce_param_bool(v: std.json.Value) -> bool fails { ParamError } {
+    match v {
+        .Bool { value } => value,
+        .Str { value } => {
+            if value == "true" {
+                true
+            } else if value == "false" {
+                false
+            } else {
+                fail ParamError.InvalidValue
+            }
+        },
+        _ => fail ParamError.InvalidValue,
+    }
+}
+
+pub fn coerce_param_u64(v: std.json.Value) -> u64 fails { ParamError } {
+    let text = match v {
+        .Number { value } => value.text,
+        .Str { value } => value,
+        _ => fail ParamError.InvalidValue,
+    }
+    try {
+        std.num.parse_u64(text)?
+    } catch {
+        _ => fail ParamError.InvalidValue,
+    }
+}
+
+pub fn coerce_param_i64(v: std.json.Value) -> i64 fails { ParamError } {
+    let text = match v {
+        .Number { value } => value.text,
+        .Str { value } => value,
+        _ => fail ParamError.InvalidValue,
+    }
+    try {
+        std.num.parse_i64(text)?
+    } catch {
+        _ => fail ParamError.InvalidValue,
+    }
+}
+
+pub fn coerce_param_f64(v: std.json.Value) -> f64 fails { ParamError } {
+    let text = match v {
+        .Number { value } => value.text,
+        .Str { value } => value,
+        _ => fail ParamError.InvalidValue,
+    }
+    let parsed: Option<f64> = try {
+        .Some(std.num.parse_f64(text)?)
+    } catch {
+        _ => .None,
+    }
+    match parsed {
+        .Some(x) => {
+            if std.f64.is_finite(x) {
+                x
+            } else {
+                fail ParamError.InvalidValue
+            }
+        },
+        .None => fail ParamError.InvalidValue,
+    }
+}
+
+pub fn coerce_param_str(v: std.json.Value) -> str fails { ParamError } {
+    match v {
+        .Str { value } => value.clone(),
+        .Bool { value } => if value { "true".clone() } else { "false".clone() },
+        .Number { value } => value.text.clone(),
+        _ => fail ParamError.InvalidValue,
+    }
+}
+
+pub fn format_param_f64(x: f64) -> str {
+    let out = ""
+    std.text.push_f64_shortest(mut out, x)
+    out
+}

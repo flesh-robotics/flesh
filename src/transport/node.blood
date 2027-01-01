@@ -65,6 +65,9 @@ pub struct Node {
     priv routes: Vec<SubRoute>,
     priv tensor_routes: Vec<TensorRoute>,
     priv tensor_sends: Vec<BulkOutbox>,
+    priv params: Vec<ParamMeta>,
+    priv param_section_bytes: u64,
+    priv param_env: Option<str>,
 }
 
 pub struct RunningNode {
@@ -196,6 +199,9 @@ pub fn Node.new(config: NodeConfig) -> Node needs { std.sys.Net } fails { std.sy
         routes: Vec.new<SubRoute>(),
         tensor_routes: Vec.new<TensorRoute>(),
         tensor_sends: Vec.new<BulkOutbox>(),
+        params: Vec.new<ParamMeta>(),
+        param_section_bytes: 2u64,
+        param_env: .None,
     }
 }
 
@@ -286,7 +292,112 @@ pub fn Node.open(name: str) -> Node needs { std.sys.Env, std.sys.Net } fails { s
     }
     let n = Node.new(cfg)?
     n.name = name.clone()
+    match std.sys.Env.var_non_empty("FLESH_PARAMS") {
+        .Some(raw) => n.param_env = .Some(raw),
+        .None => {},
+    }
     n
+}
+
+priv fn param_name_valid(name: str) -> bool {
+    let n = param_text_len(name)
+    n > 0u64 && n <= MAX_PARAM_NAME
+}
+
+priv fn record_param(mut n: Node, name: str, kind: ParamType, value: str) -> () fails { ParamError } {
+    if !param_name_valid(name) {
+        fail ParamError.InvalidName
+    }
+    let name_len = param_text_len(name)
+    let value_len = param_text_len(value)
+    if value_len > MAX_PARAM_VALUE {
+        fail ParamError.TooLarge
+    }
+    let i: u64 = 0u64
+    while i < n.params.len() {
+        if n.params[i].name == name {
+            fail ParamError.Duplicate
+        }
+        i += 1u64
+    }
+    if n.params.len() >= MAX_PARAM_COUNT {
+        fail ParamError.TooLarge
+    }
+    let entry_len = 5u64 + name_len + value_len
+    if n.param_section_bytes + entry_len > MAX_PARAM_SECTION {
+        fail ParamError.TooLarge
+    }
+    n.param_section_bytes += entry_len
+    n.params.push(ParamMeta { name: name.clone(), kind, value: value.clone() })
+}
+
+pub fn Node.param_bool(mut n: Node, name: str, default: bool) -> bool fails { ParamError } {
+    if !param_name_valid(name) {
+        fail ParamError.InvalidName
+    }
+    let env = n.param_env.clone()
+    let value = match param_override(env, name)? {
+        .Some(v) => coerce_param_bool(v)?,
+        .None => default,
+    }
+    let text = if value { "true".clone() } else { "false".clone() }
+    record_param(mut n, name, ParamType.Bool, text)?
+    value
+}
+
+pub fn Node.param_u64(mut n: Node, name: str, default: u64) -> u64 fails { ParamError } {
+    if !param_name_valid(name) {
+        fail ParamError.InvalidName
+    }
+    let env = n.param_env.clone()
+    let value = match param_override(env, name)? {
+        .Some(v) => coerce_param_u64(v)?,
+        .None => default,
+    }
+    let text = "${value}"
+    record_param(mut n, name, ParamType.U64, text)?
+    value
+}
+
+pub fn Node.param_i64(mut n: Node, name: str, default: i64) -> i64 fails { ParamError } {
+    if !param_name_valid(name) {
+        fail ParamError.InvalidName
+    }
+    let env = n.param_env.clone()
+    let value = match param_override(env, name)? {
+        .Some(v) => coerce_param_i64(v)?,
+        .None => default,
+    }
+    let text = "${value}"
+    record_param(mut n, name, ParamType.I64, text)?
+    value
+}
+
+pub fn Node.param_f64(mut n: Node, name: str, default: f64) -> f64 fails { ParamError } {
+    if !param_name_valid(name) {
+        fail ParamError.InvalidName
+    }
+    let env = n.param_env.clone()
+    let value = match param_override(env, name)? {
+        .Some(v) => coerce_param_f64(v)?,
+        .None => default,
+    }
+    let text = format_param_f64(value)
+    record_param(mut n, name, ParamType.F64, text)?
+    value
+}
+
+pub fn Node.param_str(mut n: Node, name: str, default: str) -> str fails { ParamError } {
+    if !param_name_valid(name) {
+        fail ParamError.InvalidName
+    }
+    let env = n.param_env.clone()
+    let value = match param_override(env, name)? {
+        .Some(v) => coerce_param_str(v)?,
+        .None => default,
+    }
+    record_param(mut n, name, ParamType.Str, value.clone())?
+    value
 }
 
 pub fn Node.advertise<M: bind.Pack + Message>(mut n: Node, name: str, lane: Lane) -> Publisher<M> fails { TopicError } {
@@ -425,9 +536,23 @@ priv fn spawn_recv(move args: RecvArgs) -> std.sys.Thread<()> needs { std.sys.Th
 }
 
 pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Threads, std.sys.Clock, std.sys.Poll, std.sys.Fs, FleshShm } fails { std.sys.IoError } {
+    let meta_probe = NodeMeta {
+        name: n.name.clone(),
+        robot_id: n.config.robot_id,
+        topics: n.entries.clone(),
+        params: n.params.clone(),
+    }
+    let metadata_bytes: Vec<u8> = try {
+        encode_metadata(meta_probe)?
+    } catch {
+        e => {
+            let _ = e
+            Node.release(move n)
+            fail std.sys.io(std.sys.IoKind.Invalid, "node metadata exceeds size limit")
+        },
+    }
     let Node { name, config, fd, tcp, peers, peer_gen, entries, routes, tensor_routes, tensor_sends, .. } = move n
     let robot_id = config.robot_id
-    let node_meta = NodeMeta { name, robot_id, topics: entries }
     let control_port = config.control_port
     let bulk_port = config.bulk_port
     let discovery_port = config.discovery_port
@@ -549,7 +674,7 @@ pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Thre
             robot_id,
             control_port,
             bulk_port,
-            meta: node_meta,
+            metadata: metadata_bytes,
             own_port: discovery_port,
             own_raw: socks.own_raw,
             shared_raw: socks.shared_raw,

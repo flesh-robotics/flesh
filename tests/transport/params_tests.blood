@@ -1,0 +1,144 @@
+namespace flesh
+
+priv fn repeat_text(ch: str, n: u64) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < n {
+        out.push(ch)
+        i += 1u64
+    }
+    out
+}
+
+test "parameter getters record defaults and reject invalid declarations" {
+    provide { std.sys.Net.Live } {
+        let no_peers: Vec<PeerConfig> = []
+        let cfg = NodeConfig { robot_id: 1001u64, control_port: 17601u16, bulk_port: 17602u16, discovery_port: 0u16, peers: no_peers }
+        let n = Node.new(cfg)?
+        defer n.release()
+        assert n.param_bool("enabled", true)?
+        assert n.param_u64("rate_hz", 10u64)? == 10u64
+        assert n.param_i64("offset", -3i64)? == -3i64
+        assert n.param_f64("gain", 1.5f64)? == 1.5f64
+        assert n.param_str("label", "arm")? == "arm"
+        let dup = try { let _ = n.param_u64("rate_hz", 1u64)?; false } catch { ParamError.Duplicate => true, _ => false }
+        assert dup
+        let empty = try { let _ = n.param_u64("", 1u64)?; false } catch { ParamError.InvalidName => true, _ => false }
+        assert empty
+        let long_name = repeat_text("x", 65u64)
+        let too_long_name = try { let _ = n.param_u64(long_name, 1u64)?; false } catch { ParamError.InvalidName => true, _ => false }
+        assert too_long_name
+        let long_value = repeat_text("v", 257u64)
+        let too_long_value = try { let _ = n.param_str("big", long_value)?; false } catch { ParamError.TooLarge => true, _ => false }
+        assert too_long_value
+    }
+}
+
+test "parameter getters enforce count and encoded section limits" {
+    provide { std.sys.Net.Live } {
+        let no_peers: Vec<PeerConfig> = []
+        let cfg = NodeConfig { robot_id: 1002u64, control_port: 17603u16, bulk_port: 17604u16, discovery_port: 0u16, peers: no_peers.clone() }
+        let n = Node.new(cfg)?
+        defer n.release()
+        let i: u64 = 0u64
+        while i < 32u64 {
+            let _ = n.param_u64("p${i}", 1u64)?
+            i += 1u64
+        }
+        let too_many = try { let _ = n.param_u64("p32", 1u64)?; false } catch { ParamError.TooLarge => true, _ => false }
+        assert too_many
+
+        let cfg2 = NodeConfig { robot_id: 1003u64, control_port: 17605u16, bulk_port: 17606u16, discovery_port: 0u16, peers: no_peers.clone() }
+        let n2 = Node.new(cfg2)?
+        defer n2.release()
+        let value = repeat_text("v", 220u64)
+        let j: u64 = 0u64
+        let failure_seen = false
+        while j < 24u64 && !failure_seen {
+            try {
+                let _ = n2.param_str("q${j}", value.clone())?
+            } catch {
+                ParamError.TooLarge => {
+                    failure_seen = true
+                },
+                _ => {
+                    failure_seen = false
+                },
+            }
+            j += 1u64
+        }
+        assert failure_seen
+    }
+}
+
+test "FLESH_PARAMS overrides coerce values in Node.open" {
+    provide { std.sys.Env.Test, std.sys.Net.Live } {
+        std.sys.Env.Test.set("FLESH_CONTROL_PORT", "17611")
+        std.sys.Env.Test.set("FLESH_BULK_PORT", "17612")
+        std.sys.Env.Test.set("FLESH_DISCOVERY_PORT", "0")
+        std.sys.Env.Test.set(
+            "FLESH_PARAMS",
+            "{\"rate_hz\":25,\"offset\":-7,\"gain\":1.25,\"enabled\":false,\"label\":\"arm\",\"str_num\":\"42\",\"str_bool\":\"true\"}",
+        )
+        let n = Node.open("param_override_node")?
+        defer n.release()
+        assert n.param_u64("rate_hz", 10u64)? == 25u64
+        assert n.param_i64("offset", 0i64)? == -7i64
+        assert n.param_f64("gain", 0.0f64)? == 1.25f64
+        assert !n.param_bool("enabled", true)?
+        assert n.param_str("label", "none")? == "arm"
+        assert n.param_u64("str_num", 0u64)? == 42u64
+        assert n.param_bool("str_bool", false)?
+
+        let no_peers: Vec<PeerConfig> = []
+        let cfg = NodeConfig { robot_id: 1004u64, control_port: 17613u16, bulk_port: 17614u16, discovery_port: 0u16, peers: no_peers }
+        let low = Node.new(cfg)?
+        defer low.release()
+        assert low.param_u64("rate_hz", 10u64)? == 10u64
+    }
+}
+
+test "FLESH_PARAMS rejects invalid JSON, shapes and value types" {
+    provide { std.sys.Env.Test, std.sys.Net.Live } {
+        std.sys.Env.Test.set("FLESH_DISCOVERY_PORT", "0")
+
+        std.sys.Env.Test.set("FLESH_CONTROL_PORT", "17615")
+        std.sys.Env.Test.set("FLESH_BULK_PORT", "17616")
+        std.sys.Env.Test.set("FLESH_PARAMS", "{bad")
+        let n1 = Node.open("param_bad_json")?
+        defer n1.release()
+        let bad_json = try { let _ = n1.param_u64("x", 0u64)?; false } catch { ParamError.BadJson => true, _ => false }
+        assert bad_json
+
+        std.sys.Env.Test.set("FLESH_CONTROL_PORT", "17617")
+        std.sys.Env.Test.set("FLESH_BULK_PORT", "17618")
+        std.sys.Env.Test.set("FLESH_PARAMS", "[]")
+        let n2 = Node.open("param_bad_shape")?
+        defer n2.release()
+        let bad_shape = try { let _ = n2.param_u64("x", 0u64)?; false } catch { ParamError.BadJson => true, _ => false }
+        assert bad_shape
+
+        std.sys.Env.Test.set("FLESH_CONTROL_PORT", "17619")
+        std.sys.Env.Test.set("FLESH_BULK_PORT", "17620")
+        std.sys.Env.Test.set(
+            "FLESH_PARAMS",
+            "{\"bad_num\":\"abc\",\"neg\":-1,\"frac\":1.5,\"bad_bool\":\"yes\",\"null_val\":null,\"arr\":[1],\"bad_float\":\"NaN\"}",
+        )
+        let n3 = Node.open("param_bad_values")?
+        defer n3.release()
+        let bad_num = try { let _ = n3.param_u64("bad_num", 0u64)?; false } catch { ParamError.InvalidValue => true, _ => false }
+        assert bad_num
+        let neg = try { let _ = n3.param_u64("neg", 0u64)?; false } catch { ParamError.InvalidValue => true, _ => false }
+        assert neg
+        let frac = try { let _ = n3.param_u64("frac", 0u64)?; false } catch { ParamError.InvalidValue => true, _ => false }
+        assert frac
+        let bad_bool = try { let _ = n3.param_bool("bad_bool", false)?; false } catch { ParamError.InvalidValue => true, _ => false }
+        assert bad_bool
+        let null_val = try { let _ = n3.param_str("null_val", "")?; false } catch { ParamError.InvalidValue => true, _ => false }
+        assert null_val
+        let arr = try { let _ = n3.param_u64("arr", 0u64)?; false } catch { ParamError.InvalidValue => true, _ => false }
+        assert arr
+        let bad_float = try { let _ = n3.param_f64("bad_float", 0.0f64)?; false } catch { ParamError.InvalidValue => true, _ => false }
+        assert bad_float
+    }
+}
