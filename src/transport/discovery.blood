@@ -3,6 +3,8 @@ namespace flesh
 
 pub const DISCOVERY_MAGIC: [u8] = [0x46, 0x4C, 0x42, 0x45]
 pub const DISCOVERY_VERSION: u8 = 1
+pub const METADATA_MAGIC: [u8] = [0x46, 0x4C, 0x4D, 0x44]
+pub const METADATA_VERSION: u8 = 1
 pub const BEACON_KIND: u8 = 1
 pub const BYE_KIND: u8 = 2
 pub const BEACON_INTERVAL_NS: u64 = 1_000_000_000
@@ -58,6 +60,133 @@ pub fn decode_beacon(bytes: [u8]) -> Beacon fails { DiscoveryError } {
         control_port: std.bytes.load_u16_le(bytes, 14u64),
         bulk_port: std.bytes.load_u16_le(bytes, 16u64),
     }
+}
+
+pub struct TopicMeta {
+    pub name: str,
+    pub topic_id: u32,
+    pub lane: Lane,
+    pub schema_id: u64,
+    pub published: bool,
+    pub subscribed: bool,
+}
+
+pub struct NodeMeta {
+    pub name: str,
+    pub robot_id: u64,
+    pub topics: Vec<TopicMeta>,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum MetadataError {
+    TooShort,
+    BadMagic,
+    BadVersion,
+    TooLarge,
+    BadLane,
+    Malformed,
+}
+
+priv fn meta_str(bytes: [u8]) -> str fails { MetadataError } {
+    try {
+        std.bytes.to_str(bytes)?
+    } catch {
+        _ => fail MetadataError.Malformed,
+    }
+}
+
+pub fn encode_metadata(m: view NodeMeta) -> Vec<u8> {
+    let out = Vec.with_capacity_u8(64u64)
+    out.push_bytes(METADATA_MAGIC)
+    out.push_byte(METADATA_VERSION)
+    out.push_byte(0u8)
+    out.push_u64_le(m.robot_id)
+    let nb = std.bytes.of_str(m.name)
+    let nm = nb.view_of()
+    out.push_u16_le(nm.len().to_u16())
+    out.push_bytes(nm)
+    let topics = m.topics.view_of()
+    out.push_u16_le(topics.len().to_u16())
+    let i: u64 = 0u64
+    while i < topics.len() {
+        let t = topics[i]
+        let mut_flags: u8 = 0u8
+        if t.published {
+            mut_flags = mut_flags | 1u8
+        }
+        if t.subscribed {
+            mut_flags = mut_flags | 2u8
+        }
+        out.push_byte(mut_flags)
+        out.push_byte(t.lane.wire_tag())
+        out.push_u32_le(t.topic_id)
+        out.push_u64_le(t.schema_id)
+        let tb = std.bytes.of_str(t.name)
+        let tm = tb.view_of()
+        out.push_u16_le(tm.len().to_u16())
+        out.push_bytes(tm)
+        i += 1u64
+    }
+    out
+}
+
+pub fn decode_metadata(bytes: [u8]) -> NodeMeta fails { MetadataError } {
+    if bytes.len() < 16u64 {
+        fail MetadataError.TooShort
+    }
+    if bytes[0] != METADATA_MAGIC[0] || bytes[1] != METADATA_MAGIC[1]
+        || bytes[2] != METADATA_MAGIC[2] || bytes[3] != METADATA_MAGIC[3]
+    {
+        fail MetadataError.BadMagic
+    }
+    if bytes[4] != METADATA_VERSION {
+        fail MetadataError.BadVersion
+    }
+    let robot_id = std.bytes.load_u64_le(bytes, 6u64)
+    let name_len = std.bytes.load_u16_le(bytes, 14u64).to_u64()
+    let mut_pos: u64 = 16u64
+    if mut_pos + name_len + 2u64 > bytes.len() {
+        fail MetadataError.TooShort
+    }
+    let name = meta_str(bytes[mut_pos..mut_pos + name_len])?
+    mut_pos += name_len
+    let count = std.bytes.load_u16_le(bytes, mut_pos).to_u64()
+    mut_pos += 2u64
+    let topics = Vec.new<TopicMeta>()
+    let i: u64 = 0u64
+    while i < count {
+        if mut_pos + 16u64 > bytes.len() {
+            fail MetadataError.TooShort
+        }
+        let flags = bytes[mut_pos]
+        let lane_tag = bytes[mut_pos + 1u64]
+        let lane = match Lane.from_wire_tag(lane_tag) {
+            .Some(l) => l,
+            .None => fail MetadataError.BadLane,
+        }
+        let topic_id = std.bytes.load_u32_le(bytes, mut_pos + 2u64)
+        let schema_id = std.bytes.load_u64_le(bytes, mut_pos + 6u64)
+        let tlen = std.bytes.load_u16_le(bytes, mut_pos + 14u64).to_u64()
+        mut_pos += 16u64
+        if mut_pos + tlen > bytes.len() {
+            fail MetadataError.TooShort
+        }
+        let tname = meta_str(bytes[mut_pos..mut_pos + tlen])?
+        mut_pos += tlen
+        topics.push(TopicMeta {
+            name: tname,
+            topic_id,
+            lane,
+            schema_id,
+            published: (flags & 1u8) != 0u8,
+            subscribed: (flags & 2u8) != 0u8,
+        })
+        i += 1u64
+    }
+    if mut_pos != bytes.len() {
+        fail MetadataError.TooLarge
+    }
+    NodeMeta { name, robot_id, topics }
 }
 
 @derive(std.Eq, std.Show)
@@ -331,6 +460,7 @@ pub struct DiscoveryArgs {
     pub robot_id: u64,
     pub control_port: u16,
     pub bulk_port: u16,
+    pub meta: NodeMeta,
     pub own_port: u16,
     pub own_raw: i32,
     pub shared_raw: i32,
@@ -396,12 +526,12 @@ priv fn drain_discovery(
     mut sources: Vec<std.sys.SocketAddr>,
 ) needs { std.sys.Net, std.sys.Clock } {
     let f = std.os.from_raw(raw)
-    let buf = std.bytes.Bytes.with_capacity(64u64)
+    let buf = std.bytes.Bytes.with_capacity(2048u64)
     let draining: bool = true
     while draining {
         buf.clear()
         let info: Option<std.sys.DatagramInfo> = try {
-            let got = std.sys.Net.recv_from(f, mut buf, 64u64)?
+            let got = std.sys.Net.recv_from(f, mut buf, 2048u64)?
             .Some(got)
         } catch {
             _ => .None,
@@ -462,6 +592,7 @@ pub fn discovery_loop(move args: DiscoveryArgs) needs { std.sys.Net, std.sys.Clo
         robot_id,
         control_port,
         bulk_port,
+        meta,
         own_port,
         own_raw,
         shared_raw,
@@ -471,6 +602,7 @@ pub fn discovery_loop(move args: DiscoveryArgs) needs { std.sys.Net, std.sys.Clo
         stop,
     } = move args
     let beacon = encode_beacon(Beacon { kind: BEACON_KIND, robot_id, control_port, bulk_port })
+    let metadata = encode_metadata(meta)
     let sources = Vec.new<std.sys.SocketAddr>()
     let group = multicast_addr()
     let group_own = std.sys.SocketAddr.v4(group, own_port)
@@ -488,15 +620,18 @@ pub fn discovery_loop(move args: DiscoveryArgs) needs { std.sys.Net, std.sys.Clo
             let now = monotonic_ns()
             if now >= next_send {
                 let _ = raw_send_to(own_raw, group_own, beacon.view_of())
+                let _ = raw_send_to(own_raw, group_own, metadata.view_of())
                 if own_port != DISCOVERY_PORT {
                     // Shared rendezvous beacon; loopback fallback also unicasts to
                     // sources whose port was learned from received beacons.
                     let _ = raw_send_to(own_raw, group_shared, beacon.view_of())
+                    let _ = raw_send_to(own_raw, group_shared, metadata.view_of())
                 }
                 let sv = sources.view_of()
                 let i: u64 = 0
                 while i < sv.len() {
                     let _ = raw_send_to(own_raw, sv[i], beacon.view_of())
+                    let _ = raw_send_to(own_raw, sv[i], metadata.view_of())
                     i += 1
                 }
                 let expired = peers.with_mutex(|mut t: PeerTable| -> u64 {
@@ -526,6 +661,7 @@ pub fn discovery_loop(move args: DiscoveryArgs) needs { std.sys.Net, std.sys.Clo
         robot_id,
         control_port,
         bulk_port,
+        meta,
         own_port,
         own_raw,
         shared_raw,

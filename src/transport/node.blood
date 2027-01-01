@@ -31,13 +31,6 @@ pub struct MessageEnvelope<M> {
     pub recv_wall_ns: u64,
 }
 
-@derive(Copy)
-struct TopicDef {
-    topic_id: u32,
-    lane: Lane,
-    schema_id: u64,
-}
-
 pub struct Publisher<M> {
     priv dests: Vec<std.sys.SocketAddr>,
     priv static_dests: Vec<std.sys.SocketAddr>,
@@ -62,12 +55,13 @@ pub struct Subscriber<M> {
 }
 
 pub struct Node {
+    priv name: str,
     priv config: NodeConfig,
     priv fd: std.os.Fd,
     priv tcp: std.os.Fd,
     priv peers: Shared<std.sync.Mutex<PeerTable>>,
     priv peer_gen: Shared<std.sync.Atomic<u64>>,
-    priv entries: Vec<TopicDef>,
+    priv entries: Vec<TopicMeta>,
     priv routes: Vec<SubRoute>,
     priv tensor_routes: Vec<TensorRoute>,
     priv tensor_sends: Vec<BulkOutbox>,
@@ -139,24 +133,41 @@ priv fn peer_dests(peers: Vec<PeerConfig>, self_id: u64) -> Vec<std.sys.SocketAd
     out
 }
 
-priv fn note_topic(mut n: Node, name: str, lane: Lane, schema_id: u64) -> u32 fails { TopicError } {
+priv fn note_topic(mut n: Node, name: str, lane: Lane, schema_id: u64, published: bool, subscribed: bool) -> u32 fails { TopicError } {
     check_topic_name(name)?
     let tid = topic_id_of(name)
-    let view = n.entries.view_of()
+    let idx: Option<u64> = .None
     let i: u64 = 0
-    while i < view.len() {
-        if view[i].topic_id == tid {
-            if view[i].lane != lane {
-                fail TopicError.ClassMismatch { local: lane, remote: view[i].lane }
-            }
-            if view[i].schema_id != schema_id {
-                fail TopicError.SchemaMismatch { local: schema_id, remote: view[i].schema_id }
-            }
-            return tid
+    while i < n.entries.len() {
+        if n.entries[i].topic_id == tid {
+            idx = .Some(i)
         }
         i += 1
     }
-    n.entries.push(TopicDef { topic_id: tid, lane, schema_id })
+    match idx {
+        .Some(j) => {
+            if n.entries[j].lane != lane {
+                fail TopicError.ClassMismatch { local: lane, remote: n.entries[j].lane }
+            }
+            if n.entries[j].schema_id != schema_id {
+                fail TopicError.SchemaMismatch { local: schema_id, remote: n.entries[j].schema_id }
+            }
+            if published {
+                n.entries[j].published = true
+            }
+            if subscribed {
+                n.entries[j].subscribed = true
+            }
+        },
+        .None => n.entries.push(TopicMeta {
+            name: name.clone(),
+            topic_id: tid,
+            lane,
+            schema_id,
+            published,
+            subscribed,
+        }),
+    }
     tid
 }
 
@@ -175,12 +186,13 @@ pub fn Node.new(config: NodeConfig) -> Node needs { std.sys.Net } fails { std.sy
         peers: config.peers.clone(),
     }
     Node {
+        name: "".clone(),
         config: cfg,
         fd,
         tcp,
         peers,
         peer_gen,
-        entries: Vec.new<TopicDef>(),
+        entries: Vec.new<TopicMeta>(),
         routes: Vec.new<SubRoute>(),
         tensor_routes: Vec.new<TensorRoute>(),
         tensor_sends: Vec.new<BulkOutbox>(),
@@ -272,7 +284,9 @@ pub fn Node.open(name: str) -> Node needs { std.sys.Env, std.sys.Net } fails { s
         discovery_port: env_u16("FLESH_DISCOVERY_PORT", 7401u16),
         peers: open_peers(),
     }
-    Node.new(cfg)?
+    let n = Node.new(cfg)?
+    n.name = name.clone()
+    n
 }
 
 pub fn Node.advertise<M: bind.Pack + Message>(mut n: Node, name: str, lane: Lane) -> Publisher<M> fails { TopicError } {
@@ -283,7 +297,7 @@ pub fn Node.advertise_with_schema<M: bind.Pack>(mut n: Node, name: str, lane: La
     if !lane.control() {
         fail TopicError.LaneNotDatagram
     }
-    let tid = note_topic(mut n, name, lane, schema_id)?
+    let tid = note_topic(mut n, name, lane, schema_id, true, false)?
     let dests = peer_dests(n.config.peers, n.config.robot_id)
     let p: Publisher<M> = Publisher {
         dests: dests.clone(),
@@ -312,7 +326,7 @@ pub fn Node.subscribe_with_schema<M: bind.Pack>(mut n: Node, name: str, lane: La
     if !lane.control() {
         fail TopicError.LaneNotDatagram
     }
-    let tid = note_topic(mut n, name, lane, schema_id)?
+    let tid = note_topic(mut n, name, lane, schema_id, false, true)?
     let (tx, rx) = Latest.channel<RawDatagram>()
     let stats = Shared.new<TopicStats>(TopicStats.new())
     n.routes.push(SubRoute {
@@ -329,7 +343,7 @@ pub fn Node.subscribe_with_schema<M: bind.Pack>(mut n: Node, name: str, lane: La
 
 pub fn Node.advertise_tensor(mut n: Node, name: str) -> TensorPublisher fails { TopicError } {
     let sid = tensor_schema_id()
-    let tid = note_topic(mut n, name, Lane.Bulk, sid)?
+    let tid = note_topic(mut n, name, Lane.Bulk, sid, true, false)?
     let dests = peer_bulk_dests(n.config.peers, n.config.robot_id)
     let peer_count = dests.len()
     let queue = std.sync.Shared.new_mutex<Staging<Tensor>>(Staging.new<Tensor>(2u64))
@@ -361,7 +375,7 @@ pub fn Node.advertise_tensor(mut n: Node, name: str) -> TensorPublisher fails { 
 
 pub fn Node.subscribe_tensor(mut n: Node, name: str) -> TensorSubscriber fails { TopicError } {
     let sid = tensor_schema_id()
-    let tid = note_topic(mut n, name, Lane.Bulk, sid)?
+    let tid = note_topic(mut n, name, Lane.Bulk, sid, false, true)?
     let (tx, rx) = Latest.channel<TensorEnvelope>()
     let stats = Shared.new<TopicStats>(TopicStats.new())
     n.tensor_routes.push(TensorRoute {
@@ -411,8 +425,9 @@ priv fn spawn_recv(move args: RecvArgs) -> std.sys.Thread<()> needs { std.sys.Th
 }
 
 pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Threads, std.sys.Clock, std.sys.Poll, std.sys.Fs, FleshShm } fails { std.sys.IoError } {
-    let Node { config, fd, tcp, peers, peer_gen, routes, tensor_routes, tensor_sends, .. } = move n
+    let Node { name, config, fd, tcp, peers, peer_gen, entries, routes, tensor_routes, tensor_sends, .. } = move n
     let robot_id = config.robot_id
+    let node_meta = NodeMeta { name, robot_id, topics: entries }
     let control_port = config.control_port
     let bulk_port = config.bulk_port
     let discovery_port = config.discovery_port
@@ -534,6 +549,7 @@ pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Thre
             robot_id,
             control_port,
             bulk_port,
+            meta: node_meta,
             own_port: discovery_port,
             own_raw: socks.own_raw,
             shared_raw: socks.shared_raw,
