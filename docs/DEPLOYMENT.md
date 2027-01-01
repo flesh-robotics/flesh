@@ -16,11 +16,15 @@ workers.
 - The critical thread should stay free of allocation and network calls:
   keep message takes and deadline accounting on it, and leave publishing
   and inference to other threads (as in `examples/two_robot`).
-- Bulk egress uses one writer thread per node. Each peer frame is bounded by
-  a 100 ms connect timeout and a 500 ms write deadline
-  (`BULK_WRITE_TIMEOUT_NS`); a peer that stops reading loses its frame and
-  can delay other bulk frames by at most that deadline, never a critical
-  publish or take.
+- Bulk egress uses one writer thread per node. It keeps one TCP connection
+  per peer and reconnects after a failure instead of connecting per frame.
+  Each peer frame is bounded by a 100 ms connect timeout (when connecting)
+  and a 500 ms write deadline (`BULK_WRITE_TIMEOUT_NS`); a peer that stops
+  reading loses its frame and can delay other bulk frames by at most that
+  deadline, never a critical publish or take.
+- Transport threads wait on socket readiness (UDP control and TCP listener)
+  or on a publish wakeup (bulk writer) instead of polling; idle nodes wake
+  only for their poll timeout (20-50 ms) and stop within that delay.
 
 ## Firewall / port table
 
@@ -85,7 +89,8 @@ both machines; see `bench/acceptance/README.md`.
 - Discovery is enabled per node with a non-zero `discovery_port` (for
   example `--discovery-port 7401`); `--discovery-port 0` disables it.
 - Beacons are broadcast every second; a discovered peer expires after 3
-  seconds of silence (`PEER_EXPIRY_NS`).
+  seconds of silence (`PEER_EXPIRY_NS`). Stopping a node sends a `BYE`
+  beacon so peers remove it immediately instead of waiting for expiry.
 - Some WiFi access points and switched networks drop multicast
   (`239.255.77.77`). If discovery does not find the peer, pass the other
   robot's host explicitly with `--peer <IP>`. Static peers never expire and

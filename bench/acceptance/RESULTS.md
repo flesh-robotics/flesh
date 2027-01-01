@@ -11,33 +11,33 @@
 
 | Metric | Flesh | ROS 2 single | ROS 2 multi |
 | --- | ---: | ---: | ---: |
-| Critical received | 446 | 214 | 129 |
-| Critical cycles | 600 | 440 | 391 |
-| Critical misses | 5 | 401 | 368 |
-| Critical jitter ns | 4304059 | 234180821 | 306122553 |
-| Critical max gap ns | 89508227 | 241946631 | 326322809 |
-| Critical p50 ns | 629006 | 7705260 | 7011205 |
-| Critical p99 ns | 2394958 | 227132715 | 363846475 |
-| Critical worst ns | 5181293 | 288665733 | 384613068 |
-| Tensor received | 50 | 41 | 28 |
-| Tensor bytes | 61440000 | 50380800 | 34406400 |
-| Tensor p50 ns | 3528315 | 56318006 | 68149509 |
-| Tensor p99 ns | 51309536 | 257367556 | 365235303 |
-| Tensor worst ns | 51309536 | 257367556 | 365235303 |
-| Inference processed | 48 | 41 | 28 |
-| Sender critical sent | 500 | 346 | 347 |
-| Sender tensor sent | 50 | 47 | 47 |
-| Sender CPU ms | 510.0 | 3340.0 | 3360.0 |
-| Receiver CPU ms | 205130.0 | 6180.0 | 6680.0 |
-| Sender peak RSS MiB | 3.6 | 78.9 | 112.7 |
-| Receiver peak RSS MiB | 5.2 | 80.4 | 84.4 |
-| Receiver wall s | 7.0 | 8.1 | 8.3 |
+| Critical received | 495 | 263 | 199 |
+| Critical cycles | 600 | 548 | 487 |
+| Critical misses | 0 | 383 | 405 |
+| Critical jitter ns | 1140820 | 94461248 | 150007430 |
+| Critical max gap ns | 20222172 | 156824978 | 162148058 |
+| Critical p50 ns | 25947 | 6311512 | 6132674 |
+| Critical p99 ns | 844201 | 110487245 | 181370089 |
+| Critical worst ns | 1342659 | 142843815 | 205687120 |
+| Tensor received | 50 | 42 | 39 |
+| Tensor bytes | 61440000 | 51609600 | 47923200 |
+| Tensor p50 ns | 954733 | 27091266 | 24837033 |
+| Tensor p99 ns | 16150103 | 168802956 | 167434634 |
+| Tensor worst ns | 16150103 | 168802956 | 167434634 |
+| Inference processed | 50 | 42 | 39 |
+| Sender critical sent | 500 | 433 | 429 |
+| Sender tensor sent | 50 | 49 | 50 |
+| Sender CPU ms | 110.0 | 2120.0 | 2260.0 |
+| Receiver CPU ms | 218250.0 | 5090.0 | 5690.0 |
+| Sender peak RSS MiB | 3.7 | 77.7 | 118.6 |
+| Receiver peak RSS MiB | 4.1 | 79.2 | 82.3 |
+| Receiver wall s | 7.1 | 7.2 | 7.3 |
 
 ## Pass rules
 
-- FAIL [1] Flesh critical misses == 0 in every trial (max misses 97)
-- PASS [2] median Flesh critical jitter 4304059 ns < ROS 2 single 234180821 ns and < ROS 2 multi 306122553 ns
-- PASS [3] median Flesh tensor p99 51309536 ns < ROS 2 single 257367556 ns and < ROS 2 multi 365235303 ns
+- FAIL [1] Flesh critical misses == 0 in every trial (max misses 20)
+- PASS [2] median Flesh critical jitter 1140820 ns < ROS 2 single 94461248 ns and < ROS 2 multi 150007430 ns
+- PASS [3] median Flesh tensor p99 16150103 ns < ROS 2 single 168802956 ns and < ROS 2 multi 167434634 ns
 - PASS [4] Flesh critical received > 0 and tensor received > 0 in every trial
 
 Overall: **FAIL**
@@ -53,12 +53,17 @@ Overall: **FAIL**
 
 ## Environment note
 
-This is a second full 30-trial run on the same machine after the desktop load had dropped
-(1-minute load average below 1). Rules 2-4 passed again; rule 1 still failed with a median of
-5 misses per 600 critical cycles (max 97, 7/30 trials clean). A standalone probe on this host
-with 31 spinner threads and no Flesh code also misses 10 ms/5 ms deadlines (1-20 misses per 600
-cycles), and adding three 1 ms polling threads raises that to 17-93 misses with worst delays up
-to 344 ms. The Flesh receiver's transport threads poll every 1 ms when idle; removing those
-wakeups is the next transport improvement. Two-host Ethernet/WiFi and `tc netem` runs could not
-be executed in this environment (single host, no root/CAP_NET_ADMIN, no second machine); the
-commands remain in bench/acceptance/README.md.
+This is the 30-trial run after the transport improvements (persistent bulk connections,
+event-driven control/bulk-listener waits, writer publish-wakeup, discovery BYE). Rules 2-4
+passed and the Flesh numbers improved substantially over the two earlier runs: median critical
+misses 0 (was 3-5; max 20, was 41-97), median critical jitter 1.14 ms (was 4.3 ms), median
+tensor p99 16.2 ms (was 51.3 ms), sender CPU 110 ms (was 510 ms), and 20/30 trials had zero
+misses. Rule 1 still fails because 10/30 trials had 1-20 misses. A standalone 31-spinner probe
+on this host without Flesh also misses occasionally, so the residual misses come from the
+shared desktop's background CPU use and the benchmark's 5 ms inference burn eating into the
+single spare core next to the 31 spinners, not from transport wakeups. A quiet host or robot
+hardware is still needed to confirm rule 1.
+
+Two-host Ethernet/WiFi and `tc netem` runs could not be executed in this environment (single
+host, no root/CAP_NET_ADMIN, no second machine); the commands remain in
+bench/acceptance/README.md.
