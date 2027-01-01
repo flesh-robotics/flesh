@@ -45,7 +45,18 @@ Publishing: 'Hello World: 2'
 ...
 ```
 
-Stop either side with Ctrl-C. To bound a run, use `--count N`:
+Both programs run until you end them (Ctrl-C in their shell); `--count 0`
+(the default) means no message limit. They can be started in either order:
+until the listener is up the talker's UDP sends are simply dropped, and
+once the listener starts it receives every message from then on. Stopping
+one side does not stop the other.
+
+If `blood` is not on `PATH` in a fresh shell, run
+`export PATH="$HOME/.local/bin:$PATH"` first, and make sure the shell is in
+the repository root (or build and run the binaries below, which need no
+`blood` at run time).
+
+To bound a run, use `--count N`:
 
 ```sh
 # terminal 1: exit after 5 messages
@@ -70,9 +81,11 @@ prints `talker/listener OK`.
 cd examples/talker_listener
 blood build talker_listener.listener.main -o .build/listener
 blood build talker_listener.talker.main -o .build/talker
-.build/listener &
-.build/talker
 ```
+
+Then run `.build/listener` in one shell and `.build/talker` in another
+(foreground in each); both run until Ctrl-C. The binaries work from any
+working directory.
 
 ## CLI options
 
