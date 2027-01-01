@@ -51,3 +51,12 @@ uint64_t flesh_shm_load_u64(uint64_t addr, uint64_t off) {
 void flesh_shm_store_u64(uint64_t addr, uint64_t off, uint64_t v) {
     __atomic_store_n((uint64_t *)(usize)(addr + off), v, __ATOMIC_RELEASE);
 }
+
+extern int32_t setsockopt(int32_t fd, int32_t level, int32_t optname, const void *optval, uint32_t optlen);
+
+int32_t flesh_shm_sockopt_reuse(int32_t fd) {
+    int32_t one = 1;
+    int32_t a = setsockopt(fd, 1 /* SOL_SOCKET */, 2 /* SO_REUSEADDR */, &one, 4);
+    int32_t b = setsockopt(fd, 1 /* SOL_SOCKET */, 15 /* SO_REUSEPORT */, &one, 4);
+    return (a == 0 && b == 0) ? 1 : 0;
+}

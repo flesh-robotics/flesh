@@ -83,7 +83,9 @@ blood test
 To try the basic talker/listener pair interactively, run
 `blood run talker_listener.listener.main` in one terminal and
 `blood run talker_listener.talker.main` in another (see
-`examples/talker_listener/README.md`).
+`examples/talker_listener/README.md`). Both nodes derive distinct default
+ids/ports from their names and find each other through UDP discovery on
+port 7401; `FLESH_*` environment variables override ids, ports and peers.
 
 Run the acceptance comparison on loopback (build the Flesh benchmark binary
 first):
@@ -137,8 +139,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Thr
 
 - `flesh.Node.open(name)` reads `FLESH_ROBOT_ID`, `FLESH_CONTROL_PORT`,
   `FLESH_BULK_PORT`, `FLESH_DISCOVERY_PORT`, `FLESH_PEERS` (all optional;
-  defaults: hash of name, 17460, 17463, 0, empty). The explicit
-  `flesh.Node.new(NodeConfig { ... })` API and
+  defaults: hash of name, derived 2xxxx/3xxxx ports, discovery 7401, empty
+  peers). The explicit `flesh.Node.new(NodeConfig { ... })` API and
   `advertise_with_schema`/`subscribe_with_schema` remain for advanced use.
 - `Lane.Critical` / `Lane.BestEffort` use the UDP control plane (payload ≤
   1024 bytes); tensors use the `Bulk` plane (TCP / same-host shared memory,

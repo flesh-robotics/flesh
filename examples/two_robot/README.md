@@ -40,8 +40,9 @@ FLESH_PEERS="127.0.0.1:17461:17462" \
 ## Two-host procedure
 
 Build on each robot (`blood build two_robot.main -o .build/two_robot` after
-running the message generator, or copy the binary). Default ports in this
-demo: A control 17460 / bulk 17463; B control 17461 / bulk 17462.
+running the message generator, or copy the binary). Ports used in this demo:
+A control 17460 / bulk 17463; B control 17461 / bulk 17462 (set through
+`FLESH_*` environment variables).
 
 On robot B:
 
@@ -71,19 +72,20 @@ Open ports in the firewall:
 
 `FLESH_PEERS` is a semicolon-separated list of `host:control_port:bulk_port`.
 Publishers send to the union of static peers and live discovered peers.
-Discovery uses UDP multicast on `FLESH_DISCOVERY_PORT` (beacons every second,
-3 s expiry, BYE on stop); if multicast is blocked on WiFi, keep the
-`FLESH_PEERS` static fallback on A and the demo still works. `robot-b` only
-subscribes, so it needs no `FLESH_PEERS`.
+Discovery uses UDP multicast on `FLESH_DISCOVERY_PORT` (default 7401;
+beacons every second, 3 s expiry, BYE on stop); if multicast is blocked on
+WiFi, set `FLESH_DISCOVERY_PORT=0` and keep the `FLESH_PEERS` static peer on
+A and the demo still works. `robot-b` only subscribes, so it needs no
+`FLESH_PEERS`.
 
 ### Environment variables
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `FLESH_ROBOT_ID` | hash of node name | unique robot id |
-| `FLESH_CONTROL_PORT` | 17460 | UDP control port |
-| `FLESH_BULK_PORT` | 17463 | TCP bulk port |
-| `FLESH_DISCOVERY_PORT` | 0 (off) | UDP discovery port |
+| `FLESH_CONTROL_PORT` | `20000 + hash(name) % 10000` | UDP control port |
+| `FLESH_BULK_PORT` | `30000 + hash(name) % 10000` | TCP bulk port |
+| `FLESH_DISCOVERY_PORT` | 7401 | UDP discovery port (0 = off) |
 | `FLESH_PEERS` | empty | static peers `host:control:bulk;...` |
 
 CLI: `two_robot <robot-a|robot-b> [--seconds N]` (`--seconds` defaults to

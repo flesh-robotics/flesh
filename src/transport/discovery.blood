@@ -258,8 +258,18 @@ pub fn multicast_interface() -> std.sys.Ipv4Addr needs { std.sys.Net } {
 
 /// Opens the node's discovery socket and, when the configured port differs from
 /// the well-known rendezvous port, an extra shared rendezvous socket if free.
-pub fn open_discovery(own_port: u16) -> DiscoverySockets needs { std.sys.Net } fails { std.sys.IoError } {
-    let own = std.sys.bind_udp(std.sys.SocketAddr.unspecified(own_port))?
+priv fn bind_reusable_udp(port: u16) -> std.os.Fd needs { std.sys.Net, FleshShm } fails { std.sys.IoError } {
+    let sock = std.sys.Net.socket(std.sys.IpFamily.V4, std.sys.SockKind.Datagram)?
+    let raw = std.os.into_raw(move sock)
+    let fd = std.os.from_raw(raw)
+    errdefer std.sys.Net.close_quiet(move fd)
+    let _ = FleshShm.sockopt_reuse(raw)
+    std.sys.Net.bind(fd, std.sys.SocketAddr.unspecified(port))?
+    fd
+}
+
+pub fn open_discovery(own_port: u16) -> DiscoverySockets needs { std.sys.Net, FleshShm } fails { std.sys.IoError } {
+    let own = bind_reusable_udp(own_port)?
     errdefer std.sys.Net.close_quiet(move own)
     std.sys.Net.set_nonblocking(own, true)?
     let iface = multicast_interface()
@@ -280,7 +290,7 @@ pub fn open_discovery(own_port: u16) -> DiscoverySockets needs { std.sys.Net } f
     let shared_separate: bool = false
     if own_port != DISCOVERY_PORT {
         let shared_opt: Option<std.os.Fd> = try {
-            let s = std.sys.bind_udp(std.sys.SocketAddr.unspecified(DISCOVERY_PORT))?
+            let s = bind_reusable_udp(DISCOVERY_PORT)?
             .Some(s)
         } catch {
             _ => .None,

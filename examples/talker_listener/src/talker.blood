@@ -103,10 +103,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Thr
                 pub.publish(move msg)?
                 true
             } catch {
-                _ => {
-                    print_line("talker: publish failed\n")
-                    false
-                },
+                _ => false,
             }
             if cfg.count > 0u64 && seq >= cfg.count {
                 running = false

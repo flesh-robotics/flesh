@@ -25,35 +25,44 @@ The script regenerates the message code, builds both programs into
 `--count 5` on loopback ports, checks the expected lines, and prints
 `talker/listener OK`.
 
-## Two-terminal walkthrough
+## Two-terminal walkthrough (no configuration)
 
-From the repository root, build once:
+From the repository root, run the listener in one terminal and the talker in
+another:
 
 ```sh
-cd examples/talker_listener
+# shell 1
+blood run talker_listener.listener.main
+
+# shell 2
+blood run talker_listener.talker.main
+```
+
+Each node derives its robot id and default ports from its name and discovery
+is on by default (UDP 7401), so the talker finds the listener within about a
+second; messages after that print `I heard: Hello World: N`. (The first one
+or two `Publishing:` lines can be emitted before discovery completes.) Both
+run until Ctrl-C.
+
+### Bounded run with explicit ports and static peer
+
+To exit automatically after N messages, give the two nodes explicit ports and
+point the talker at the listener (this is what `run_local.sh` does):
+
+```sh
 python3 ../../tools/pulsec.py --namespace talker_listener messages src/generated
 blood build talker_listener.listener.main -o .build/listener
 blood build talker_listener.talker.main -o .build/talker
-```
 
-Shell 1 (listener):
+# shell 1
+FLESH_ROBOT_ID=2 FLESH_CONTROL_PORT=17465 FLESH_BULK_PORT=17467 .build/listener --count 5
 
-```sh
-FLESH_ROBOT_ID=2 FLESH_CONTROL_PORT=17465 FLESH_BULK_PORT=17467 .build/listener
-```
-
-Shell 2 (talker; the static peer points at the listener):
-
-```sh
+# shell 2
 FLESH_ROBOT_ID=1 FLESH_CONTROL_PORT=17464 FLESH_BULK_PORT=17466 \
-FLESH_PEERS="127.0.0.1:17465:17467" .build/talker
+FLESH_PEERS="127.0.0.1:17465:17467" .build/talker --count 5
 ```
 
-The talker prints `Publishing: 'Hello World: N'` and the listener prints
-`I heard: Hello World: N`. Both run until Ctrl-C; `--count N` bounds a run.
-They can be started in either order (the talker's UDP datagrams are dropped
-until the listener binds its port). You can also run them with `blood run`
-from the repository root:
+You can also run them with `blood run` from the repository root:
 
 ```sh
 FLESH_ROBOT_ID=2 FLESH_CONTROL_PORT=17465 FLESH_BULK_PORT=17467 \
@@ -93,6 +102,7 @@ the return path). `FLESH_PEERS` supports several entries separated by `;`.
 | `run_local.sh` | regenerate + loopback smoke test |
 
 CLI: `talker [--count N]`, `listener [--count N]` (`0` = run until
-interrupted). Environment: `FLESH_ROBOT_ID`, `FLESH_CONTROL_PORT`,
-`FLESH_BULK_PORT`, `FLESH_DISCOVERY_PORT`, `FLESH_PEERS` (see
-`docs/USER_GUIDE.md`).
+interrupted). Environment (all optional): `FLESH_ROBOT_ID` (default hash of
+node name), `FLESH_CONTROL_PORT` / `FLESH_BULK_PORT` (default derived from
+the node name), `FLESH_DISCOVERY_PORT` (default 7401, `0` disables),
+`FLESH_PEERS` (default empty). See `docs/USER_GUIDE.md`.

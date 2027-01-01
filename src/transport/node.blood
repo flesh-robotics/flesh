@@ -255,19 +255,21 @@ priv fn open_peers() -> Vec<PeerConfig> needs { std.sys.Env } {
 /// Open a node with deployment defaults instead of hard-coded addresses.
 /// Environment variables (all optional):
 ///   FLESH_ROBOT_ID       unique robot id (default: hash of `name`)
-///   FLESH_CONTROL_PORT   UDP control port (default 17460)
-///   FLESH_BULK_PORT      TCP bulk port (default 17463)
-///   FLESH_DISCOVERY_PORT UDP discovery port, 0 = off (default 0)
+///   FLESH_CONTROL_PORT   UDP control port (default: 20000 + hash(name) % 10000)
+///   FLESH_BULK_PORT      TCP bulk port (default: 30000 + hash(name) % 10000)
+///   FLESH_DISCOVERY_PORT UDP discovery port, 0 = off (default 7401, shared
+///                        by all local nodes through SO_REUSEPORT)
 ///   FLESH_PEERS          static peers "host:control:bulk;host:control:bulk"
 pub fn Node.open(name: str) -> Node needs { std.sys.Env, std.sys.Net } fails { std.sys.IoError } {
     let hashed = schema_id(name)
     let default_id: u64 = if hashed == 0u64 { 1u64 } else { hashed }
+    let port_off = hashed % 10_000u64
     let robot_id = env_u64("FLESH_ROBOT_ID", default_id)
     let cfg = NodeConfig {
         robot_id,
-        control_port: env_u16("FLESH_CONTROL_PORT", 17460u16),
-        bulk_port: env_u16("FLESH_BULK_PORT", 17463u16),
-        discovery_port: env_u16("FLESH_DISCOVERY_PORT", 0u16),
+        control_port: env_u16("FLESH_CONTROL_PORT", (20_000u64 + port_off).to_u16()),
+        bulk_port: env_u16("FLESH_BULK_PORT", (30_000u64 + port_off).to_u16()),
+        discovery_port: env_u16("FLESH_DISCOVERY_PORT", 7401u16),
         peers: open_peers(),
     }
     Node.new(cfg)?

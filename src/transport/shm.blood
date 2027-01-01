@@ -22,6 +22,7 @@ pub shareable extern service FleshShm {
     fn read(addr: u64, off: u64, mut dst: [u8]) = "flesh_shm_read";
     fn load_u64(addr: u64, off: u64) -> u64 = "flesh_shm_load_u64";
     fn store_u64(addr: u64, off: u64, v: u64) = "flesh_shm_store_u64";
+    fn sockopt_reuse(fd: i32) -> i32 = "flesh_shm_sockopt_reuse";
 }
 
 pub const SHM_MAGIC: u64 = 0x464C53484D303031;

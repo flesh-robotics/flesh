@@ -146,3 +146,15 @@ test "bye beacon removes a stopped peer" {
         run.stop()
     }
 }
+
+test "Node.open defaults let two named nodes share discovery on one host" {
+    provide { std.sys.Env.Empty, std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.SystemFs, FleshShm } {
+        let a = Node.open("flesh_default_node_a")?
+        let a_run = a.start()?
+        defer a_run.stop()
+        let b = Node.open("flesh_default_node_b")?
+        let b_run = b.start()?
+        defer b_run.stop()
+        assert true
+    }
+}

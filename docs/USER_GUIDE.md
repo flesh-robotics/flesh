@@ -114,14 +114,18 @@ variables with defaults:
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `FLESH_ROBOT_ID` | 64-bit hash of `name` | unique robot id (set per robot) |
-| `FLESH_CONTROL_PORT` | `17460` | node's UDP control port |
-| `FLESH_BULK_PORT` | `17463` | node's TCP bulk port |
-| `FLESH_DISCOVERY_PORT` | `0` (off) | UDP discovery port (e.g. `7401`) |
+| `FLESH_CONTROL_PORT` | `20000 + hash(name) % 10000` | node's UDP control port |
+| `FLESH_BULK_PORT` | `30000 + hash(name) % 10000` | node's TCP bulk port |
+| `FLESH_DISCOVERY_PORT` | `7401` | UDP discovery port; `0` disables discovery |
 | `FLESH_PEERS` | empty | static peers, `host:control:bulk;host:control:bulk` |
 
-Deployment (a launch script, systemd unit, container env) owns addresses and
-ports; the node code only names itself. `Node.open` fails with
-`std.sys.IoError` if the ports cannot be bound.
+Because ids and ports default to hashes of the node name, differently named
+nodes on one host run side by side without configuration, and on a LAN they
+discover each other through UDP multicast on port 7401 (the discovery socket
+uses `SO_REUSEPORT`, so several local nodes can share the port).
+Deployment (a launch script, systemd unit, container env) can override
+addresses and ports; the node code only names itself. `Node.open` fails
+with `std.sys.IoError` if the ports cannot be bound.
 
 ### Publishing and subscribing
 
@@ -158,11 +162,11 @@ match sub.take() {                                                // non-blockin
 
 ## 4. Wiring robots in deployment
 
-- Each robot process needs a distinct `FLESH_ROBOT_ID` (or distinct node
-  names) and its own ports if several nodes share a host.
-- Either set `FLESH_DISCOVERY_PORT=7401` on all robots on the same LAN
-  (multicast beacons, 1 s interval, 3 s expiry, BYE on stop) or list static
-  peers in `FLESH_PEERS`. Static peers work when multicast is blocked.
+- Give each robot a distinct node name (ports and ids derive from it), or
+  set `FLESH_ROBOT_ID`, `FLESH_CONTROL_PORT` and `FLESH_BULK_PORT` explicitly.
+- Discovery is on by default on UDP 7401 (multicast beacons, 1 s interval,
+  3 s expiry, BYE on stop). If multicast is blocked, set `FLESH_DISCOVERY_PORT=0`
+  and list static peers in `FLESH_PEERS` (`host:control:bulk;...`).
 - Both sides must use the same message definition (same generated schema id),
   topic name and lane.
 
@@ -186,4 +190,8 @@ FLESH_CONTROL_PORT=17476 FLESH_BULK_PORT=17477 ./examples/minimal_node/.build/mi
 
 ./examples/talker_listener/run_local.sh
 ./examples/two_robot/run_local.sh
+
+# no-config two-terminal pair (discovery on 7401, ports derived from names)
+blood run talker_listener.listener.main
+blood run talker_listener.talker.main
 ```

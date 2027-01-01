@@ -28,9 +28,9 @@ after running the generator with `python3 ../../tools/pulsec.py --namespace mini
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `FLESH_ROBOT_ID` | hash of node name | unique robot id |
-| `FLESH_CONTROL_PORT` | 17460 | UDP control port |
-| `FLESH_BULK_PORT` | 17463 | TCP bulk port |
-| `FLESH_DISCOVERY_PORT` | 0 (off) | UDP discovery port |
+| `FLESH_CONTROL_PORT` | `20000 + hash(name) % 10000` | UDP control port |
+| `FLESH_BULK_PORT` | `30000 + hash(name) % 10000` | TCP bulk port |
+| `FLESH_DISCOVERY_PORT` | 7401 | UDP discovery port (0 = off) |
 | `FLESH_PEERS` | empty | static peers `host:control:bulk;host:control:bulk` |
 
 Example with a listener on loopback:
