@@ -40,27 +40,15 @@ pub enum FrameError {
 }
 
 pub fn checksum32_start() -> u32 {
-    0xFFFFFFFF
+    0
 }
 
 pub fn checksum32_update(acc: u32, data: [u8]) -> u32 {
-    let crc = acc
-    let i: u64 = 0
-    while i < data.len() {
-        crc = crc ^ data[i].to_u32()
-        let k: u32 = 0
-        while k < 8 {
-            let mask: u32 = if (crc & 1) == 1 { 0xFFFFFFFF } else { 0 }
-            crc = (crc >> 1) ^ (0xEDB88320 & mask)
-            k += 1
-        }
-        i += 1
-    }
-    crc
+    std.hash.crc32_from(acc, data)
 }
 
 pub fn checksum32_finish(acc: u32) -> u32 {
-    acc ^ 0xFFFFFFFF
+    acc
 }
 
 pub fn checksum32(data: [u8]) -> u32 {

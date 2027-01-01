@@ -300,10 +300,9 @@ priv fn read_append_raw(raw: i32, mut buf: std.bytes.Bytes, want: u64) -> ReadSt
         return .Moved
     }
     let need = want - buf.len()
-    let max = if need > 65536u64 { 65536u64 } else { need }
     let f = std.os.from_raw(raw)
     let res: ReadStep = try {
-        let n = std.sys.Net.recv_upto(f, mut buf, max)?
+        let n = std.sys.Net.recv_upto(f, mut buf, need)?
         if n == 0 { .Closed } else { .Moved }
     } catch {
         err => match err.kind {
