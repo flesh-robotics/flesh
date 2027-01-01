@@ -676,7 +676,6 @@ priv fn usage() needs { std.sys.Stdio } {
     eprint("  ${cyan("flesh topic echo")} <topic> [--once|--count N] [--timeout-ms N]\n")
     eprint("  ${cyan("flesh topic hz")} <topic> [--count N] [--timeout-ms N]\n")
     eprint("\n${bold("Other")}\n")
-    eprint("  ${cyan("flesh completion")} <bash|zsh|fish>\n")
     eprint("  ${cyan("flesh help")}\n")
     eprint("\n${dim("DIR defaults to `.`; packages are found recursively via package.blood.")}\n")
 }

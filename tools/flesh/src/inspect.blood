@@ -512,35 +512,14 @@ pub fn cmd_topic_list_active(argv: Vec<str>) -> u8 needs {
     }
     let base = parsed.0
     let timeout_ms = parsed.1
-    let known = collect_known_nodes(base)
-    let static_topics = match collect_topics(base) {
-        .Some(t) => t,
-        .None => return 1u8,
-    }
     let obs = match observe_session(base, timeout_ms) {
         .Some(o) => o,
         .None => return 1u8,
     }
-    let active_packages = Vec.new<str>()
-    let ni: u64 = 0u64
-    while ni < obs.nodes.len() {
-        let pkg = known_node_package(known, obs.nodes[ni].robot_id)
-        if std.text.len(pkg) > 0u64 {
-            let seen: bool = false
-            let k: u64 = 0u64
-            while k < active_packages.len() {
-                if active_packages[k] == pkg {
-                    seen = true
-                }
-                k += 1u64
-            }
-            if !seen {
-                active_packages.push(pkg)
-            }
-        }
-        ni += 1u64
+    if obs.topics.len() == 0u64 {
+        say("${yellow("No active topics found")} ${dim("(waited ${timeout_ms} ms)")}\n")
+        return 0u8
     }
-    let seen_names = Vec.new<str>()
     let rows = Vec.new<Vec<str>>()
     let ti: u64 = 0u64
     while ti < obs.topics.len() {
@@ -553,38 +532,7 @@ pub fn cmd_topic_list_active(argv: Vec<str>) -> u8 needs {
         row.push("${t.senders.len()}")
         row.push("${t.frames}")
         rows.push(row)
-        seen_names.push(t.name.clone())
         ti += 1u64
-    }
-    let si: u64 = 0u64
-    while si < static_topics.len() {
-        let st = static_topics[si]
-        let pkg_active = {
-            let found = false
-            let k: u64 = 0u64
-            while k < active_packages.len() {
-                if active_packages[k] == st.package {
-                    found = true
-                }
-                k += 1u64
-            }
-            found
-        }
-        if pkg_active && !name_in_list_local(seen_names, st.name) {
-            let row = Vec.new<str>()
-            row.push(st.name.clone())
-            row.push(st.message.clone())
-            row.push(st.lane.clone())
-            row.push("-".clone())
-            row.push("-".clone())
-            rows.push(row)
-            seen_names.push(st.name.clone())
-        }
-        si += 1u64
-    }
-    if rows.len() == 0u64 {
-        say("${yellow("No active topics found")} ${dim("(waited ${timeout_ms} ms)")}\n")
-        return 0u8
     }
     let headers: Vec<str> = [
         "TOPIC".clone(),
