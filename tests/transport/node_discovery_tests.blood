@@ -4,7 +4,7 @@ namespace flesh
 pub struct DiscCmd { pub seq: u64 }
 
 test "two nodes discover each other over loopback multicast and exchange a message" {
-    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live } {
+    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live } {
         let no_peers: Vec<PeerConfig> = []
         let b_cfg = NodeConfig { robot_id: 2, control_port: 17451, bulk_port: 17452, discovery_port: 17440, peers: no_peers }
         let b = Node.new(b_cfg)?
@@ -51,7 +51,7 @@ priv fn hot_publish(mut p: Publisher<DiscCmd>) -> bool needs { std.sys.Net, std.
 }
 
 test "steady-state publish with a live peer allocates nothing" {
-    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live } {
+    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live } {
         let tx = std.sys.bind_udp(std.sys.SocketAddr.unspecified(0u16))?
         defer std.sys.Net.close_quiet(move tx)
         let no_peers: Vec<PeerConfig> = []
@@ -80,5 +80,69 @@ test "steady-state publish with a live peer allocates nothing" {
         run.stop()
         let _ = pub_a.publish(DiscCmd { seq: 1u64 })?
         assert hot_publish(mut pub_a)
+    }
+}
+
+priv fn publish_refused_no_peers(mut p: Publisher<DiscCmd>) -> bool needs { std.sys.Net, std.sys.Clock } {
+    try {
+        p.publish(DiscCmd { seq: 2u64 })?
+        false
+    } catch {
+        PublishError.NoPeers => true,
+        PublishError.TooLarge => false,
+        PublishError.LaneNotDatagram => false,
+        PublishError.SendFailed => false,
+    }
+}
+
+test "bye beacon removes a stopped peer" {
+    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live } {
+        let tx = std.sys.bind_udp(std.sys.SocketAddr.unspecified(0u16))?
+        defer std.sys.Net.close_quiet(move tx)
+        let no_peers: Vec<PeerConfig> = []
+        let cfg = NodeConfig { robot_id: 3u64, control_port: 17455u16, bulk_port: 17456u16, discovery_port: 17454u16, peers: no_peers }
+        let a = Node.new(cfg)?
+        let pub_a: Publisher<DiscCmd> = try {
+            a.advertise<DiscCmd>("cmd", .Critical, 0x1111)?
+        } catch {
+            err => { let _ = err; a.release(); assert false; return },
+        }
+        defer pub_a.release()
+        let run = a.start()?
+        let dest = std.sys.SocketAddr.localhost(17454u16)
+        let hello = encode_beacon(Beacon { kind: BEACON_KIND, robot_id: 9u64, control_port: 17457u16, bulk_port: 17458u16 })
+        let bye = encode_beacon(Beacon { kind: BYE_KIND, robot_id: 9u64, control_port: 17457u16, bulk_port: 17458u16 })
+        let sent_hello: bool = try {
+            let _ = std.sys.Net.send_to(tx, dest, hello.view_of())?
+            true
+        } catch {
+            _ => false
+        }
+        if !sent_hello {
+            run.stop()
+            assert false
+            return
+        }
+        std.time.sleep(std.time.millis(150))
+        let first_ok: bool = try {
+            pub_a.publish(DiscCmd { seq: 1u64 })?
+            true
+        } catch {
+            _ => false
+        }
+        let sent_bye: bool = try {
+            let _ = std.sys.Net.send_to(tx, dest, bye.view_of())?
+            true
+        } catch {
+            _ => false
+        }
+        if !first_ok || !sent_bye {
+            run.stop()
+            assert false
+            return
+        }
+        std.time.sleep(std.time.millis(150))
+        assert publish_refused_no_peers(mut pub_a)
+        run.stop()
     }
 }

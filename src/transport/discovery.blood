@@ -150,6 +150,30 @@ pub fn PeerTable.expire(mut t: PeerTable, now_ns: u64) -> Vec<PeerInfo> {
     removed
 }
 
+pub fn PeerTable.remove(mut t: PeerTable, robot_id: u64) -> bool {
+    let idx: u64 = 0
+    let found: bool = false
+    let i: u64 = 0
+    while i < t.entries.len() {
+        let v = t.entries.view_of()
+        if v[i].robot_id == robot_id {
+            idx = i
+            found = true
+        }
+        i += 1u64
+    }
+    if !found {
+        return false
+    }
+    let removed: bool = try {
+        Vec.remove<PeerInfo>(mut t.entries, idx)?
+        true
+    } catch {
+        _ => false
+    }
+    removed
+}
+
 pub fn PeerTable.len(t: view PeerTable) -> u64 {
     t.entries.len()
 }
@@ -384,21 +408,30 @@ priv fn drain_discovery(
                     }
                     match decoded {
                         .Some(b) => {
-                            if b.robot_id != robot_id && b.kind == BEACON_KIND {
-                                let host = info.addr.ip().text()
-                                let seen = monotonic_ns()
-                                let pinfo = PeerInfo {
-                                    robot_id: b.robot_id,
-                                    host,
-                                    control_port: b.control_port,
-                                    bulk_port: b.bulk_port,
-                                    last_seen_ns: seen,
+                            if b.robot_id != robot_id {
+                                if b.kind == BEACON_KIND {
+                                    let host = info.addr.ip().text()
+                                    let seen = monotonic_ns()
+                                    let pinfo = PeerInfo {
+                                        robot_id: b.robot_id,
+                                        host,
+                                        control_port: b.control_port,
+                                        bulk_port: b.bulk_port,
+                                        last_seen_ns: seen,
+                                    }
+                                    let _ = peers.with_mutex(|mut t: PeerTable| -> bool {
+                                        PeerTable.upsert(mut t, move pinfo)
+                                        true
+                                    })
+                                    bump_peer_gen(gen)
+                                } else if b.kind == BYE_KIND {
+                                    let removed = peers.with_mutex(|mut t: PeerTable| -> bool {
+                                        PeerTable.remove(mut t, b.robot_id)
+                                    })
+                                    if removed {
+                                        bump_peer_gen(gen)
+                                    }
                                 }
-                                let _ = peers.with_mutex(|mut t: PeerTable| -> bool {
-                                    PeerTable.upsert(mut t, move pinfo)
-                                    true
-                                })
-                                bump_peer_gen(gen)
                             }
                             note_source(mut sources, info.addr)
                         }
@@ -467,6 +500,17 @@ pub fn discovery_loop(move args: DiscoveryArgs) needs { std.sys.Net, std.sys.Clo
             }
             std.time.sleep(std.time.nanos(1_000_000))
         }
+    }
+    let bye = encode_beacon(Beacon { kind: BYE_KIND, robot_id, control_port, bulk_port })
+    let _ = raw_send_to(own_raw, group_own, bye.view_of())
+    if own_port != DISCOVERY_PORT {
+        let _ = raw_send_to(own_raw, group_shared, bye.view_of())
+    }
+    let sv = sources.view_of()
+    let bi: u64 = 0
+    while bi < sv.len() {
+        let _ = raw_send_to(own_raw, sv[bi], bye.view_of())
+        bi += 1u64
     }
     cleanup_discovery_args(DiscoveryArgs {
         robot_id,

@@ -31,3 +31,15 @@ test "peer table upserts, gets, and expires at the boundary" {
     assert removed2.len() == 1 && removed2[0].robot_id == 1
     assert table.len() == 0
 }
+
+test "peer table removes a peer by robot id" {
+    let t = PeerTable.new()
+    t.upsert(PeerInfo { robot_id: 1, host: "127.0.0.1", control_port: 1, bulk_port: 2, last_seen_ns: 0 })
+    t.upsert(PeerInfo { robot_id: 2, host: "127.0.0.1", control_port: 3, bulk_port: 4, last_seen_ns: 0 })
+    assert t.remove(1)
+    assert t.len() == 1
+    assert t.get(1) == .None
+    assert t.get(2) is .Some(_)
+    assert !t.remove(1)
+    assert t.len() == 1
+}

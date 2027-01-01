@@ -1,7 +1,7 @@
 namespace flesh
 
 test "tensor crosses loopback bulk plane intact" {
-    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live } {
+    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live } {
         let peers_b: Vec<PeerConfig> = []
         let b_cfg = NodeConfig { robot_id: 2, control_port: 17420, bulk_port: 17421, discovery_port: 0, peers: peers_b }
         let b = Node.new(b_cfg)?
@@ -42,7 +42,7 @@ test "tensor crosses loopback bulk plane intact" {
 }
 
 test "bulk newest wins and unread tensors are superseded" {
-    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live } {
+    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live } {
         let peers_b: Vec<PeerConfig> = []
         let b_cfg = NodeConfig { robot_id: 2, control_port: 17424, bulk_port: 17425, discovery_port: 0, peers: peers_b }
         let b = Node.new(b_cfg)?
@@ -89,7 +89,7 @@ test "bulk newest wins and unread tensors are superseded" {
 }
 
 test "partially sent bulk frame is completed before offering" {
-    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live } {
+    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live } {
         let peers_b: Vec<PeerConfig> = []
         let b_cfg = NodeConfig { robot_id: 2, control_port: 17428, bulk_port: 17429, discovery_port: 0, peers: peers_b }
         let b = Node.new(b_cfg)?
@@ -139,7 +139,7 @@ test "partially sent bulk frame is completed before offering" {
 }
 
 test "unreachable bulk peer never blocks publish" {
-    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live } {
+    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live } {
         let peers_a: Vec<PeerConfig> = [PeerConfig { robot_id: 2, host: "127.0.0.1", control_port: 17498, bulk_port: 17499 }]
         let a_cfg = NodeConfig { robot_id: 1, control_port: 0, bulk_port: 0, discovery_port: 0, peers: peers_a }
         let a = Node.new(a_cfg)?
@@ -173,7 +173,7 @@ test "meta encode/decode round-trips and rejects bad tags" {
 }
 
 test "stalled bulk peer times out instead of blocking the writer" {
-    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live } {
+    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(17432), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
         let peers_a: Vec<PeerConfig> = [PeerConfig { robot_id: 2u64, host: "127.0.0.1", control_port: 17430u16, bulk_port: 17432u16 }]
@@ -192,5 +192,159 @@ test "stalled bulk peer times out instead of blocking the writer" {
         pub_a.publish(move t)?
         std.time.sleep(std.time.millis(900))
         assert pub_a.stats().sent == 0
+    }
+}
+
+struct ConnectionCountArgs {
+    raw: i32,
+    duration_ns: u64,
+}
+
+priv fn close_raw_fd(raw: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(raw)
+    std.sys.Net.close_quiet(move f)
+}
+
+priv fn connection_counter(move args: ConnectionCountArgs) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let ConnectionCountArgs { raw, duration_ns } = move args
+    let listener = std.os.from_raw(raw)
+    let accepted = Vec.new<i32>()
+    let t0 = monotonic_ns()
+    let running: bool = true
+    while running {
+        let next: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept_nonblocking(listener)?)
+        } catch {
+            _ => .None,
+        }
+        match next {
+            .Some(c) => {
+                let craw = std.os.into_raw(move c)
+                accepted.push(craw)
+            }
+            .None => {
+                if monotonic_ns() - t0 >= duration_ns {
+                    running = false
+                } else {
+                    std.time.sleep(std.time.nanos(2_000_000u64))
+                }
+            }
+        }
+    }
+    let count = accepted.len()
+    let i: u64 = 0
+    while i < accepted.len() {
+        close_raw_fd(accepted[i])
+        i += 1u64
+    }
+    std.sys.Net.close_quiet(move listener)
+    count
+}
+
+test "bulk keeps one TCP connection across frames" {
+    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live } {
+        let listener: std.os.Fd = try {
+            std.sys.Net.listen(std.sys.SocketAddr.localhost(17444), std.sys.ListenOptions {})?
+        } catch {
+            _ => {
+                assert false
+                return
+            },
+        }
+        let nb_ok: bool = try {
+            std.sys.Net.set_nonblocking(listener, true)?
+            true
+        } catch {
+            _ => false
+        }
+        if !nb_ok {
+            std.sys.Net.close_quiet(move listener)
+            assert false
+            return
+        }
+        let lraw = std.os.into_raw(move listener)
+        let peers_a: Vec<PeerConfig> = [PeerConfig { robot_id: 2u64, host: "127.0.0.1", control_port: 17447u16, bulk_port: 17444u16 }]
+        let a_cfg = NodeConfig { robot_id: 1u64, control_port: 17445u16, bulk_port: 17446u16, discovery_port: 0u16, peers: peers_a }
+        let a: Node = try {
+            Node.new(a_cfg)?
+        } catch {
+            _ => {
+                close_raw_fd(lraw)
+                assert false
+                return
+            },
+        }
+        let pub_a: TensorPublisher = try {
+            a.advertise_tensor("camera")?
+        } catch {
+            err => {
+                let _ = err
+                close_raw_fd(lraw)
+                a.release()
+                assert false
+                return
+            },
+        }
+        defer pub_a.release()
+        let run: RunningNode = try {
+            a.start()?
+        } catch {
+            _ => {
+                close_raw_fd(lraw)
+                assert false
+                return
+            },
+        }
+        defer run.stop()
+        let s1: Vec<u64> = [2u64, 2u64]
+        let t1 = Tensor.zeros(DType.F32, move s1)?
+        let s2: Vec<u64> = [2u64, 2u64]
+        let t2 = Tensor.zeros(DType.F32, move s2)?
+        let s3: Vec<u64> = [2u64, 2u64]
+        let t3 = Tensor.zeros(DType.F32, move s3)?
+        let largs = ConnectionCountArgs { raw: lraw, duration_ns: 1_300_000_000u64 }
+        let lt: std.sys.Thread<u64> = match std.sys.Thread.spawn(move largs, { move x => connection_counter(move x) }) {
+            Result.Ok(t) => t,
+            Result.Err(e) => {
+                let _ = e
+                close_raw_fd(lraw)
+                assert false
+                return
+            },
+        }
+        std.time.sleep(std.time.millis(20))
+        let failed: bool = false
+        let _ = try {
+            pub_a.publish(move t1)?
+            true
+        } catch {
+            _ => {
+                failed = true
+                false
+            },
+        }
+        std.time.sleep(std.time.millis(80))
+        let _ = try {
+            pub_a.publish(move t2)?
+            true
+        } catch {
+            _ => {
+                failed = true
+                false
+            },
+        }
+        std.time.sleep(std.time.millis(80))
+        let _ = try {
+            pub_a.publish(move t3)?
+            true
+        } catch {
+            _ => {
+                failed = true
+                false
+            },
+        }
+        let count = std.sys.Thread.join(move lt)
+        assert !failed
+        assert count == 1
     }
 }

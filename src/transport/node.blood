@@ -67,6 +67,9 @@ pub struct Node {
     priv tcp: std.os.Fd,
     priv peers: Shared<std.sync.Mutex<PeerTable>>,
     priv peer_gen: Shared<std.sync.Atomic<u64>>,
+    priv bulk_wake_chan: std.sync.Channel<u8>,
+    priv bulk_wake_tx: std.sync.Sink<u8>,
+    priv bulk_wake_rx: std.sync.Receiver<u8>,
     priv entries: Vec<TopicDef>,
     priv routes: Vec<SubRoute>,
     priv tensor_routes: Vec<TensorRoute>,
@@ -167,6 +170,9 @@ pub fn Node.new(config: NodeConfig) -> Node needs { std.sys.Net } fails { std.sy
     errdefer std.sys.Net.close_quiet(move tcp)
     let peers = std.sync.Shared.new_mutex<PeerTable>(PeerTable.new())
     let peer_gen = std.sync.Shared.new_atomic<u64>(0u64)
+    let bulk_wake_chan = std.sync.Channel.new<u8>(1u64)
+    let bulk_wake_tx = bulk_wake_chan.sink()
+    let bulk_wake_rx = bulk_wake_chan.with_receiver(|r: std.sync.Receiver<u8>| -> std.sync.Receiver<u8> { r.share() })
     let cfg = NodeConfig {
         robot_id: config.robot_id,
         control_port: config.control_port,
@@ -180,6 +186,9 @@ pub fn Node.new(config: NodeConfig) -> Node needs { std.sys.Net } fails { std.sy
         tcp,
         peers,
         peer_gen,
+        bulk_wake_chan,
+        bulk_wake_tx,
+        bulk_wake_rx,
         entries: Vec.new<TopicDef>(),
         routes: Vec.new<SubRoute>(),
         tensor_routes: Vec.new<TensorRoute>(),
@@ -243,13 +252,13 @@ pub fn Node.advertise_tensor(mut n: Node, name: str) -> TensorPublisher fails { 
         stats: Shared.share(stats),
         peer_count,
         peers: Shared.share(n.peers),
+        wake: n.bulk_wake_tx.share(),
     }
     n.tensor_sends.push(BulkSendRoute {
         topic_id: tid,
         schema_id: sid,
         sender_id: n.config.robot_id,
         static_dests: dests,
-        peers: Shared.share(n.peers),
         queue,
         stats,
     })
@@ -272,11 +281,14 @@ pub fn Node.subscribe_tensor(mut n: Node, name: str) -> TensorSubscriber fails {
 }
 
 pub fn Node.release(move n: Node) needs { std.sys.Net } {
-    let Node { fd, tcp, peers, peer_gen, routes, tensor_routes, tensor_sends, .. } = move n
+    let Node { fd, tcp, peers, peer_gen, bulk_wake_chan, bulk_wake_tx, bulk_wake_rx, routes, tensor_routes, tensor_sends, .. } = move n
     std.sys.Net.close_quiet(move fd)
     std.sys.Net.close_quiet(move tcp)
     std.sync.Shared.release_mutex(move peers)
     std.sync.Shared.release_atomic(move peer_gen)
+    std.sync.Channel.release(move bulk_wake_chan)
+    std.sync.Sink.release(move bulk_wake_tx)
+    std.sync.Receiver.release(move bulk_wake_rx)
     Vec.drain_with<SubRoute>(move routes, |move r: SubRoute| {
         let SubRoute { tx, stats, .. } = move r
         LatestProducer.release(move tx)
@@ -288,9 +300,8 @@ pub fn Node.release(move n: Node) needs { std.sys.Net } {
         Shared.release(move stats)
     })
     Vec.drain_with<BulkSendRoute>(move tensor_sends, |move r: BulkSendRoute| {
-        let BulkSendRoute { queue, peers, stats, .. } = move r
+        let BulkSendRoute { queue, stats, .. } = move r
         std.sync.Shared.release_mutex(move queue)
-        std.sync.Shared.release_mutex(move peers)
         Shared.release(move stats)
     })
 }
@@ -299,7 +310,7 @@ priv fn cleanup_spawn_args(move args: RecvArgs) needs { std.sys.Net } {
     cleanup_recv_args(move args)
 }
 
-priv fn spawn_recv(move args: RecvArgs) -> std.sys.Thread<()> needs { std.sys.Threads, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+priv fn spawn_recv(move args: RecvArgs) -> std.sys.Thread<()> needs { std.sys.Threads, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError } {
     match std.sys.Thread.spawn(move args, { move a => recv_loop(move a) }) {
         Result.Ok(t) => t,
         Result.Err(err) => {
@@ -310,8 +321,8 @@ priv fn spawn_recv(move args: RecvArgs) -> std.sys.Thread<()> needs { std.sys.Th
     }
 }
 
-pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Threads, std.sys.Clock } fails { std.sys.IoError } {
-    let Node { config, fd, tcp, peers, peer_gen, routes, tensor_routes, tensor_sends, .. } = move n
+pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Threads, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError } {
+    let Node { config, fd, tcp, peers, peer_gen, bulk_wake_chan, bulk_wake_tx, bulk_wake_rx, routes, tensor_routes, tensor_sends, .. } = move n
     let robot_id = config.robot_id
     let control_port = config.control_port
     let bulk_port = config.bulk_port
@@ -319,7 +330,15 @@ pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Thre
     let stop = std.sync.Shared.new_atomic<u32>(0u32)
     let udp_args = RecvArgs { fd, routes, stop: std.sync.Shared.share(stop) }
     let bulk_args = BulkListenArgs { listener: tcp, routes: tensor_routes, stop: std.sync.Shared.share(stop) }
-    let writer_args = BulkWriterArgs { routes: tensor_sends, stop: std.sync.Shared.share(stop) }
+    let writer_args = BulkWriterArgs {
+        routes: tensor_sends,
+        peers: Shared.share(peers),
+        gen: Shared.share(peer_gen),
+        sender_id: robot_id,
+        wake_chan: bulk_wake_chan,
+        wake: bulk_wake_rx,
+        stop: std.sync.Shared.share(stop),
+    }
     let handle: std.sys.Thread<()> = try {
         spawn_recv(move udp_args)?
     } catch {
@@ -328,6 +347,7 @@ pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Thre
             cleanup_bulk_writer_args(move writer_args)
             std.sync.Shared.release_mutex(move peers)
             std.sync.Shared.release_atomic(move peer_gen)
+            std.sync.Sink.release(move bulk_wake_tx)
             std.sync.Shared.release_atomic(move stop)
             fail err
         },
@@ -341,6 +361,7 @@ pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Thre
             let _ = std.sys.Thread.join(move handle)
             std.sync.Shared.release_mutex(move peers)
             std.sync.Shared.release_atomic(move peer_gen)
+            std.sync.Sink.release(move bulk_wake_tx)
             std.sync.Shared.release_atomic(move stop)
             fail err
         },
@@ -354,10 +375,12 @@ pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Thre
             let _ = std.sys.Thread.join(move handle)
             std.sync.Shared.release_mutex(move peers)
             std.sync.Shared.release_atomic(move peer_gen)
+            std.sync.Sink.release(move bulk_wake_tx)
             std.sync.Shared.release_atomic(move stop)
             fail err
         },
     }
+    std.sync.Sink.release(move bulk_wake_tx)
     if discovery_port == 0u16 {
         std.sync.Shared.release_mutex(move peers)
         std.sync.Shared.release_atomic(move peer_gen)
