@@ -554,10 +554,12 @@ flesh topic hz chatter --count 5
   nodes are included. `topic info` shows topic id, message/schema, lane,
   packages, active publishers/subscribers (by node name and id) and frame
   count.
-- `flesh topic pub` flags: `--rate HZ` (default 1), `--count N` (default 1;
-  `0` runs until interrupted), `--lane critical|best-effort` (otherwise
-  inferred from source `advertise`/`subscribe` calls), `--peer HOST:PORT`
-  (repeatable; also reads `FLESH_PEERS`), `--discovery-ms N` (default 1300).
+- `flesh topic pub` flags: `--rate HZ` (default 1), `--count N` (default `0`
+  = publish continuously at `--rate` until interrupted; positive `N` stops
+  after `N` messages, e.g. `--count 1` for a single publish), `--lane
+  critical|best-effort` (otherwise inferred from source `advertise`/`subscribe`
+  calls), `--peer HOST:PORT` (repeatable; also reads `FLESH_PEERS`),
+  `--discovery-ms N` (default 1300).
 - `flesh topic echo` flags: `--once`/`--count N` (default endless),
   `--timeout-ms N`. Pulse decodes frames whose schema id matches a message in
   the workspace.
