@@ -609,6 +609,10 @@ commands and subcommands (`list`, `pub`, `echo`, `hz`, `info`, `launch`,
 flags, flagged option values (`--lane critical|best-effort`), Pulse/message
 names, topic names, active node names/ids for `node info`/`param`, active
 parameter names for `param get/set`, active service names for
-`service type/info/call`, and local `Package.Service` names for the second
-`service call` argument (active metadata from the live discovery cache).
+`service type/info/call`, local `Package.Service` names for the second
+`service call` argument (active metadata from the live discovery cache), and
+partial JSON request fields/booleans for `topic pub` and `service call`
+using the local `.pulse`/`.srv` definitions (including nested message fields
+and arrays of messages). JSON completion fits tool-style aliases; quote JSON
+arguments with single quotes in bash, e.g. `'{"a": 2}'`.
 
