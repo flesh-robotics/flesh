@@ -221,6 +221,29 @@ package/node to its entry (for example `talker_listener talker` →
 program. The old `flesh run <entry-symbol>` form remains accepted as a
 fallback.
 
+### Loading workspaces per terminal
+
+Flesh does not need a ROS-style setup script. Run commands from inside a
+workspace and `flesh` discovers `workspace.blood`; to use a workspace from any
+directory, or to run nodes from several workspaces in the same terminal, load
+it into that terminal:
+
+```sh
+flesh workspace add /path/to/workspace
+flesh workspace list
+flesh workspace remove /path/to/workspace
+flesh workspace clear
+```
+
+The list is stored per terminal shell process, so separate terminal windows,
+tmux panes, and SSH sessions keep independent setups. `add` puts the workspace
+at highest priority (adding it again moves it to the front). With active
+workspaces, `flesh run <package> <node>` searches them in priority order from
+any directory and uses the first workspace containing the package; `flesh
+list`, `flesh pulse ...`, `flesh topic ...`, and completion also read from the
+active workspaces. A terminal with no loaded workspaces falls back to the
+current-directory workspace discovery described above.
+
 ## 7. Inspect packages, Pulses and topics
 
 ```sh
