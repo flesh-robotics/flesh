@@ -163,6 +163,14 @@ pub struct BulkSendRoute {
     pub stats: Shared<TopicStats>,
 }
 
+/// One per-topic writer's outbox: the route plus the wake channel shared with
+/// its TensorPublisher. Each Tensor topic gets its own writer thread.
+pub struct BulkOutbox {
+    pub route: BulkSendRoute,
+    pub wake_chan: std.sync.Channel<u8>,
+    pub wake_rx: std.sync.Receiver<u8>,
+}
+
 priv fn deliver_tensor(route: view TensorRoute, move tensor: Tensor, seq: u64, send_ts_ns: u64, recv_wall_ns: u64) {
     let env = TensorEnvelope { tensor, seq, send_ts_ns, recv_wall_ns }
     let replaced = route.tx.put(move env)
@@ -668,26 +676,27 @@ pub fn bulk_listener_loop(move args: BulkListenArgs) needs { std.sys.Net, std.sy
 }
 
 pub struct BulkWriterArgs {
-    pub routes: Vec<BulkSendRoute>,
+    pub outbox: BulkOutbox,
     pub peers: Shared<std.sync.Mutex<PeerTable>>,
     pub gen: Shared<std.sync.Atomic<u64>>,
     pub sender_id: u64,
-    pub wake_chan: std.sync.Channel<u8>,
-    pub wake: std.sync.Receiver<u8>,
     pub stop: Shared<std.sync.Atomic<u32>>,
 }
 
+pub fn release_bulk_outbox(move ob: BulkOutbox) {
+    let BulkOutbox { route, wake_chan, wake_rx } = move ob
+    let BulkSendRoute { queue, stats, .. } = move route
+    std.sync.Shared.release_mutex(move queue)
+    Shared.release(move stats)
+    std.sync.Channel.release(move wake_chan)
+    std.sync.Receiver.release(move wake_rx)
+}
+
 pub fn cleanup_bulk_writer_args(move args: BulkWriterArgs) {
-    let BulkWriterArgs { routes, peers, gen, wake_chan, wake, stop, .. } = move args
-    Vec.drain_with<BulkSendRoute>(move routes, |move r: BulkSendRoute| {
-        let BulkSendRoute { queue, stats, .. } = move r
-        std.sync.Shared.release_mutex(move queue)
-        Shared.release(move stats)
-    })
+    let BulkWriterArgs { outbox, peers, gen, stop, .. } = move args
+    release_bulk_outbox(move outbox)
     std.sync.Shared.release_mutex(move peers)
     std.sync.Shared.release_atomic(move gen)
-    std.sync.Channel.release(move wake_chan)
-    std.sync.Receiver.release(move wake)
     Shared.release(move stop)
 }
 
@@ -931,38 +940,10 @@ priv fn maybe_refresh_dests(
     }
 }
 
-priv fn writer_step(
-    mut state: WriterState,
-    routes: Vec<BulkSendRoute>,
-    mut seqs: Vec<u64>,
-    peers: Shared<std.sync.Mutex<PeerTable>>,
-    gen: Shared<std.sync.Atomic<u64>>,
-    sender_id: u64,
-) -> bool needs { std.sys.Net, std.sys.Clock } {
-    let did: bool = maybe_refresh_dests(mut state, peers, gen, sender_id)
-    let view = routes.view_of()
-    let i: u64 = 0
-    while i < view.len() {
-        let popped: Option<Tensor> = view[i].queue.with_mutex(|mut q: Staging<Tensor>| -> Option<Tensor> {
-            Staging.pop(mut q)
-        })
-        match popped {
-            .None => {}
-            .Some(t) => {
-                did = true
-                let s = seqs[i] + 1u64
-                seqs[i] = s
-                let _ = send_tensor_frame(view[i], move t, s, state.live_dests.view_of(), mut state.conns)
-            }
-        }
-        i += 1u64
-    }
-    did
-}
-
 pub fn bulk_writer_loop(move args: BulkWriterArgs) needs { std.sys.Net, std.sys.Clock } {
-    let BulkWriterArgs { routes, peers, gen, sender_id, wake_chan, wake, stop } = move args
-    let seqs = Vec.filled<u64>(routes.len(), 0u64)
+    let BulkWriterArgs { outbox, peers, gen, sender_id, stop } = move args
+    let BulkOutbox { route, wake_chan, wake_rx } = move outbox
+    let seqs: u64 = 0u64
     let state = WriterState {
         conns: Vec.new<OutConn>(),
         gen_seen: std.u64.MAX,
@@ -973,14 +954,31 @@ pub fn bulk_writer_loop(move args: BulkWriterArgs) needs { std.sys.Net, std.sys.
         if bulk_stop_requested(stop) {
             running = false
         } else {
-            let did = writer_step(mut state, routes, mut seqs, peers, gen, sender_id)
-            if !did {
-                let _ = wake.recv_timeout(20_000_000u64)
+            let refreshed = maybe_refresh_dests(mut state, peers, gen, sender_id)
+            let popped: Option<Tensor> = route.queue.with_mutex(|mut q: Staging<Tensor>| -> Option<Tensor> {
+                Staging.pop(mut q)
+            })
+            match popped {
+                .None => {
+                    if !refreshed {
+                        let _ = wake_rx.recv_timeout(20_000_000u64)
+                    }
+                }
+                .Some(t) => {
+                    seqs += 1u64
+                    let _ = send_tensor_frame(route, move t, seqs, state.live_dests.view_of(), mut state.conns)
+                }
             }
         }
     }
     close_all_conns(mut state.conns)
-    cleanup_bulk_writer_args(BulkWriterArgs { routes, peers, gen, sender_id, wake_chan, wake, stop })
+    cleanup_bulk_writer_args(BulkWriterArgs {
+        outbox: BulkOutbox { route, wake_chan, wake_rx },
+        peers,
+        gen,
+        sender_id,
+        stop,
+    })
 }
 
 pub fn spawn_bulk_listener(move args: BulkListenArgs) -> std.sys.Thread<()> needs { std.sys.Threads, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError } {

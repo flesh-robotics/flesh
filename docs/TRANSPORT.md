@@ -6,7 +6,12 @@ same-host shared-memory path was prototyped and evaluated.
 
 ## Implemented
 
-- **Persistent bulk connections**: the bulk writer keeps one TCP connection
+- **Per-topic bulk writers**: each advertised tensor topic gets its own
+  writer thread with its own wake channel and TCP connection cache, so a slow
+  or stalled peer on one topic cannot delay another topic. Nodes with no
+  tensor publishers spawn no writer thread. The receiver demultiplexes the
+  connections by `topic_id` as before.
+- **Persistent bulk connections**: each bulk writer keeps one TCP connection
   per peer and reconnects after a failure instead of connecting per frame.
   Each peer frame still has a 100 ms connect timeout and a 500 ms write
   deadline (`BULK_WRITE_TIMEOUT_NS`); a stalled peer only loses its frame.

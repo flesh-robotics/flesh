@@ -348,3 +348,66 @@ test "bulk keeps one TCP connection across frames" {
         assert count == 1
     }
 }
+
+test "per-topic bulk writers deliver two tensor topics" {
+    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live } {
+        let sa: Vec<u64> = [2u64, 2u64]
+        let ta = Tensor.zeros(DType.U8, move sa)?
+        let bta = ta.bytes_mut()
+        bta[0] = 7u8
+        let sb: Vec<u64> = [2u64, 2u64]
+        let tb = Tensor.zeros(DType.U8, move sb)?
+        let btb = tb.bytes_mut()
+        btb[1] = 9u8
+        let peers_b: Vec<PeerConfig> = []
+        let b_cfg = NodeConfig { robot_id: 2u64, control_port: 17472u16, bulk_port: 17473u16, discovery_port: 0u16, peers: peers_b }
+        let b = Node.new(b_cfg)?
+        let sub_a: TensorSubscriber = try {
+            b.subscribe_tensor("camera_a")?
+        } catch {
+            err => { let _ = err; b.release(); assert false; return },
+        }
+        defer sub_a.release()
+        let sub_b: TensorSubscriber = try {
+            b.subscribe_tensor("camera_b")?
+        } catch {
+            err => { let _ = err; b.release(); assert false; return },
+        }
+        defer sub_b.release()
+        let b_run = b.start()?
+        defer b_run.stop()
+        let peers_a: Vec<PeerConfig> = [PeerConfig { robot_id: 2u64, host: "127.0.0.1", control_port: 17472u16, bulk_port: 17473u16 }]
+        let a_cfg = NodeConfig { robot_id: 1u64, control_port: 17474u16, bulk_port: 17475u16, discovery_port: 0u16, peers: peers_a }
+        let a = Node.new(a_cfg)?
+        let pub_a: TensorPublisher = try {
+            a.advertise_tensor("camera_a")?
+        } catch {
+            err => { let _ = err; a.release(); assert false; return },
+        }
+        defer pub_a.release()
+        let pub_b: TensorPublisher = try {
+            a.advertise_tensor("camera_b")?
+        } catch {
+            err => { let _ = err; a.release(); assert false; return },
+        }
+        defer pub_b.release()
+        let pre_ok: bool = try {
+            pub_a.publish(move ta)?
+            true
+        } catch {
+            _ => false,
+        }
+        let a_run = a.start()?
+        defer a_run.stop()
+        assert pre_ok
+        pub_b.publish(move tb)?
+        std.time.sleep(std.time.millis(200))
+        let got_a = sub_a.take_latest()
+        let .Some(ta2) = got_a else { assert false; return }
+        assert ta2.bytes()[0] == 7u8
+        let got_b = sub_b.take_latest()
+        let .Some(tb2) = got_b else { assert false; return }
+        assert tb2.bytes()[1] == 9u8
+        assert sub_a.stats().received == 1 && sub_b.stats().received == 1
+    }
+}
