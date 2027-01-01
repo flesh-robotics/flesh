@@ -41,6 +41,7 @@ tests/         all `flesh` tests, mirroring src/ subdirectories
   transport/   discovery_tests, node_control_tests, node_tensor_tests,
                node_discovery_tests
 examples/two_robot/              two-robot demo, run_local.sh, runbook
+examples/talker_listener/        minimal talker/listener pair (ROS 2 tutorial style)
 bench/acceptance/                Flesh workload (src/ + tests/), ROS 2 baseline,
                                  orchestrator, RESULTS.md
 docs/superpowers/specs/          approved design spec
@@ -70,7 +71,13 @@ From the repository root:
 blood check
 blood test
 ./examples/two_robot/run_local.sh
+./examples/talker_listener/run_local.sh
 ```
+
+To try the basic talker/listener pair interactively, run
+`blood run talker_listener.listener.main` in one terminal and
+`blood run talker_listener.talker.main` in another (see
+`examples/talker_listener/README.md`).
 
 Run the acceptance comparison on loopback (build the Flesh benchmark binary
 first):
@@ -178,6 +185,7 @@ linear (`Publisher`, `Subscriber`, `TensorPublisher`, `TensorSubscriber`,
 - Design spec: `docs/superpowers/specs/2026-12-31-flesh-robotics-middleware-design.md`
 - Implementation plan: `docs/superpowers/plans/2026-12-31-flesh-v1.md`
 - Two-robot demo: `examples/two_robot/README.md`
+- Talker/listener example: `examples/talker_listener/README.md`
 - Acceptance benchmark and results: `bench/acceptance/README.md`,
   `bench/acceptance/RESULTS.md`
 - Deployment notes: `docs/DEPLOYMENT.md`

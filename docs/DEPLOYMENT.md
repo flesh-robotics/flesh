@@ -28,6 +28,8 @@ workers.
 | --- | --- | ---: | ---: | ---: |
 | `two_robot` demo | robot-a | 17460 | 17463 | 7401 (optional) |
 | `two_robot` demo | robot-b | 17461 | 17462 | 7401 (optional) |
+| `talker_listener` example | talker | 17464 | 17466 | - |
+| `talker_listener` example | listener | 17465 | 17467 | - |
 | `bench_flesh` | sender (robot 1) | 17500 | 17503 | - |
 | `bench_flesh` | receiver (robot 2) | 17501 | 17502 | - |
 

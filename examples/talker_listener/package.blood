@@ -1,0 +1,5 @@
+Package {
+    name: "talker_listener"
+    src: "src"
+    deps: [Dep { name: "flesh", caps: [.Clock, .Net, .Scheduler] }]
+}
