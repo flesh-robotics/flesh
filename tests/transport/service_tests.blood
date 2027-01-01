@@ -36,9 +36,10 @@ test "metadata v4 carries services clients and activity and enforces service lim
         actions: Vec.new<ActionMeta>(),
         action_activity: Vec.new<ActionActivity>(),
         client_activity: Vec.new<ServiceClientActivity>(),
+        action_clients: Vec.new<ActionClientMeta>(),
     }
     let bytes = encode_metadata(meta)?
-    assert bytes[4] == 5u8
+    assert bytes[4] == 6u8
     let got = decode_metadata(bytes.view_of())?
     assert got.services.len() == 1u64
     let sv = got.services.view_of()
@@ -57,7 +58,7 @@ test "metadata v4 carries services clients and activity and enforces service lim
     assert av[0].last_latency_us == 15u64 && av[0].max_latency_us == 40u64
 
     // v3 metadata without clients/activity still decodes.
-    let v5_empty = encode_metadata(NodeMeta {
+    let v6_empty = encode_metadata(NodeMeta {
         name: "server",
         robot_id: 42u64,
         topics: Vec.new<TopicMeta>(),
@@ -68,11 +69,12 @@ test "metadata v4 carries services clients and activity and enforces service lim
         actions: Vec.new<ActionMeta>(),
         action_activity: Vec.new<ActionActivity>(),
         client_activity: Vec.new<ServiceClientActivity>(),
+        action_clients: Vec.new<ActionClientMeta>(),
     })?
-    let v3 = Vec.with_capacity_u8(v5_empty.len() - 10u64)
+    let v3 = Vec.with_capacity_u8(v6_empty.len() - 12u64)
     let vi: u64 = 0u64
-    while vi < v5_empty.len() - 10u64 {
-        v3.push(v5_empty[vi])
+    while vi < v6_empty.len() - 12u64 {
+        v3.push(v6_empty[vi])
         vi += 1u64
     }
     v3[4] = 3u8
@@ -102,6 +104,7 @@ test "metadata v4 carries services clients and activity and enforces service lim
             actions: Vec.new<ActionMeta>(),
             action_activity: Vec.new<ActionActivity>(),
             client_activity: Vec.new<ServiceClientActivity>(),
+            action_clients: Vec.new<ActionClientMeta>(),
         })?
         false
     } catch { MetadataError.TooLarge => true, _ => false })
@@ -125,6 +128,7 @@ test "metadata v4 carries services clients and activity and enforces service lim
             actions: Vec.new<ActionMeta>(),
             action_activity: Vec.new<ActionActivity>(),
             client_activity: Vec.new<ServiceClientActivity>(),
+            action_clients: Vec.new<ActionClientMeta>(),
         })?
         false
     } catch { MetadataError.TooLarge => true, _ => false })
@@ -866,7 +870,7 @@ test "discovery metadata v3 updates live service directory and bye removes it" {
         let beacon = encode_beacon(Beacon { kind: BEACON_KIND, robot_id: 9101u64, control_port: 17828u16, bulk_port: 17829u16 })
         let metas = Vec.new<ServiceMeta>()
         metas.push(ServiceMeta { name: "remote_add", service_id: topic_id_of("remote_add"), schema_id: 0x2222u64, type_name: "test.Add" })
-        let meta = NodeMeta { name: "remote", robot_id: 9101u64, topics: Vec.new<TopicMeta>(), params: Vec.new<ParamMeta>(), services: metas, clients: Vec.new<ServiceClientMeta>(), activity: Vec.new<ServiceActivity>(), actions: Vec.new<ActionMeta>(), action_activity: Vec.new<ActionActivity>(), client_activity: Vec.new<ServiceClientActivity>() }
+        let meta = NodeMeta { name: "remote", robot_id: 9101u64, topics: Vec.new<TopicMeta>(), params: Vec.new<ParamMeta>(), services: metas, clients: Vec.new<ServiceClientMeta>(), activity: Vec.new<ServiceActivity>(), actions: Vec.new<ActionMeta>(), action_activity: Vec.new<ActionActivity>(), client_activity: Vec.new<ServiceClientActivity>(), action_clients: Vec.new<ActionClientMeta>() }
         let mbytes = encode_metadata(meta)?
         let _ = std.sys.Net.send_to(tx, dest, beacon.view_of())?
         let _ = std.sys.Net.send_to(tx, dest, mbytes.view_of())?

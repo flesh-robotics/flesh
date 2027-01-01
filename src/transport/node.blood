@@ -80,6 +80,8 @@ pub struct Node {
     priv service_workers: Vec<std.sys.Thread<()>>,
     priv actions: Vec<ActionMeta>,
     priv action_section_bytes: u64,
+    priv action_clients: Vec<ActionClientMeta>,
+    priv action_client_section_bytes: u64,
     priv action_activity: Shared<std.sync.Mutex<ActionActivityTable>>,
     priv action_routes: Vec<ActionRoute>,
     priv stop: Shared<std.sync.Atomic<u32>>,
@@ -245,6 +247,8 @@ pub fn Node.new(config: NodeConfig) -> Node needs { std.sys.Net } fails { std.sy
         service_workers: Vec.new_linear<std.sys.Thread<()>>(),
         actions: Vec.new<ActionMeta>(),
         action_section_bytes: 2u64,
+        action_clients: Vec.new<ActionClientMeta>(),
+        action_client_section_bytes: 2u64,
         action_activity,
         action_routes: Vec.new<ActionRoute>(),
         stop,
@@ -730,7 +734,7 @@ pub fn Node.create_action_client<
     Result: bind.Pack + Message + std.Storable + std.Portable,
     Feedback: bind.Pack + Message + std.Storable + std.Portable,
 >(
-    n: Node,
+    mut n: Node,
     name: str,
 ) -> ActionClient<Goal, Result, Feedback> needs { std.sys.Clock } fails { ServiceError } {
     let resolved_name = resolve_name(n.node_namespace, n.remappings, name)
@@ -750,7 +754,44 @@ pub fn Node.create_action_client<
         fail ServiceError.SchemaMismatch { local: expected_feedback, remote: feedback_schema }
     }
     let schema_id = Action.action_schema_id<Goal>()
+    let type_name = Action.action_type_name<Goal>()
+    let name_bytes = std.bytes.of_str(resolved_name)
+    let name_len = name_bytes.view_of().len()
+    let type_bytes = std.bytes.of_str(type_name)
+    let type_len = type_bytes.view_of().len()
+    if name_len == 0u64 || name_len > MAX_SERVICE_NAME || type_len == 0u64
+        || type_len > MAX_SERVICE_TYPE
+    {
+        fail ServiceError.TooLarge
+    }
+    let entry_len = 16u64 + name_len + type_len
+    if n.action_client_section_bytes + entry_len > MAX_ACTION_SECTION {
+        fail ServiceError.TooLarge
+    }
     let action_id = topic_id_of(resolved_name)
+    let known = false
+    let ki: u64 = 0u64
+    while ki < n.action_clients.len() {
+        let existing = n.action_clients[ki]
+        if existing.name == resolved_name && existing.action_id == action_id
+            && existing.schema_id == schema_id && existing.type_name == type_name
+        {
+            known = true
+        }
+        ki += 1u64
+    }
+    if !known {
+        if n.action_clients.len() >= MAX_ACTION_CLIENTS {
+            fail ServiceError.TooLarge
+        }
+        n.action_clients.push(ActionClientMeta {
+            name: resolved_name.clone(),
+            action_id,
+            schema_id,
+            type_name: type_name.clone(),
+        })
+        n.action_client_section_bytes += entry_len
+    }
     let seed0 = std.time.wall_ns().to_u64()
         ^ (std.os.current_pid().to_u64() << 32u64)
         ^ (action_id.to_u64() << 1u64)
@@ -1078,6 +1119,7 @@ pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Thre
         actions: n.actions.clone(),
         action_activity: Vec.new<ActionActivity>(),
         client_activity: Vec.new<ServiceClientActivity>(),
+        action_clients: n.action_clients.clone(),
     }
     let metadata_bytes: Vec<u8> = try {
         encode_metadata(meta_probe)?
@@ -1104,6 +1146,7 @@ pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Thre
         service_clients,
         service_activity,
         actions,
+        action_clients,
         action_activity,
         service_directory,
         service_routes,
@@ -1287,6 +1330,7 @@ pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Thre
             advertised_clients: service_clients,
             activity: Shared.share(service_activity),
             advertised_actions: actions,
+            advertised_action_clients: action_clients,
             action_activity: Shared.share(action_activity),
             params: Shared.share(param_state),
             own_port: discovery_port,

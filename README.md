@@ -92,7 +92,7 @@ from the separate `flesh-tools` repository; examples live in
 - Request/reply services (`advertise_service` / `create_service_client`,
   `.srv`) and streaming actions (`advertise_action` / `create_action_client`,
   `.action` Goal/Result/Feedback with feedback and cancellation); live service
-  and action counts/clients/latency are advertised in discovery metadata v5.
+  and action counts/clients/latency are advertised in discovery metadata v6.
 - Endpoints: `ns.advertise<M>(topic, lane)`, `ns.subscribe<M>(topic, lane)`,
   plus `advertise_tensor` / `subscribe_tensor` for Bulk data.
 - `Lane.Critical` and `Lane.BestEffort` use the UDP control plane (payload

@@ -1,6 +1,6 @@
 # Flesh services — design
 
-Status: implemented (metadata v4 client/activity visibility; metadata v5 counters/latency extension)
+Status: implemented (metadata v4 client/activity visibility; v5 counters/latency; v6 action-client extension)
 Date: 2027-01-01
 Repositories: `flesh`, `flesh-tools`, `flesh-examples`
 
@@ -328,7 +328,8 @@ repeat activity_count:
 Metadata version 5 keeps the v4 sections and extends them: activity entries
 carry last/max latency in microseconds, and three new sections advertise
 client-side service call counters (attempts, successes, failures, timeouts,
-in-flight), actions, and action goal/feedback/cancel activity. Core service
+in-flight), actions, and action goal/feedback/cancel activity. Version 6
+appends advertised action clients. Core service
 workers record request latency around handler execution; `ServiceClient.call`
 and `call_async` record client attempts/successes/timeouts/failures/in-flight
 in the shared activity table. Older v4 decoders still accept v1-v4 metadata

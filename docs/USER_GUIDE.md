@@ -446,11 +446,12 @@ if client.wait_for_action(5000u64) {
   list static peers in `FLESH_PEERS` (`host:control:bulk;...`).
 - Both sides must use the same message definition (same generated schema id),
   topic name and lane. Services likewise require matching combined service
-  and action schema ids; discovery metadata v5 advertises services, active
-  service clients, server/service-client counters and latency, and actions
-  with goal/feedback/cancel activity so remote calls can select matching
-  servers and inspection can show client/activity visibility, while static
-  peers without discovery do not populate the service directory.
+  and action schema ids; discovery metadata v6 advertises services, active
+  service clients, server/service-client counters and latency, actions with
+  goal/feedback/cancel activity, and active action clients so remote calls
+  can select matching servers and inspection can show client/activity
+  visibility, while static peers without discovery do not populate the
+  service/action directory.
 
 ## 5. Advanced / low-level API
 
@@ -676,8 +677,8 @@ flesh topic hz chatter --count 5
   each node announces its name and declared topics (name, lane, schema id,
   published/subscribed role), so names, custom `FLESH_ROBOT_ID` values and
   topic roles are shown from the running node rather than source scanning.
-  `node info` lists the node's published and subscribed topics, including
-  tensor topics.
+  `node info` lists the node's published and subscribed topics (including
+  tensor topics), service servers/clients, and action servers/clients.
 - `flesh topic list` lists only live active topics over the timeout window
   (default 1300 ms): topics announced by active nodes plus control messages
   observed on the discovery window. Bulk/tensor topics advertised by active
@@ -720,10 +721,12 @@ flesh topic hz chatter --count 5
   line per response field (nothing for an empty response). Missing
   definitions, no server, schema mismatch, timeout or decode failures exit 1;
   usage errors exit 2.
-- `flesh action list` groups active action servers by `(action, type, schema)`
-  and prints ACTION, TYPE, SCHEMA, SERVERS, GOALS, FEEDBACKS and CANCELS.
+- `flesh action list` groups active action servers and clients by `(action,
+  type, schema)` and prints ACTION, TYPE, SCHEMA, SERVERS, CLIENTS, GOALS,
+  FEEDBACKS and CANCELS; client-only actions appear with zero servers.
   `action info` shows each server node/id, host/port and goal/feedback/cancel
-  activity including last caller. `action call` looks up the local `.action`
+  activity including last caller, plus active action clients (node
+  name/id/host/control port). `action call` looks up the local `.action`
   definition, encodes goal JSON, waits for a matching server, prints
   `feedback:` blocks as they arrive, then `status: <Succeeded|Canceled|Aborted|
   Rejected>` and result fields. `--cancel-after-ms N` sends a cancel frame

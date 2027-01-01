@@ -250,6 +250,13 @@ test "metadata v5 carries actions action activity and client counters" {
         timeouts: 1u64,
         inflight: 0u64,
     })
+    let action_clients = Vec.new<ActionClientMeta>()
+    action_clients.push(ActionClientMeta {
+        name: "countdown",
+        action_id: 0x1234u32,
+        schema_id: 0xABCDu64,
+        type_name: "test.Count",
+    })
     let activity = Vec.new<ServiceActivity>()
     activity.push(ServiceActivity {
         service_id: 55u32,
@@ -271,8 +278,9 @@ test "metadata v5 carries actions action activity and client counters" {
         actions,
         action_activity,
         client_activity,
+        action_clients,
     })?
-    assert bytes[4] == 5u8
+    assert bytes[4] == 6u8
     let got = decode_metadata(bytes.view_of())?
     assert got.actions.len() == 1u64
     let av = got.actions.view_of()
@@ -286,4 +294,7 @@ test "metadata v5 carries actions action activity and client counters" {
     assert got.activity.len() == 1u64
     let sv = got.activity.view_of()
     assert sv[0].last_latency_us == 20u64 && sv[0].max_latency_us == 90u64
+    assert got.action_clients.len() == 1u64
+    let acl = got.action_clients.view_of()
+    assert acl[0].name == "countdown" && acl[0].action_id == 0x1234u32 && acl[0].schema_id == 0xABCDu64 && acl[0].type_name == "test.Count"
 }

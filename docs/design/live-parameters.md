@@ -46,7 +46,7 @@ block the worker's cache/shutdown path.
 The discovery thread no longer sends one fixed metadata byte string. It
 holds the shared `ParamState` plus the node's immutable name, topics,
 services, clients, service activity table, actions and action activity table,
-and re-encodes `FLMD` metadata v5:
+and re-encodes `FLMD` metadata v6:
 
 - on the normal 1 s beacon cadence, and
 - immediately when `ParamState.version` changes (checked each 1 ms discovery

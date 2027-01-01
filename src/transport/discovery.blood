@@ -8,7 +8,8 @@ pub const METADATA_VERSION_V1: u8 = 1
 pub const METADATA_VERSION_V2: u8 = 2
 pub const METADATA_VERSION_V3: u8 = 3
 pub const METADATA_VERSION_V4: u8 = 4
-pub const METADATA_VERSION: u8 = 5
+pub const METADATA_VERSION_V5: u8 = 5
+pub const METADATA_VERSION: u8 = 6
 pub const BEACON_KIND: u8 = 1
 pub const BYE_KIND: u8 = 2
 pub const BEACON_INTERVAL_NS: u64 = 1_000_000_000
@@ -86,6 +87,7 @@ pub struct NodeMeta {
     pub actions: Vec<ActionMeta>,
     pub action_activity: Vec<ActionActivity>,
     pub client_activity: Vec<ServiceClientActivity>,
+    pub action_clients: Vec<ActionClientMeta>,
 }
 
 @derive(Copy, std.Eq, std.Show)
@@ -329,6 +331,38 @@ pub fn encode_metadata(m: view NodeMeta) -> Vec<u8> fails { MetadataError } {
         out.push_u64_le(a.inflight)
         ca += 1u64
     }
+    let action_clients = m.action_clients.view_of()
+    if action_clients.len() > MAX_ACTION_CLIENTS {
+        fail MetadataError.TooLarge
+    }
+    out.push_u16_le(action_clients.len().to_u16())
+    let mut_act_client_section: u64 = 2u64
+    let acli: u64 = 0u64
+    while acli < action_clients.len() {
+        let cm = action_clients[acli]
+        let cnb = std.bytes.of_str(cm.name)
+        let cn = cnb.view_of()
+        if cn.len() == 0u64 || cn.len() > MAX_SERVICE_NAME {
+            fail MetadataError.TooLarge
+        }
+        let ctb = std.bytes.of_str(cm.type_name)
+        let ct = ctb.view_of()
+        if ct.len() == 0u64 || ct.len() > MAX_SERVICE_TYPE {
+            fail MetadataError.TooLarge
+        }
+        let entry_len = 16u64 + cn.len() + ct.len()
+        mut_act_client_section += entry_len
+        if mut_act_client_section > MAX_ACTION_SECTION {
+            fail MetadataError.TooLarge
+        }
+        out.push_u32_le(cm.action_id)
+        out.push_u64_le(cm.schema_id)
+        out.push_u16_le(cn.len().to_u16())
+        out.push_u16_le(ct.len().to_u16())
+        out.push_bytes(cn)
+        out.push_bytes(ct)
+        acli += 1u64
+    }
     if out.len() > MAX_METADATA_PACKET {
         fail MetadataError.TooLarge
     }
@@ -350,7 +384,7 @@ pub fn decode_metadata(bytes: [u8]) -> NodeMeta fails { MetadataError } {
     let version = bytes[4]
     if version != METADATA_VERSION_V1 && version != METADATA_VERSION_V2
         && version != METADATA_VERSION_V3 && version != METADATA_VERSION_V4
-        && version != METADATA_VERSION
+        && version != METADATA_VERSION_V5 && version != METADATA_VERSION
     {
         fail MetadataError.BadVersion
     }
@@ -397,7 +431,8 @@ pub fn decode_metadata(bytes: [u8]) -> NodeMeta fails { MetadataError } {
     }
     let params = Vec.new<ParamMeta>()
     if version == METADATA_VERSION_V2 || version == METADATA_VERSION_V3
-        || version == METADATA_VERSION_V4 || version == METADATA_VERSION
+        || version == METADATA_VERSION_V4 || version == METADATA_VERSION_V5
+        || version == METADATA_VERSION
     {
         if mut_pos + 2u64 > bytes.len() {
             fail MetadataError.TooShort
@@ -448,7 +483,7 @@ pub fn decode_metadata(bytes: [u8]) -> NodeMeta fails { MetadataError } {
     }
     let services = Vec.new<ServiceMeta>()
     if version == METADATA_VERSION_V3 || version == METADATA_VERSION_V4
-        || version == METADATA_VERSION
+        || version == METADATA_VERSION_V5 || version == METADATA_VERSION
     {
         if mut_pos + 2u64 > bytes.len() {
             fail MetadataError.TooShort
@@ -503,7 +538,9 @@ pub fn decode_metadata(bytes: [u8]) -> NodeMeta fails { MetadataError } {
     }
     let clients = Vec.new<ServiceClientMeta>()
     let activity = Vec.new<ServiceActivity>()
-    if version == METADATA_VERSION_V4 || version == METADATA_VERSION {
+    if version == METADATA_VERSION_V4 || version == METADATA_VERSION_V5
+        || version == METADATA_VERSION
+    {
         if mut_pos + 2u64 > bytes.len() {
             fail MetadataError.TooShort
         }
@@ -555,7 +592,7 @@ pub fn decode_metadata(bytes: [u8]) -> NodeMeta fails { MetadataError } {
         if acount > MAX_SERVICE_ACTIVITY {
             fail MetadataError.TooLarge
         }
-        let has_latency = version == METADATA_VERSION
+        let has_latency = version == METADATA_VERSION_V5 || version == METADATA_VERSION
         let entry_bytes = if has_latency { 52u64 } else { 36u64 }
         let act: u64 = 0u64
         while act < acount {
@@ -593,7 +630,7 @@ pub fn decode_metadata(bytes: [u8]) -> NodeMeta fails { MetadataError } {
     let actions = Vec.new<ActionMeta>()
     let action_activity = Vec.new<ActionActivity>()
     let client_activity = Vec.new<ServiceClientActivity>()
-    if version == METADATA_VERSION {
+    if version == METADATA_VERSION_V5 || version == METADATA_VERSION {
         if mut_pos + 2u64 > bytes.len() {
             fail MetadataError.TooShort
         }
@@ -702,6 +739,52 @@ pub fn decode_metadata(bytes: [u8]) -> NodeMeta fails { MetadataError } {
             ca += 1u64
         }
     }
+    let action_clients = Vec.new<ActionClientMeta>()
+    if version == METADATA_VERSION {
+        if mut_pos + 2u64 > bytes.len() {
+            fail MetadataError.TooShort
+        }
+        let accl_count = std.bytes.load_u16_le(bytes, mut_pos).to_u64()
+        mut_pos += 2u64
+        if accl_count > MAX_ACTION_CLIENTS {
+            fail MetadataError.TooLarge
+        }
+        let mut_acl_section: u64 = 2u64
+        let acli: u64 = 0u64
+        while acli < accl_count {
+            if mut_pos + 16u64 > bytes.len() {
+                fail MetadataError.TooShort
+            }
+            let action_id = std.bytes.load_u32_le(bytes, mut_pos)
+            let schema_id = std.bytes.load_u64_le(bytes, mut_pos + 4u64)
+            let nlen = std.bytes.load_u16_le(bytes, mut_pos + 12u64).to_u64()
+            let tlen = std.bytes.load_u16_le(bytes, mut_pos + 14u64).to_u64()
+            mut_pos += 16u64
+            if nlen == 0u64 || nlen > MAX_SERVICE_NAME || tlen == 0u64
+                || tlen > MAX_SERVICE_TYPE
+            {
+                fail MetadataError.TooLarge
+            }
+            if mut_pos + nlen + tlen > bytes.len() {
+                fail MetadataError.TooShort
+            }
+            let cname = meta_str(bytes[mut_pos..mut_pos + nlen])?
+            mut_pos += nlen
+            let ctype = meta_str(bytes[mut_pos..mut_pos + tlen])?
+            mut_pos += tlen
+            mut_acl_section += 16u64 + nlen + tlen
+            if mut_acl_section > MAX_ACTION_SECTION {
+                fail MetadataError.TooLarge
+            }
+            action_clients.push(ActionClientMeta {
+                name: cname,
+                action_id,
+                schema_id,
+                type_name: ctype,
+            })
+            acli += 1u64
+        }
+    }
     if mut_pos != bytes.len() {
         fail MetadataError.TooLarge
     }
@@ -716,6 +799,7 @@ pub fn decode_metadata(bytes: [u8]) -> NodeMeta fails { MetadataError } {
         actions,
         action_activity,
         client_activity,
+        action_clients,
     }
 }
 
@@ -996,6 +1080,7 @@ pub struct DiscoveryArgs {
     pub advertised_clients: Vec<ServiceClientMeta>,
     pub activity: Shared<std.sync.Mutex<ServiceActivityTable>>,
     pub advertised_actions: Vec<ActionMeta>,
+    pub advertised_action_clients: Vec<ActionClientMeta>,
     pub action_activity: Shared<std.sync.Mutex<ActionActivityTable>>,
     pub params: Shared<std.sync.Mutex<ParamState>>,
     pub own_port: u16,
@@ -1200,6 +1285,7 @@ pub fn discovery_loop(move args: DiscoveryArgs) needs { std.sys.Net, std.sys.Clo
         advertised_clients,
         activity,
         advertised_actions,
+        advertised_action_clients,
         action_activity,
         params,
         own_port,
@@ -1254,6 +1340,7 @@ pub fn discovery_loop(move args: DiscoveryArgs) needs { std.sys.Net, std.sys.Clo
                         actions: advertised_actions.clone(),
                         action_activity: action_activity_snapshot,
                         client_activity: client_activity_snapshot,
+                        action_clients: advertised_action_clients.clone(),
                     })?)
                 } catch {
                     _ => .None,
@@ -1324,6 +1411,7 @@ pub fn discovery_loop(move args: DiscoveryArgs) needs { std.sys.Net, std.sys.Clo
         advertised_clients,
         activity,
         advertised_actions,
+        advertised_action_clients,
         action_activity,
         params,
         own_port,

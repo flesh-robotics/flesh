@@ -64,7 +64,7 @@ alongside `messages/` and `services/`.
   counters; action worker shutdown cancels active goals, joins the executor
   and closes routes.
 
-## Discovery metadata v5
+## Discovery metadata v5/v6
 
 Metadata v5 extends v4 with:
 
@@ -74,16 +74,19 @@ Metadata v5 extends v4 with:
 - advertised actions (`action_id`, combined `schema_id`, name, type name);
 - action activity (`goals`, `feedbacks`, `cancels`, `last_client_id`).
 
-Limits: 32 actions per node, 4096-byte action section, 32 action activity
-entries, 32 client activity entries; total packet remains 8192 bytes. Core
-and tools accept v1-v5 while older decoders reject v5 without dual emission.
+Metadata v6 appends advertised action clients (name, action id, schema id,
+type name). Limits: 32 actions per node, 32 action clients per node, 4096-byte
+action/client sections, 32 action activity entries, 32 client activity
+entries; total packet remains 8192 bytes. Core and tools accept v1-v6 while
+older decoders reject v6 without dual emission.
 Core service/action directories remove nodes on `BYE`/expiry as before.
 
 ## CLI, completion and example
 
 `flesh action list` groups active actions by `(action, type, schema)` with
-servers/goals/feedbacks/cancels columns; `action info <action>` shows action
-id, groups, servers with host/port/activity/last caller. `action call
+servers/clients/goals/feedbacks/cancels columns; `action info <action>` shows
+action id, groups, servers with host/port/activity/last caller, and active
+clients with node/id/host/control port. `action call
 <action> <Package.Action> <goal-json> [--timeout-ms N]
 [--cancel-after-ms N]` resolves the local `.action` definition, encodes goal
 JSON, matches active action schema, prints live feedback blocks and final

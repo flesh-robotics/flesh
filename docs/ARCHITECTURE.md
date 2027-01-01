@@ -105,13 +105,15 @@ counters per service (calls, deduplicated retries and last caller robot id).
 Version 5 extends activity with last/max latency in microseconds, adds
 client-side call counters (attempts, successes, failures, timeouts, in-flight)
 and adds advertised actions plus action goal/feedback/cancel activity.
-v5 decoders accept v1-v5 while older decoders reject v5 without dual emission.
-Metadata is bounded to 8192 bytes (at most 32 parameters, 64-byte names,
-256-byte values, a 4096-byte parameter section, 32 services, 64-byte service
-names, 128-byte type names, a 4096-byte service section, 32 service clients
-in a separate 4096-byte section, 32 service activity entries, 32 actions in a
-4096-byte section, 32 action activity entries and 32 client activity entries);
-oversized metadata fails `Node.start` instead of truncating. Peers expire after 3
+Version 6 appends advertised action clients (action name, action id, schema id
+and type name). v6 decoders accept v1-v6 while older decoders reject v6
+without dual emission. Metadata is bounded to 8192 bytes (at most 32
+parameters, 64-byte names, 256-byte values, a 4096-byte parameter section, 32
+services, 64-byte service names, 128-byte type names, a 4096-byte service
+section, 32 service clients in a separate 4096-byte section, 32 service
+activity entries, 32 actions in a 4096-byte section, 32 action clients in a
+4096-byte section, 32 action activity entries and 32 client activity
+entries); oversized metadata fails `Node.start` instead of truncating. Peers expire after 3
 seconds without beacons; `BYE` removes them immediately, including service
 directory entries. Static peers from `FLESH_PEERS` remain valid without
 discovery for topics, which also supports networks where multicast is blocked;

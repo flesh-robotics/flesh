@@ -2,6 +2,7 @@
 namespace flesh
 
 pub const MAX_ACTION_COUNT: u64 = 32u64
+pub const MAX_ACTION_CLIENTS: u64 = 32u64
 pub const MAX_ACTION_ACTIVITY: u64 = 32u64
 pub const MAX_ACTION_SECTION: u64 = 4096u64
 pub const ACTION_FEEDBACK_TAG: u8 = 3u8
@@ -49,6 +50,14 @@ pub struct ActionResult<Result> {
 }
 
 pub struct ActionMeta {
+    pub name: str,
+    pub action_id: u32,
+    pub schema_id: u64,
+    pub type_name: str,
+}
+
+/// One action client registration advertised by a node in discovery metadata.
+pub struct ActionClientMeta {
     pub name: str,
     pub action_id: u32,
     pub schema_id: u64,
