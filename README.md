@@ -32,10 +32,10 @@ src/
   transport/       UDP control, TCP bulk, FFI shared memory, discovery, Node
 tests/             core/wire/runtime/transport tests
 docs/
+  ARCHITECTURE.md  module map, threading and transport design
   USER_GUIDE.md    nodes, Pulse messages, CLI workflow
   TRANSPORT.md     transport and FFI shared-memory notes
   DEPLOYMENT.md    Linux deployment and two-host notes
-  superpowers/     original design spec and implementation plan
 ```
 
 The package root is `src: "."` so `tests/` lives beside `src/` in the same
@@ -109,6 +109,7 @@ from the separate `flesh-tools` repository; examples live in
 
 ## Links
 
+- Architecture overview: `docs/ARCHITECTURE.md`
 - User guide (nodes, Pulse messages, CLI): `docs/USER_GUIDE.md`
 - Transport notes: `docs/TRANSPORT.md`
 - Deployment notes: `docs/DEPLOYMENT.md`
