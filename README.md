@@ -44,6 +44,7 @@ tests/         all `flesh` tests, mirroring src/ subdirectories
                node_discovery_tests
 examples/two_robot/              two-robot demo, run_local.sh, runbook
 examples/talker_listener/        minimal talker/listener pair (ROS 2 tutorial style)
+examples/minimal_node/           minimal custom-message publisher node
 bench/acceptance/                Flesh workload (src/ + tests/), ROS 2 baseline,
                                  orchestrator, RESULTS.md
 docs/superpowers/specs/          approved design spec
@@ -190,8 +191,10 @@ linear (`Publisher`, `Subscriber`, `TensorPublisher`, `TensorSubscriber`,
 
 - Design spec: `docs/superpowers/specs/2026-12-31-flesh-robotics-middleware-design.md`
 - Implementation plan: `docs/superpowers/plans/2026-12-31-flesh-v1.md`
+- User guide (nodes and custom messages): `docs/USER_GUIDE.md`
 - Two-robot demo: `examples/two_robot/README.md`
 - Talker/listener example: `examples/talker_listener/README.md`
+- Minimal node example: `examples/minimal_node/`
 - Acceptance benchmark and results: `bench/acceptance/README.md`,
   `bench/acceptance/RESULTS.md`
 - Deployment notes: `docs/DEPLOYMENT.md`

@@ -1,0 +1,76 @@
+/// Minimal publisher node: publishes a custom DriveCmd on the "cmd" topic.
+namespace minimal_node
+
+priv fn print_line(s: str) needs { std.sys.Stdio } {
+    let _ = try {
+        std.sys.Stdio.write_out(s)?
+    } catch {
+        _ => {}
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Threads, std.sys.Clock, std.sys.Poll, std.sys.Fs } {
+    provide { flesh.FleshShm } {
+        let peers: Vec<flesh.PeerConfig> = [
+            flesh.PeerConfig {
+                robot_id: minimal_node.PEER_ROBOT_ID,
+                host: "127.0.0.1",
+                control_port: minimal_node.PEER_CONTROL_PORT,
+                bulk_port: minimal_node.PEER_BULK_PORT,
+            },
+        ]
+        let cfg = flesh.NodeConfig {
+            robot_id: minimal_node.NODE_ROBOT_ID,
+            control_port: minimal_node.NODE_CONTROL_PORT,
+            bulk_port: minimal_node.NODE_BULK_PORT,
+            discovery_port: 0u16,
+            peers,
+        }
+        let node: flesh.Node = try {
+            flesh.Node.new(cfg)?
+        } catch {
+            _ => {
+                print_line("minimal_node: could not open ports\n")
+                return 1u8
+            },
+        }
+        let cmd_pub: flesh.Publisher<minimal_node.DriveCmd> = try {
+            node.advertise<minimal_node.DriveCmd>(
+                minimal_node.CMD_TOPIC,
+                flesh.Lane.Critical,
+                minimal_node.drive_schema_id(),
+            )?
+        } catch {
+            _ => {
+                node.release()
+                print_line("minimal_node: could not advertise 'cmd'\n")
+                return 1u8
+            },
+        }
+        defer cmd_pub.release()
+        let run: flesh.RunningNode = try {
+            node.start()?
+        } catch {
+            _ => {
+                print_line("minimal_node: could not start node\n")
+                return 1u8
+            },
+        }
+        defer run.stop()
+        print_line("minimal_node: publishing DriveCmd on 'cmd'\n")
+        let seq: u64 = 0u64
+        let running: bool = true
+        while running {
+            seq += 1u64
+            let cmd = minimal_node.DriveCmd { seq: seq, vx: 0.5f32, omega: 0.1f32 }
+            let _ = try {
+                cmd_pub.publish(move cmd)?
+                true
+            } catch {
+                _ => false
+            }
+            std.time.sleep(std.time.millis(100))
+        }
+        0u8
+    }
+}
