@@ -1,11 +1,18 @@
 # Two-robot demo
 
-`robot-a` simulates a publisher robot: a dedicated 100 Hz thread publishes a
-`DriveCmd` on the Critical topic `cmd` and a 160x120 F32 tensor on the Bulk topic
-`camera` every 100 ms. `robot-b` subscribes to both topics: a 100 Hz critical
-thread takes `cmd` messages and records deadline misses with `DeadlineTracker`,
-while a separate non-critical worker takes the newest camera tensor, burns 5 ms
-of busy work as fake inference, and never runs on the critical thread.
+`robot-a` simulates a publisher robot: a dedicated 100 Hz loop publishes
+`DriveCmd` on the Critical topic `cmd` and a 160x120 F32 tensor on the Bulk
+topic `camera` every 100 ms. `robot-b` subscribes to both topics: a 100 Hz
+critical thread takes `cmd` and records deadline misses with
+`DeadlineTracker`, while a separate non-critical worker takes the newest
+camera tensor, burns 5 ms as fake inference, and never runs on the critical
+thread.
+
+The message lives in `messages/DriveCmd.pulse` and is compiled by
+`tools/pulsec.py` into `src/generated/drive_cmd.blood` (`DriveCmd` +
+`impl flesh.Message`). Node code contains no addresses or ports: it calls
+`flesh.Node.open("robot-a")` / `flesh.Node.open("robot-b")`, and transport
+settings come from `FLESH_*` environment variables.
 
 ## Local loopback smoke test
 
@@ -15,66 +22,69 @@ From the repository root:
 ./examples/two_robot/run_local.sh
 ```
 
-The script builds `two_robot.main`, runs `robot-b` for 4 seconds, starts
-`robot-a` half a second later with `--peer 127.0.0.1` for 3 seconds, and checks
-the `stats`/`result` lines. It prints `demo OK` on success. The stats lines look
-like:
+The script regenerates the message code, builds `two_robot.main`, runs
+`robot-b` for 4 seconds, starts `robot-a` half a second later, and checks the
+`stats`/`result` lines (`demo OK` on success). The environment it uses:
 
-```
-stats role=a topic=cmd sent=300
-stats role=a topic=camera sent=30 dropped=0
-stats role=b topic=cmd received=300 superseded=0 gaps=0 misses=0
-stats role=b topic=camera received=30 superseded=0
-result misses=0 received=300
+```sh
+# robot B (receiver)
+FLESH_ROBOT_ID=2 FLESH_CONTROL_PORT=17461 FLESH_BULK_PORT=17462 \
+    .build/two_robot robot-b --seconds 4
+
+# robot A (publisher, static peer points at B)
+FLESH_ROBOT_ID=1 FLESH_CONTROL_PORT=17460 FLESH_BULK_PORT=17463 \
+FLESH_PEERS="127.0.0.1:17461:17462" \
+    .build/two_robot robot-a --seconds 3
 ```
 
 ## Two-host procedure
 
-Build the binary with `blood build two_robot.main -o .build/two_robot` (from
-`examples/two_robot`), then copy it to both robots.
+Build on each robot (`blood build two_robot.main -o .build/two_robot` after
+running the message generator, or copy the binary). Default ports in this
+demo: A control 17460 / bulk 17463; B control 17461 / bulk 17462.
 
 On robot B:
 
 ```sh
-<bin> robot-b --seconds 30 --discovery-port 7401
+FLESH_ROBOT_ID=2 FLESH_CONTROL_PORT=17461 FLESH_BULK_PORT=17462 \
+FLESH_DISCOVERY_PORT=7401 \
+    .build/two_robot robot-b --seconds 30
 ```
 
 On robot A:
 
 ```sh
-<bin> robot-a --seconds 30 --peer <B-IP> --discovery-port 7401
+FLESH_ROBOT_ID=1 FLESH_CONTROL_PORT=17460 FLESH_BULK_PORT=17463 \
+FLESH_DISCOVERY_PORT=7401 FLESH_PEERS="<B-IP>:17461:17462" \
+    .build/two_robot robot-a --seconds 30
 ```
 
-Default ports are A `--control-port 17460 --bulk-port 17463`, B
-`--control-port 17461 --bulk-port 17462`. Open these ports in the host/network
-firewall:
+Open ports in the firewall:
 
 | Purpose | Protocol | Ports |
 | --- | --- | --- |
-| Control plane (cmd) | UDP | 17460 (A), 17461 (B) |
+| Control plane (`cmd`) | UDP | 17460 (A), 17461 (B) |
 | Bulk plane (camera tensors) | TCP | 17462 (B), 17463 (A) |
-| Discovery beacons | UDP | 7401 (multicast group 239.255.77.77) |
+| Discovery beacons | UDP | 7401 (multicast 239.255.77.77) |
 
-### Static-peer fallback and fixed pairing
+### Static peers and discovery
 
-`--peer HOST` adds one static peer using a fixed port pairing rule:
+`FLESH_PEERS` is a semicolon-separated list of `host:control_port:bulk_port`.
+Publishers send to the union of static peers and live discovered peers.
+Discovery uses UDP multicast on `FLESH_DISCOVERY_PORT` (beacons every second,
+3 s expiry, BYE on stop); if multicast is blocked on WiFi, keep the
+`FLESH_PEERS` static fallback on A and the demo still works. `robot-b` only
+subscribes, so it needs no `FLESH_PEERS`.
 
-- A assumes B is at `control_port + 1`, `bulk_port - 1`, and `robot_id 2`.
-- B assumes A is at `control_port - 1`, `bulk_port + 1`, and `robot_id 1`.
+### Environment variables
 
-With the defaults this maps A to B on UDP 17461 / TCP 17462 and B to A on UDP
-17460 / TCP 17463. Discovery uses UDP multicast on port 7401 (beacons every
-second, peers expire after 3 seconds). If multicast is blocked on a WiFi or
-switched network, keep the `--peer <B-IP>` static-peer fallback on A: publishers
-send to the union of static and live discovered peers, so the demo still works
-without multicast.
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `FLESH_ROBOT_ID` | hash of node name | unique robot id |
+| `FLESH_CONTROL_PORT` | 17460 | UDP control port |
+| `FLESH_BULK_PORT` | 17463 | TCP bulk port |
+| `FLESH_DISCOVERY_PORT` | 0 (off) | UDP discovery port |
+| `FLESH_PEERS` | empty | static peers `host:control:bulk;...` |
 
-### CLI
-
-```
-two_robot <robot-a|robot-b> [--peer HOST] [--control-port N] [--bulk-port N]
-          [--discovery-port N] [--seconds N]
-```
-
-`--discovery-port 0` (the default) disables discovery. `--seconds` defaults to
-10.
+CLI: `two_robot <robot-a|robot-b> [--seconds N]` (`--seconds` defaults to
+10).

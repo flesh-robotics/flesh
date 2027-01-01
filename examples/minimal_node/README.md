@@ -1,6 +1,6 @@
 # Minimal node with a generated message
 
-`messages/DriveCmd.fmsg` defines a custom message:
+`messages/DriveCmd.pulse` defines a custom message:
 
 ```
 u64 seq
@@ -8,7 +8,7 @@ f32 vx
 f32 omega
 ```
 
-`tools/flesh_msgc.py` compiles it into `src/generated/drive_cmd.blood`
+`tools/pulsec.py` compiles it into `src/generated/drive_cmd.blood`
 (`DriveCmd` struct + `impl flesh.Message` carrying the schema id). The node
 code in `src/main.blood` has no addresses or ports: it calls
 `flesh.Node.open("minimal_node")` and `node.advertise<DriveCmd>("cmd", ...)`.
@@ -21,7 +21,7 @@ code in `src/main.blood` has no addresses or ports: it calls
 ```
 
 (or from this directory: `blood build minimal_node.main -o .build/minimal_node`
-after running the generator with `python3 ../../tools/flesh_msgc.py --namespace minimal_node messages src/generated`).
+after running the generator with `python3 ../../tools/pulsec.py --namespace minimal_node messages src/generated`).
 
 `Node.open` reads its transport settings from the environment (all optional):
 

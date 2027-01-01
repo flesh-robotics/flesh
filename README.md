@@ -44,8 +44,8 @@ tests/         all `flesh` tests, mirroring src/ subdirectories
                node_discovery_tests
 examples/two_robot/              two-robot demo, run_local.sh, runbook
 examples/talker_listener/        minimal talker/listener pair (ROS 2 tutorial style)
-examples/minimal_node/           minimal node using a generated .fmsg message
-tools/flesh_msgc.py              .fmsg message compiler (generates Blood types)
+examples/minimal_node/           minimal node using a generated .pulse message
+tools/pulsec.py              .pulse message compiler (generates Blood types)
 bench/acceptance/                Flesh workload (src/ + tests/), ROS 2 baseline,
                                  orchestrator, RESULTS.md
 docs/superpowers/specs/          approved design spec
@@ -63,7 +63,7 @@ packages.
 - Blood **0.0.28** (pinned, unmodified)
 - Clang 16 or newer (`$BLOOD_CC` may point to it); Flesh builds a small C shim
   (`src/transport/shm_ffi.c`) for the same-host shared-memory tensor path
-- Python 3 for `tools/flesh_msgc.py` (`.fmsg` message compiler)
+- Python 3 for `tools/pulsec.py` (`.pulse` message compiler)
 - Linux x86-64 or arm64
 
 If Blood or Clang are installed under `~/.local/bin`, put them on `PATH`
@@ -99,18 +99,18 @@ pass rules hold (a 1-trial/2 s run is a smoke test; use `--trials 30
 
 ## V1 API overview
 
-Messages are defined in `.fmsg` files (ROS-2-style `type name` lines) and
-compiled into Blood structs with a schema id by `tools/flesh_msgc.py`:
+Messages are defined in `.pulse` files (ROS-2-style `type name` lines) and
+compiled into Blood structs with a schema id by `tools/pulsec.py`:
 
 ```blood
-// messages/DriveCmd.fmsg
+// messages/DriveCmd.pulse
 u64 seq
 f32 vx
 f32 omega
 ```
 
 ```sh
-python3 tools/flesh_msgc.py --namespace minimal_node messages src/generated
+python3 tools/pulsec.py --namespace minimal_node messages src/generated
 ```
 
 The generator emits `@derive(bind.Pack, std.Eq, std.Show) pub struct DriveCmd
@@ -172,7 +172,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Thr
 
 - Design spec: `docs/superpowers/specs/2026-12-31-flesh-robotics-middleware-design.md`
 - Implementation plan: `docs/superpowers/plans/2026-12-31-flesh-v1.md`
-- User guide (nodes and `.fmsg` messages): `docs/USER_GUIDE.md`
+- User guide (nodes and `.pulse` messages): `docs/USER_GUIDE.md`
 - Two-robot demo: `examples/two_robot/README.md`
 - Talker/listener example: `examples/talker_listener/README.md`
 - Minimal node example: `examples/minimal_node/`

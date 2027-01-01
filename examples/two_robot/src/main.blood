@@ -1,40 +1,13 @@
 /// Two-robot demo: one publisher robot, one critical subscriber with inference.
 namespace two_robot
 
-@derive(bind.Pack, std.Eq, Copy, std.Show)
-pub struct DriveCmd {
-    pub seq: u64,
-    pub vx: f32,
-    pub omega: f32,
-}
-
-impl flesh.Message for DriveCmd {
-    fn schema_id() -> u64 {
-        0x4242u64
-    }
-}
-
 @derive(Copy, std.Eq, std.Show)
 priv enum Role {
     A,
     B,
 }
 
-priv struct CliArgs {
-    role: Role,
-    peer_enabled: bool,
-    peer_host: str,
-    control_port: u16,
-    bulk_port: u16,
-    discovery_port: u16,
-    seconds: u64,
-}
-
 priv struct APubArgs {
-    control_port: u16,
-    bulk_port: u16,
-    discovery_port: u16,
-    peers: Vec<flesh.PeerConfig>,
     seconds: u64,
 }
 
@@ -64,20 +37,13 @@ priv fn parse_u64_opt(s: str) -> Option<u64> {
     }
 }
 
-priv fn parse_u16_opt(s: str) -> Option<u16> {
-    match parse_u64_opt(s) {
-        .Some(x) => {
-            if x <= 65535u64 {
-                .Some(x.to_u16())
-            } else {
-                .None
-            }
-        }
-        .None => .None,
-    }
+priv fn usage() needs { std.sys.Stdio } {
+    print_line("usage: two_robot <robot-a|robot-b> [--seconds N]\n")
+    print_line("  transport settings come from FLESH_* environment variables\n")
+    print_line("  (FLESH_ROBOT_ID, FLESH_CONTROL_PORT, FLESH_BULK_PORT, FLESH_DISCOVERY_PORT, FLESH_PEERS)\n")
 }
 
-priv fn parse_cli(args: Vec<str>) -> Option<CliArgs> {
+priv fn parse_cli(args: Vec<str>) -> Option<(Role, u64)> {
     let v = args.view_of()
     if v.len() < 1u64 {
         return .None
@@ -103,97 +69,28 @@ priv fn parse_cli(args: Vec<str>) -> Option<CliArgs> {
     if !role_ok {
         return .None
     }
-    let control_port: u16 = if role == Role.A { 17460u16 } else { 17461u16 }
-    let bulk_port: u16 = if role == Role.A { 17463u16 } else { 17462u16 }
-    let discovery_port: u16 = 0u16
     let seconds: u64 = 10u64
-    let peer_host = ""
-    let peer_enabled: bool = false
     while i < v.len() {
         let flag = v[i]
-        if flag == "--peer" && i + 1u64 < v.len() {
-            peer_host = v[i + 1u64].clone()
-            peer_enabled = true
-            i += 2u64
-        } else if flag == "--control-port" && i + 1u64 < v.len() {
-            match parse_u16_opt(v[i + 1u64]) {
-                .Some(p) => control_port = p,
-                .None => return .None,
-            }
-            i += 2u64
-        } else if flag == "--bulk-port" && i + 1u64 < v.len() {
-            match parse_u16_opt(v[i + 1u64]) {
-                .Some(p) => bulk_port = p,
-                .None => return .None,
-            }
-            i += 2u64
-        } else if flag == "--discovery-port" && i + 1u64 < v.len() {
-            match parse_u16_opt(v[i + 1u64]) {
-                .Some(p) => discovery_port = p,
-                .None => return .None,
-            }
-            i += 2u64
-        } else if flag == "--seconds" && i + 1u64 < v.len() {
+        if flag == "--seconds" && i + 1u64 < v.len() {
             match parse_u64_opt(v[i + 1u64]) {
-                .Some(x) => seconds = x,
+                .Some(x) => {
+                    seconds = x
+                    i += 2u64
+                }
                 .None => return .None,
             }
-            i += 2u64
         } else {
             return .None
         }
     }
-    .Some(CliArgs {
-        role,
-        peer_enabled,
-        peer_host,
-        control_port,
-        bulk_port,
-        discovery_port,
-        seconds,
-    })
+    .Some((role, seconds))
 }
 
-priv fn make_peers(cfg: CliArgs) -> Vec<flesh.PeerConfig> {
-    let out = Vec.new<flesh.PeerConfig>()
-    if cfg.peer_enabled {
-        match cfg.role {
-            Role.A => {
-                let pc = if cfg.control_port < 65535u16 { cfg.control_port + 1u16 } else { 65535u16 }
-                let pb = if cfg.bulk_port > 0u16 { cfg.bulk_port - 1u16 } else { 0u16 }
-                out.push(flesh.PeerConfig {
-                    robot_id: 2u64,
-                    host: cfg.peer_host.clone(),
-                    control_port: pc,
-                    bulk_port: pb,
-                })
-            }
-            Role.B => {
-                let pc = if cfg.control_port > 0u16 { cfg.control_port - 1u16 } else { 0u16 }
-                let pb = if cfg.bulk_port < 65535u16 { cfg.bulk_port + 1u16 } else { 65535u16 }
-                out.push(flesh.PeerConfig {
-                    robot_id: 1u64,
-                    host: cfg.peer_host.clone(),
-                    control_port: pc,
-                    bulk_port: pb,
-                })
-            }
-        }
-    }
-    out
-}
-
-priv fn robot_a_thread(move args: APubArgs) -> u8 needs { std.sys.Net, std.sys.Threads, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs, flesh.FleshShm } {
-    let APubArgs { control_port, bulk_port, discovery_port, peers, seconds } = move args
-    let node_cfg = flesh.NodeConfig {
-        robot_id: 1u64,
-        control_port,
-        bulk_port,
-        discovery_port,
-        peers,
-    }
+priv fn robot_a_thread(move args: APubArgs) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Threads, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs, flesh.FleshShm } {
+    let APubArgs { seconds } = move args
     let node: flesh.Node = try {
-        flesh.Node.new(node_cfg)?
+        flesh.Node.open("robot-a")?
     } catch {
         _ => return 1u8,
     }
@@ -375,37 +272,9 @@ priv fn spawn_b_infer(move args: BInferArgs) -> std.sys.Thread<()> needs { std.s
     }
 }
 
-priv fn run_a_main(cfg: CliArgs) -> u8 needs { std.sys.Net, std.sys.Threads, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs, flesh.FleshShm } {
-    let peers = make_peers(cfg)
-    let args = APubArgs {
-        control_port: cfg.control_port,
-        bulk_port: cfg.bulk_port,
-        discovery_port: cfg.discovery_port,
-        peers,
-        seconds: cfg.seconds,
-    }
-    match std.sys.Thread.spawn(move args, { move a => robot_a_thread(move a) }) {
-        Result.Ok(t) => std.sys.Thread.join(move t),
-        Result.Err(err) => {
-            let std.sys.Thread.SpawnError { arg, error } = move err
-            let _ = arg
-            let _ = error
-            1u8
-        },
-    }
-}
-
-priv fn run_b_main(cfg: CliArgs) -> u8 needs { std.sys.Net, std.sys.Threads, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs, flesh.FleshShm } {
-    let peers = make_peers(cfg)
-    let node_cfg = flesh.NodeConfig {
-        robot_id: 2u64,
-        control_port: cfg.control_port,
-        bulk_port: cfg.bulk_port,
-        discovery_port: cfg.discovery_port,
-        peers,
-    }
+priv fn run_b_main(seconds: u64) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Threads, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs, flesh.FleshShm } {
     let b: flesh.Node = try {
-        flesh.Node.new(node_cfg)?
+        flesh.Node.open("robot-b")?
     } catch {
         _ => return 1u8,
     }
@@ -436,7 +305,7 @@ priv fn run_b_main(cfg: CliArgs) -> u8 needs { std.sys.Net, std.sys.Threads, std
         },
     }
     defer b_run.stop()
-    let crit_args = BCritArgs { sub: cmd_sub, seconds: cfg.seconds }
+    let crit_args = BCritArgs { sub: cmd_sub, seconds }
     let crit: std.sys.Thread<()> = try {
         spawn_b_critical(move crit_args)?
     } catch {
@@ -445,7 +314,7 @@ priv fn run_b_main(cfg: CliArgs) -> u8 needs { std.sys.Net, std.sys.Threads, std
             return 1u8
         },
     }
-    let infer_args = BInferArgs { sub: cam_sub, seconds: cfg.seconds }
+    let infer_args = BInferArgs { sub: cam_sub, seconds }
     let infer: std.sys.Thread<()> = try {
         spawn_b_infer(move infer_args)?
     } catch {
@@ -461,16 +330,19 @@ priv fn run_b_main(cfg: CliArgs) -> u8 needs { std.sys.Net, std.sys.Threads, std
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Threads, std.sys.Clock, std.sys.Poll, std.sys.Fs } {
     provide { flesh.FleshShm } {
-    let argv = std.os.args()
-    match parse_cli(argv) {
-        .None => {
-            print_line("usage: two_robot <robot-a|robot-b> [--peer HOST] [--control-port N] [--bulk-port N] [--discovery-port N] [--seconds N]\n")
-            2u8
+        let argv = std.os.args()
+        match parse_cli(argv) {
+            .None => {
+                usage()
+                2u8
+            }
+            .Some(cfg) => {
+                let (role, seconds) = cfg
+                match role {
+                    .A => robot_a_thread(APubArgs { seconds }),
+                    .B => run_b_main(seconds),
+                }
+            }
         }
-        .Some(cfg) => match cfg.role {
-            Role.A => run_a_main(cfg),
-            Role.B => run_b_main(cfg),
-        },
-    }
     }
 }
