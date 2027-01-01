@@ -1,6 +1,6 @@
 /// pulsec -- compile .pulse message definitions into Blood source files.
 ///
-/// Library used by the Nerve workspace CLI (`pulsec.compile(ns, messages_dir,
+/// Library used by the Flesh CLI (`pulsec.compile(ns, messages_dir,
 /// out_dir)`). Each `*.pulse` file defines one message; the file stem is the
 /// type name.
 /// Lines are `type name` (ROS 2 style) or `name: type`; `#` starts a comment.
@@ -9,14 +9,14 @@
 /// message name and canonical field list.
 namespace pulsec
 
-priv struct Field {
-    name: str,
-    ty: str,
+pub struct Field {
+    pub name: str,
+    pub ty: str,
 }
 
-priv struct Message {
-    name: str,
-    fields: Vec<Field>,
+pub struct Message {
+    pub name: str,
+    pub fields: Vec<Field>,
 }
 
 priv enum TypeMap {
@@ -330,6 +330,29 @@ priv fn snake_case(name: str) -> str {
 
 priv fn is_pulse_file(name: str) -> bool {
     std.text.ends_with(name, ".pulse")
+}
+
+pub fn load_file(path: str, name: str) -> Option<Message> needs { std.sys.Fs, std.sys.Stdio } {
+    let source_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.Malformed { .. } => {
+            eprint("${path}: invalid UTF-8\n")
+            .None
+        },
+        std.sys.IoError { .. } => {
+            eprint("pulsec: cannot read ${path}\n")
+            .None
+        },
+    }
+    match source_opt {
+        .None => .None,
+        .Some(source) => parse_message(path, name, source),
+    }
+}
+
+pub fn schema_id_of(ns: str, name: str, fields: Vec<Field>) -> u64 {
+    fnv1a64(canonical(ns, name, fields))
 }
 
 pub fn compile(ns: str, messages_dir: str, out_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {

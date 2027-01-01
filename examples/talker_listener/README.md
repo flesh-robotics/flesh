@@ -10,8 +10,8 @@ A minimal publisher/subscriber pair, the Flesh equivalent of the ROS 2
   for each message.
 
 The message is defined in `messages/HelloMsg.pulse` and compiled by the Pulse
-compiler (`tools/pulsec`) into `build/generated/hello_msg.blood` (the Nerve
-CLI `./nerve` does this automatically before building). Both programs call
+compiler (`tools/pulsec`) into `build/generated/hello_msg.blood` (the Flesh
+CLI `flesh` does this automatically before building). Both programs call
 `flesh.Node.open("talker")` / `flesh.Node.open("listener")`; addresses, ports
 and peers come from `FLESH_*` environment variables, not from code.
 
@@ -20,9 +20,9 @@ and peers come from `FLESH_*` environment variables, not from code.
 From the repository root:
 
 ```sh
-./nerve build                        # all packages
+flesh build                        # all packages
 # or only this example:
-./nerve build examples/talker_listener
+flesh build examples/talker_listener
 ```
 
 Both programs are built into `examples/talker_listener/build/listener` and
@@ -35,10 +35,10 @@ another:
 
 ```sh
 # shell 1
-./nerve run talker_listener.listener.main
+flesh run talker_listener.listener.main
 
 # shell 2
-./nerve run talker_listener.talker.main
+flesh run talker_listener.talker.main
 ```
 
 Each node derives its robot id and default ports from its name and discovery
@@ -53,7 +53,7 @@ To exit automatically after N messages, give the two nodes explicit ports and
 point the talker at the listener. From the repository root:
 
 ```sh
-./nerve build examples/talker_listener
+flesh build examples/talker_listener
 
 # shell 1
 FLESH_ROBOT_ID=2 FLESH_CONTROL_PORT=17465 FLESH_BULK_PORT=17467 \
@@ -65,14 +65,14 @@ FLESH_PEERS="127.0.0.1:17465:17467" \
 examples/talker_listener/build/talker --count 5
 ```
 
-You can also run the entries directly through `nerve run` after building:
+You can also run the entries directly through `flesh run` after building:
 
 ```sh
 FLESH_ROBOT_ID=2 FLESH_CONTROL_PORT=17465 FLESH_BULK_PORT=17467 \
-./nerve run talker_listener.listener.main -- --count 5
+flesh run talker_listener.listener.main -- --count 5
 FLESH_ROBOT_ID=1 FLESH_CONTROL_PORT=17464 FLESH_BULK_PORT=17466 \
 FLESH_PEERS="127.0.0.1:17465:17467" \
-./nerve run talker_listener.talker.main -- --count 5
+flesh run talker_listener.talker.main -- --count 5
 ```
 
 ## Two hosts

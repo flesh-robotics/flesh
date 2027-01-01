@@ -33,10 +33,11 @@ Package {
   `provide { flesh.FleshShm } { ... }`, and list
   `std.sys.Env, std.sys.Net, std.sys.Threads, std.sys.Clock, std.sys.Poll, std.sys.Fs`
   in `needs` (plus `std.sys.Stdio` to print).
-- Register the package in `workspace.blood` and use `./nerve check` (or
-  `./nerve build` to build all packages) so generated message code exists.
-  `nerve` is the compiled workspace CLI in `tools/nerve`; see the repository
-  README for the one-time tools bootstrap command.
+- Register the package in `workspace.blood` and use `flesh check` (or
+  `flesh build` to build all packages) so generated message code exists.
+  `flesh` is the compiled workspace CLI in `tools/flesh` (install it once with
+  `blood build flesh.main -o ~/.local/bin/flesh` from `tools/flesh`; see the
+  repository README).
 
 ## 2. Define a message in `.pulse`
 
@@ -55,9 +56,9 @@ message type names; append `[]` for a variable-length list (`f32[]` →
 `Vec<f32>`). ROS-style aliases (`uint64`, `float32`, `int32`, ...) are
 accepted. Fixed-size arrays `[N]` are not supported.
 
-Blood has no pre-build hook, so the Nerve CLI (`./nerve`) runs Pulse before
-building. `./nerve build` builds all packages under the current directory; to
-build one directory use `./nerve build examples/minimal_node`. It regenerates
+Blood has no pre-build hook, so the Flesh CLI (`flesh`) runs Pulse before
+building. `flesh build` builds all packages under the current directory; to
+build one directory use `flesh build examples/minimal_node`. It regenerates
 every discovered package's messages into that package's `build/generated/`
 directory (the namespace is taken from `package.blood`), orders packages by
 their `deps`, checks library packages, and builds every executable entry into
@@ -87,7 +88,7 @@ impl flesh.Message for DriveCmd {
   fields, computed by the generator; changing a field changes the id, so
   mismatched versions are rejected automatically.
 - Generated files live under `build/generated/` (ignored by git) and are
-  rebuilt from the `.pulse` files on every `./nerve build` invocation; do not
+  rebuilt from the `.pulse` files on every `flesh build` invocation; do not
   edit them or run bare `blood check`/`blood build`/`blood run` on a fresh
   checkout without generating first.
 - Endpoints that use a generated message do not pass a schema id:
@@ -196,10 +197,38 @@ it pins loopback ports for repeatable measurements.
 ## 6. Run the examples
 
 ```sh
-./nerve build                         # regenerate messages + build all packages
+flesh build                           # regenerate messages + build all packages
 FLESH_CONTROL_PORT=17476 FLESH_BULK_PORT=17477 ./examples/minimal_node/build/minimal_node
 
 # no-config two-terminal pair (discovery on 7401, ports derived from names)
-./nerve run talker_listener.listener.main
-./nerve run talker_listener.talker.main
+flesh run talker_listener.listener.main
+flesh run talker_listener.talker.main
 ```
+
+## 7. Inspect packages, Pulses and topics
+
+```sh
+flesh list [DIR]                       # Flesh packages under DIR (default .)
+flesh pulse list [DIR]                 # package.Message, path, schema id
+flesh pulse show <Message> [DIR]       # Package.Message or unique Message
+flesh topic list [DIR]                 # topics declared in package sources
+
+# topic pub: <topic> <Message> <JSON fields> [flags]
+flesh topic pub chatter HelloMsg '{"seq": 1, "data": "hi"}' --count 1
+flesh topic pub cmd two_robot.DriveCmd '{"seq": 1, "vx": 0.5, "omega": 0.1}' --lane critical
+
+# topic echo / hz: discover running nodes via UDP 7401 and print messages/rate
+flesh topic echo chatter --once
+flesh topic hz chatter --count 5
+```
+
+- `topic pub` flags: `--rate HZ` (default 1), `--count N` (default 1; `0` runs
+  until interrupted), `--lane critical|best-effort` (otherwise inferred from
+  source `advertise`/`subscribe` calls), `--peer HOST:PORT` (repeatable; also
+  reads `FLESH_PEERS`), `--discovery-ms N` (default 1100).
+- `topic echo` flags: `--once`/`--count N` (default endless), `--timeout-ms N`.
+  Pulse decodes frames whose schema id matches a message in the workspace.
+- `topic hz` flags: `--count N`, `--timeout-ms N`; prints average rate per
+  received message.
+- `topic pub`, `echo` and `hz` use the Flesh control-plane wire format; `pub`
+  supports control messages (Pulse JSON), not bulk tensor topics.

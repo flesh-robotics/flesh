@@ -10,7 +10,7 @@ thread.
 
 The message lives in `messages/DriveCmd.pulse` and is compiled by the Pulse
 compiler (`tools/pulsec`) into `build/generated/drive_cmd.blood`
-(`DriveCmd` + `impl flesh.Message`); the Nerve CLI `./nerve` runs it
+(`DriveCmd` + `impl flesh.Message`); the Flesh CLI `flesh` runs it
 automatically and the generated file is ignored by git. Node code contains
 no addresses or ports: it calls `flesh.Node.open("robot-a")` /
 `flesh.Node.open("robot-b")`, and transport settings come from `FLESH_*`
@@ -21,7 +21,7 @@ environment variables.
 From the repository root:
 
 ```sh
-./nerve build
+flesh build
 ```
 
 That regenerates the message code and builds `two_robot.main` into
@@ -43,8 +43,8 @@ line.
 
 ## Two-host procedure
 
-Build on each robot with `./nerve build` from the repository root (or
-`../../nerve build .` from this directory), then copy `build/two_robot`.
+Build on each robot with `flesh build` from the repository root (or
+`flesh build .` from this directory), then copy `build/two_robot`.
 Ports used in this demo: A control
 17460 / bulk 17463; B control 17461 / bulk 17462 (set through `FLESH_*`
 environment variables).

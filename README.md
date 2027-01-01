@@ -46,7 +46,7 @@ examples/two_robot/              two-robot demo and runbook
 examples/talker_listener/        minimal talker/listener pair (ROS 2 tutorial style)
 examples/minimal_node/           minimal node using a generated .pulse message
 tools/                           compiled Blood tools workspace (nested)
-  nerve/                         colcon-like workspace CLI: build/check/test/run
+  flesh/                         Flesh CLI: build/check/test/run/list/pulse/topic
   pulsec/                        .pulse message compiler library
 bench/acceptance/                Flesh workload (src/ + tests/), ROS 2 baseline,
                                  orchestrator, RESULTS.md
@@ -58,7 +58,7 @@ docs/DEPLOYMENT.md               Linux deployment, ports, two-host notes
 The root `package.blood` sets `src: "."` so the top-level `tests/` directory
 belongs to the `flesh` package beside `src/`; workspace members under
 `examples/` and `bench/` have their own `package.blood` and stay separate
-packages. `tools/` is its own nested workspace (Pulse + Nerve) so the tools
+packages. `tools/` is its own nested workspace (Pulse + Flesh CLI) so the tools
 compile before the Flesh packages.
 
 ## Toolchain
@@ -84,17 +84,18 @@ benchmark workload declare `Dep { name: "flesh", ... }`. Blood reads that
 graph and builds/checks dependencies automatically, so there is no manual
 compile order to maintain.
 
-The colcon-like CLI is **Nerve** (`tools/nerve`), with the **Pulse** compiler
-(`tools/pulsec`) as its library dependency. Tools live in their own `tools/`
-workspace, so they compile first, before any Flesh packages:
+The colcon-like CLI is **`flesh`** (`tools/flesh`), with the **Pulse**
+compiler (`tools/pulsec`) as its library dependency. Tools live in their own
+`tools/` workspace, so they compile first, before any Flesh packages. Build and
+install the CLI once (into `~/.local/bin`, which must be on `PATH`):
 
 ```sh
-cd tools/nerve
-blood build nerve.main -o ../../nerve     # builds pulsec + nerve
+cd tools/flesh
+blood build flesh.main -o ~/.local/bin/flesh   # builds pulsec + flesh CLI
 cd ../..
 ```
 
-That produces the `./nerve` binary (ignored by git). Nerve discovers packages
+Then `flesh` is available natively from any directory. It discovers packages
 recursively from `package.blood`, orders them by `deps`, regenerates `.pulse`
 messages into each package's `build/generated/`, and builds every executable
 entry into `build/<entry>`.
@@ -102,14 +103,18 @@ entry into `build/<entry>`.
 Common commands from the repository root:
 
 ```sh
-./nerve build                           # like colcon build: all packages under .
-./nerve build examples/minimal_node     # only packages under a directory
-./nerve check                           # check all workspace members
-./nerve test                            # run all workspace tests
-./nerve run talker_listener.talker.main -- --count 5
+flesh build                             # like colcon build: all packages under .
+flesh build examples/minimal_node       # only packages under a directory
+flesh check                             # check all workspace members
+flesh test                              # run all workspace tests
+flesh run talker_listener.talker.main -- --count 5
+flesh list                              # list all Flesh packages
+flesh pulse list                        # list Pulse messages in packages
+flesh pulse show minimal_node.DriveCmd  # show one Pulse definition + schema
+flesh topic list                        # list topics found in packages
 ```
 
-`./nerve build` (or `./nerve build DIR`) builds:
+`flesh build` (or `flesh build DIR`) builds:
 
 | Entry | Output |
 | --- | --- |
@@ -119,18 +124,33 @@ Common commands from the repository root:
 | `two_robot.main` | `examples/two_robot/build/two_robot` |
 | `bench_flesh.main` | `bench/acceptance/flesh_workload/build/bench_flesh` |
 
+Topic tools mirror the ROS 2 CLI workflow:
+
+```sh
+flesh topic list
+flesh topic pub chatter HelloMsg '{"seq": 1, "data": "hi"}' --count 1
+flesh topic echo chatter --once
+flesh topic hz chatter --count 5
+flesh topic pub cmd two_robot.DriveCmd '{"seq": 1, "vx": 0.5, "omega": 0.1}' --lane critical
+```
+
+`pub` sends a Pulse message encoded as JSON (fields by name), infers the lane
+from package sources or accepts `--lane critical|best-effort`, and discovers
+nodes via UDP 7401 (or uses `FLESH_PEERS` / `--peer HOST:PORT`). `echo` and
+`hz` advertise themselves via discovery beacons and print decoded messages /
+rate. See `docs/USER_GUIDE.md` for details.
+
 ## Quickstart
 
 From the repository root:
 
 ```sh
-cd tools/nerve && blood build nerve.main -o ../../nerve && cd ../..
-./nerve build                           # regenerate messages + build all packages
-./nerve check                           # check all workspace members
-./nerve test                            # run all workspace tests
+flesh build                             # regenerate messages + build all packages
+flesh check                             # check all workspace members
+flesh test                              # run all workspace tests
 ```
 
-`./nerve` is the colcon-like Blood CLI: it scans the current directory
+`flesh` is the colcon-like Blood CLI: it scans the current directory
 recursively for `package.blood` files, builds their dependency order,
 regenerates every package's `.pulse` message code into that package's
 `build/generated/` directory, and builds every `pub fn main` entry into
@@ -138,14 +158,14 @@ regenerates every package's `.pulse` message code into that package's
 files or on a fresh checkout.
 
 To try the basic talker/listener pair interactively (after building), run
-`./nerve run talker_listener.listener.main` in one terminal and
-`./nerve run talker_listener.talker.main` in another (see
+`flesh run talker_listener.listener.main` in one terminal and
+`flesh run talker_listener.talker.main` in another (see
 `examples/talker_listener/README.md`). Both nodes derive distinct default
 ids/ports from their names and find each other through UDP discovery on
 port 7401; `FLESH_*` environment variables override ids, ports and peers.
 
 Run the acceptance comparison on loopback (build the benchmark binary with
-`./nerve build` first, which produces
+`flesh build` first, which produces
 `bench/acceptance/flesh_workload/build/bench_flesh`):
 
 ```sh
@@ -168,7 +188,7 @@ f32 vx
 f32 omega
 ```
 
-`./nerve build` runs Pulse for every package with a `messages/` directory and
+`flesh build` runs Pulse for every package with a `messages/` directory and
 writes the generated source to `<package>/build/generated/` (ignored by git)
 before invoking `blood`. Pulse emits `@derive(bind.Pack, std.Eq, std.Show) pub struct DriveCmd
 { ... }` plus `impl flesh.Message for DriveCmd` carrying the FNV-1a schema id.
@@ -206,7 +226,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Thr
 - Messages are plain Blood structs deriving `bind.Pack`; see
   `examples/minimal_node` and `examples/talker_listener`. Generated message
   code lives in `build/generated/` and is never committed; re-run
-  `./nerve build` after editing `.pulse` files.
+  `flesh build` after editing `.pulse` files.
 
 ## Limits (V1)
 
