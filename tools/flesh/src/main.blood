@@ -578,7 +578,7 @@ priv fn build_packages(
             if !run_blood(args, pkg.dir) {
                 return false
             }
-            say("flesh: checked ${pkg.name} (no executable entries)\n")
+            say("${green("OK")} checked ${bold(pkg.name)} ${dim("(no executable entries)")}\n")
         } else {
             let out_dir = join_path(pkg.dir, "build")
             let made = try {
@@ -608,10 +608,10 @@ priv fn build_packages(
                     x += 1u64
                 }
                 if !run_blood(args, pkg.dir) {
-                    eprint("flesh: build failed for ${e.symbol}\n")
+                    eprint("${red("ERROR")} build failed for ${e.symbol}\n")
                     return false
                 }
-                say("flesh: built ${e.symbol} -> ${pkg.dir}/${target}\n")
+                say("${green("OK")} built ${bold(e.symbol)} ${dim("->")} ${pkg.dir}/${target}\n")
                 ei += 1u64
             }
         }
@@ -658,16 +658,27 @@ priv fn check_or_test(
 }
 
 priv fn usage() needs { std.sys.Stdio } {
-    eprint("usage: flesh build [DIR] [blood build flags...]\n")
-    eprint("       flesh check [DIR] [blood check flags...]\n")
-    eprint("       flesh test  [DIR] [blood test flags...]\n")
-    eprint("       flesh run   [blood run args...]\n")
-    eprint("       flesh list  [DIR]\n")
-    eprint("       flesh pulse list [DIR]\n")
-    eprint("       flesh pulse show <Message> [DIR]\n")
-    eprint("       flesh topic list|pub|echo|hz ...\n")
-    eprint("  DIR defaults to `.`; packages are found recursively via package.blood\n")
-    eprint("  `flesh run` regenerates the workspace messages before running `blood run`.\n")
+    eprint("${bold(cyan("flesh"))} ${dim("- Flesh workspace CLI")}\n")
+    eprint("\n${bold("Build")}\n")
+    eprint("  ${cyan("flesh build")} [DIR] [blood build flags...]\n")
+    eprint("  ${cyan("flesh check")} [DIR] [blood check flags...]\n")
+    eprint("  ${cyan("flesh test")}  [DIR] [blood test flags...]\n")
+    eprint("  ${cyan("flesh run")}   [blood run args...]\n")
+    eprint("\n${bold("Inspect")}\n")
+    eprint("  ${cyan("flesh list")}  [DIR]              Flesh packages under DIR\n")
+    eprint("  ${cyan("flesh pulse list")} [DIR]        Pulse messages in packages\n")
+    eprint("  ${cyan("flesh pulse show")} <Message>    show one Pulse definition/schema\n")
+    eprint("  ${cyan("flesh node list")} [--timeout-ms N]\n")
+    eprint("  ${cyan("flesh node info")} <name|id> [--timeout-ms N]\n")
+    eprint("  ${cyan("flesh topic list")} [DIR] [--timeout-ms N]  active topics only\n")
+    eprint("  ${cyan("flesh topic info")} <topic> [--timeout-ms N]\n")
+    eprint("  ${cyan("flesh topic pub")} <topic> <Message> <json> [--rate HZ] [--count N] [--lane critical|best-effort] [--peer HOST:PORT]\n")
+    eprint("  ${cyan("flesh topic echo")} <topic> [--once|--count N] [--timeout-ms N]\n")
+    eprint("  ${cyan("flesh topic hz")} <topic> [--count N] [--timeout-ms N]\n")
+    eprint("\n${bold("Other")}\n")
+    eprint("  ${cyan("flesh completion")} <bash|zsh|fish>\n")
+    eprint("  ${cyan("flesh help")}\n")
+    eprint("\n${dim("DIR defaults to `.`; packages are found recursively via package.blood.")}\n")
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Clock, std.os.Libc } {
@@ -683,13 +694,16 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
         return 0u8
     }
     if command != "build" && command != "check" && command != "test" && command != "run"
-        && command != "list" && command != "pulse" && command != "topic"
+        && command != "list" && command != "pulse" && command != "topic" && command != "node"
+        && command != "completion" && command != "__complete"
     {
         eprint("flesh: unknown command '${command}'\n")
         usage()
         return 2u8
     }
-    if command == "list" || command == "pulse" || command == "topic" {
+    if command == "list" || command == "pulse" || command == "topic" || command == "node"
+        || command == "completion" || command == "__complete"
+    {
         let sub_argv = Vec.new<str>()
         let si: u64 = 1u64
         while si < argv.len() {
@@ -702,7 +716,16 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
         if command == "pulse" {
             return cmd_pulse(sub_argv)
         }
-        return cmd_topic(sub_argv)
+        if command == "topic" {
+            return cmd_topic(sub_argv)
+        }
+        if command == "node" {
+            return cmd_node(sub_argv)
+        }
+        if command == "completion" {
+            return cmd_completion(sub_argv)
+        }
+        return cmd_complete(sub_argv)
     }
     if command == "run" {
         if argv.len() < 2u64 {

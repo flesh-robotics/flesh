@@ -1,0 +1,175 @@
+/// Shell completion generation and dynamic completion candidates.
+namespace flesh
+
+priv fn add_candidate(mut out: Vec<str>, value: str) {
+    let i: u64 = 0u64
+    while i < out.len() {
+        if out[i] == value {
+            return
+        }
+        i += 1u64
+    }
+    out.push(value.clone())
+}
+
+priv fn emit_candidates(candidates: Vec<str>, prefix: str) needs { std.sys.Stdio } {
+    let i: u64 = 0u64
+    while i < candidates.len() {
+        let c = candidates[i]
+        if std.text.starts_with(c, prefix) {
+            say("${c}\n")
+        }
+        i += 1u64
+    }
+}
+
+pub fn cmd_complete(argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let n = argv.len()
+    let prefix = if n > 0u64 { argv[n - 1u64].clone() } else { "".clone() }
+    let words = Vec.new<str>()
+    let i: u64 = 0u64
+    while i + 1u64 < n {
+        words.push(argv[i].clone())
+        i += 1u64
+    }
+    let candidates = Vec.new<str>()
+    if words.len() == 0u64 {
+        add_candidate(mut candidates, "build")
+        add_candidate(mut candidates, "check")
+        add_candidate(mut candidates, "test")
+        add_candidate(mut candidates, "run")
+        add_candidate(mut candidates, "list")
+        add_candidate(mut candidates, "pulse")
+        add_candidate(mut candidates, "topic")
+        add_candidate(mut candidates, "node")
+        add_candidate(mut candidates, "completion")
+        add_candidate(mut candidates, "help")
+    } else if words[0] == "pulse" {
+        if words.len() == 1u64 {
+            add_candidate(mut candidates, "list")
+            add_candidate(mut candidates, "show")
+            add_candidate(mut candidates, "help")
+        } else if words[1] == "show" && words.len() == 2u64 {
+            match collect_pulses(".") {
+                .Some(ps) => {
+                    let j: u64 = 0u64
+                    while j < ps.len() {
+                        let p = ps[j]
+                        add_candidate(mut candidates, "${p.package}.${p.name}")
+                        add_candidate(mut candidates, p.name)
+                        j += 1u64
+                    }
+                },
+                .None => {},
+            }
+        }
+    } else if words[0] == "topic" {
+        if words.len() == 1u64 {
+            add_candidate(mut candidates, "list")
+            add_candidate(mut candidates, "pub")
+            add_candidate(mut candidates, "echo")
+            add_candidate(mut candidates, "hz")
+            add_candidate(mut candidates, "info")
+            add_candidate(mut candidates, "help")
+        } else if words.len() == 2u64 && (words[1] == "pub" || words[1] == "echo"
+            || words[1] == "hz" || words[1] == "info")
+        {
+            match collect_topics(".") {
+                .Some(ts) => {
+                    let j: u64 = 0u64
+                    while j < ts.len() {
+                        add_candidate(mut candidates, ts[j].name)
+                        j += 1u64
+                    }
+                },
+                .None => {},
+            }
+        } else if words.len() == 3u64 && words[1] == "pub" {
+            match collect_pulses(".") {
+                .Some(ps) => {
+                    let j: u64 = 0u64
+                    while j < ps.len() {
+                        add_candidate(mut candidates, "${ps[j].package}.${ps[j].name}")
+                        add_candidate(mut candidates, ps[j].name)
+                        j += 1u64
+                    }
+                },
+                .None => {},
+            }
+        }
+    } else if words[0] == "node" {
+        if words.len() == 1u64 {
+            add_candidate(mut candidates, "list")
+            add_candidate(mut candidates, "info")
+            add_candidate(mut candidates, "help")
+        } else if words.len() == 2u64 && words[1] == "info" {
+            let known = collect_known_nodes(".")
+            let j: u64 = 0u64
+            while j < known.len() {
+                add_candidate(mut candidates, known[j].name)
+                j += 1u64
+            }
+        }
+    } else if words[0] == "completion" {
+        if words.len() == 1u64 {
+            add_candidate(mut candidates, "bash")
+            add_candidate(mut candidates, "zsh")
+            add_candidate(mut candidates, "fish")
+        }
+    } else if words[0] == "help" {
+        add_candidate(mut candidates, "build")
+        add_candidate(mut candidates, "check")
+        add_candidate(mut candidates, "test")
+        add_candidate(mut candidates, "run")
+        add_candidate(mut candidates, "list")
+        add_candidate(mut candidates, "pulse")
+        add_candidate(mut candidates, "topic")
+        add_candidate(mut candidates, "node")
+    } else if words[0] == "build" || words[0] == "check" || words[0] == "test" {
+        if words.len() == 1u64 {
+            add_candidate(mut candidates, "--release")
+            add_candidate(mut candidates, "--dev")
+            add_candidate(mut candidates, "--help")
+        }
+    }
+    emit_candidates(candidates, prefix)
+    0u8
+}
+
+pub fn cmd_completion(argv: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    if argv.len() == 0u64 || argv[0] == "-h" || argv[0] == "--help" || argv[0] == "help" {
+        eprint("usage: flesh completion <bash|zsh|fish>\n")
+        return if argv.len() == 0u64 { 2u8 } else { 0u8 }
+    }
+    let shell = argv[0]
+    if shell == "bash" {
+        say(r#"# bash completion for flesh
+_flesh_complete() {
+    local cur out
+    cur="${COMP_WORDS[COMP_CWORD]}"
+    out="$(flesh __complete "${COMP_WORDS[@]:1}" 2>/dev/null)"
+    COMPREPLY=( $(compgen -W "$out" -- "$cur") )
+}
+complete -o default -F _flesh_complete flesh
+"#)
+        return 0u8
+    }
+    if shell == "zsh" {
+        say(r#"#compdef flesh
+_flesh_complete() {
+    local -a candidates
+    candidates=(${(f)"$(flesh __complete "${words[@]:1}" 2>/dev/null)"})
+    _describe 'flesh' candidates
+}
+compdef _flesh_complete flesh
+"#)
+        return 0u8
+    }
+    if shell == "fish" {
+        say(r#"complete -c flesh -f -a '(flesh __complete (commandline -opc)[2..-1] (commandline -ct))'
+"#)
+        return 0u8
+    }
+    eprint("${red("error:")} unknown shell '${shell}' (use bash, zsh or fish)\n")
+    2u8
+}

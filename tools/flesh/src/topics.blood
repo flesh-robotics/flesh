@@ -486,6 +486,95 @@ pub fn collect_topics(base: str) -> Option<Vec<TopicInfo>> needs { std.sys.Fs, s
     .Some(topics)
 }
 
+pub struct KnownNode {
+    pub id: u64,
+    pub name: str,
+    pub package: str,
+}
+
+pub fn collect_known_nodes(base: str) -> Vec<KnownNode> needs { std.sys.Fs, std.sys.Stdio } {
+    let out = Vec.new<KnownNode>()
+    let packages = match load_packages(base) {
+        .Some(p) => p,
+        .None => return out,
+    }
+    let pi: u64 = 0u64
+    while pi < packages.len() {
+        let pkg = packages[pi]
+        let files = match collect_sources(pkg) {
+            .Some(f) => f,
+            .None => return out,
+        }
+        let fi: u64 = 0u64
+        while fi < files.len() {
+            let text = files[fi].text
+            let needle = "Node.open(\""
+            let pos: u64 = 0u64
+            let going: bool = true
+            while going {
+                let at = try {
+                    std.text.find_from(text, needle, pos)?
+                } catch {
+                    _ => {
+                        going = false
+                        0u64
+                    },
+                }
+                if going {
+                    let start = at + std.text.len(needle)
+                    let end = try {
+                        std.text.find_from(text, "\"", start)?
+                    } catch {
+                        _ => text.len()
+                    }
+                    if end > start {
+                        let nname = text[start..end].clone()
+                        let raw_id = fnv1a64_str(nname)
+                        let nid: u64 = if raw_id == 0u64 { 1u64 } else { raw_id }
+                        let seen: bool = false
+                        let j: u64 = 0u64
+                        while j < out.len() {
+                            if out[j].id == nid {
+                                seen = true
+                            }
+                            j += 1u64
+                        }
+                        if !seen {
+                            out.push(KnownNode { id: nid, name: nname, package: pkg.name.clone() })
+                        }
+                    }
+                    pos = end + 1u64
+                }
+            }
+            fi += 1u64
+        }
+        pi += 1u64
+    }
+    out
+}
+
+pub fn known_node_name(nodes: Vec<KnownNode>, id: u64) -> str {
+    let i: u64 = 0u64
+    while i < nodes.len() {
+        if nodes[i].id == id {
+            return nodes[i].name.clone()
+        }
+        i += 1u64
+    }
+    "".clone()
+}
+
+pub fn known_node_package(nodes: Vec<KnownNode>, id: u64) -> str {
+    let i: u64 = 0u64
+    while i < nodes.len() {
+        if nodes[i].id == id {
+            return nodes[i].package.clone()
+        }
+        i += 1u64
+    }
+    "".clone()
+}
+
 pub fn cmd_topic(argv: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.os.Libc, std.sys.Process } {
     if argv.len() == 0u64 {
         eprint("usage: flesh topic list [DIR]\n")
@@ -506,34 +595,10 @@ pub fn cmd_topic(argv: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
         i += 1u64
     }
     if sub == "list" {
-        if rest.len() > 1u64 {
-            eprint("flesh: usage: flesh topic list [DIR]\n")
-            return 2u8
-        }
-        let base = if rest.len() == 1u64 { rest[0].clone() } else { ".".clone() }
-        let topics = match collect_topics(base) {
-            .Some(t) => t,
-            .None => return 1u8,
-        }
-        let names = Vec.new<str>()
-        let ti: u64 = 0u64
-        while ti < topics.len() {
-            let name = topics[ti].name
-            let seen: bool = false
-            let j: u64 = 0u64
-            while j < names.len() {
-                if names[j] == name {
-                    seen = true
-                }
-                j += 1u64
-            }
-            if !seen {
-                names.push(name.clone())
-                say("${name}\n")
-            }
-            ti += 1u64
-        }
-        return 0u8
+        return cmd_topic_list_active(rest)
+    }
+    if sub == "info" {
+        return cmd_topic_info(rest)
     }
     if sub == "pub" {
         return cmd_topic_pub(rest)

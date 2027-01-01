@@ -209,26 +209,55 @@ flesh run talker_listener.talker.main
 
 ```sh
 flesh list [DIR]                       # Flesh packages under DIR (default .)
-flesh pulse list [DIR]                 # package.Message, path, schema id
+flesh pulse list [DIR]                 # package.Message, schema id, path
 flesh pulse show <Message> [DIR]       # Package.Message or unique Message
-flesh topic list [DIR]                 # topics declared in package sources
+
+# live discovery (UDP 7401): active nodes and topics only
+flesh node list [--timeout-ms N]
+flesh node info <name|id> [--timeout-ms N]
+flesh topic list [DIR] [--timeout-ms N]
+flesh topic info <topic> [--timeout-ms N]
 
 # topic pub: <topic> <Message> <JSON fields> [flags]
 flesh topic pub chatter HelloMsg '{"seq": 1, "data": "hi"}' --count 1
 flesh topic pub cmd two_robot.DriveCmd '{"seq": 1, "vx": 0.5, "omega": 0.1}' --lane critical
 
-# topic echo / hz: discover running nodes via UDP 7401 and print messages/rate
+# topic echo / hz: advertise via UDP discovery and print messages/rate
 flesh topic echo chatter --once
 flesh topic hz chatter --count 5
 ```
 
-- `topic pub` flags: `--rate HZ` (default 1), `--count N` (default 1; `0` runs
-  until interrupted), `--lane critical|best-effort` (otherwise inferred from
-  source `advertise`/`subscribe` calls), `--peer HOST:PORT` (repeatable; also
-  reads `FLESH_PEERS`), `--discovery-ms N` (default 1100).
-- `topic echo` flags: `--once`/`--count N` (default endless), `--timeout-ms N`.
-  Pulse decodes frames whose schema id matches a message in the workspace.
-- `topic hz` flags: `--count N`, `--timeout-ms N`; prints average rate per
-  received message.
-- `topic pub`, `echo` and `hz` use the Flesh control-plane wire format; `pub`
-  supports control messages (Pulse JSON), not bulk tensor topics.
+- `flesh node list` and `node info` read discovery beacons; default node ids
+  derived from `Node.open("name")` are shown with their source names. Nodes
+  with custom `FLESH_ROBOT_ID` values appear by id (use the id with
+  `node info`).
+- `flesh topic list` lists only active topics observed over the timeout
+  window (default 1300 ms): control messages received after sending a Flesh
+  discovery beacon, plus topics from packages with active nodes. `topic info`
+  shows topic id, message/schema, lane, status, observed publishers and frame
+  count.
+- `flesh topic pub` flags: `--rate HZ` (default 1), `--count N` (default 1;
+  `0` runs until interrupted), `--lane critical|best-effort` (otherwise
+  inferred from source `advertise`/`subscribe` calls), `--peer HOST:PORT`
+  (repeatable; also reads `FLESH_PEERS`), `--discovery-ms N` (default 1300).
+- `flesh topic echo` flags: `--once`/`--count N` (default endless),
+  `--timeout-ms N`. Pulse decodes frames whose schema id matches a message in
+  the workspace.
+- `flesh topic hz` flags: `--count N`, `--timeout-ms N`; prints average rate
+  per received message.
+- `flesh topic pub`, `echo` and `hz` use the Flesh control-plane wire format;
+  `pub` supports control messages (Pulse JSON), not bulk tensor topics.
+
+## 8. Shell completion
+
+`flesh completion <bash|zsh|fish>` prints a completion script. For bash:
+
+```sh
+flesh completion bash > ~/.local/share/bash-completion/completions/flesh
+```
+
+For zsh/fish use `~/.zfunc/_flesh` (with `~/.zfunc` on `fpath`) and
+`~/.config/fish/completions/flesh.fish`. Completion is dynamic: it completes
+commands, subcommands, pulse/message names, topic names and known node names
+from the current directory.
+

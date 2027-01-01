@@ -540,7 +540,7 @@ priv fn decode_value(
     pos: u64,
     ns: str,
     pulses: Vec<PulseInfo>,
-) -> Option<(str, u64)> {
+) -> Option<(str, u64)> needs { std.sys.Stdio } {
     if ty == "bool" {
         if pos >= data.len() {
             return .None
@@ -654,7 +654,7 @@ priv fn decode_message_value(
     data: [u8],
     pos: u64,
     pulses: Vec<PulseInfo>,
-) -> Option<(str, u64)> {
+) -> Option<(str, u64)> needs { std.sys.Stdio } {
     let out = "{ "
     let cursor = pos
     let i: u64 = 0u64
@@ -667,7 +667,7 @@ priv fn decode_message_value(
         if i > 0u64 {
             out.push(", ")
         }
-        out.push(f.name)
+        out.push(bold(cyan(f.name)))
         out.push(": ")
         out.push(item.0)
         cursor = item.1
@@ -681,7 +681,7 @@ priv fn decode_message_lines(
     spec: PulseInfo,
     data: [u8],
     pulses: Vec<PulseInfo>,
-) -> Option<str> {
+) -> Option<str> needs { std.sys.Stdio } {
     let out = ""
     let cursor: u64 = 0u64
     let i: u64 = 0u64
@@ -691,7 +691,7 @@ priv fn decode_message_lines(
             .Some(v) => v,
             .None => return .None,
         }
-        out.push(f.name)
+        out.push(bold(cyan(f.name)))
         out.push(": ")
         out.push(item.0)
         out.push("\n")
@@ -715,7 +715,7 @@ priv fn cmd_topic_pub(argv: Vec<str>) -> u8 needs {
     let rate: f64 = 1.0f64
     let count: u64 = 1u64
     let lane_opt = ""
-    let discovery_ms: u64 = 1100u64
+    let discovery_ms: u64 = 1300u64
     let peers = Vec.new<std.sys.SocketAddr>()
     let positionals: u64 = 0u64
     let i: u64 = 0u64
@@ -927,7 +927,7 @@ priv fn cmd_topic_pub(argv: Vec<str>) -> u8 needs {
             std.time.sleep(std.time.nanos(period_ns))
         }
     }
-    say("flesh: published ${sent} message(s) on ${topic}\n")
+    say("${green("OK")} published ${bold("${sent}")} message(s) on ${cyan(topic)}\n")
     0u8
 }
 
@@ -1060,16 +1060,16 @@ priv fn cmd_topic_echo(argv: Vec<str>) -> u8 needs {
                                                 .Some(text) => say(text),
                                                 .None => {
                                                     let hex = std.text.to_hex(payload.to_vec())
-                                                    say("raw: ${hex}\n")
+                                                    say("${yellow("raw")}: ${hex}\n")
                                                 },
                                             }
                                         },
                                         .None => {
                                             let hex = std.text.to_hex(payload.to_vec())
-                                            say("schema 0x${std.text.fmt_hex_u64(meta.schema_id, 16u64)} raw: ${hex}\n")
+                                            say("${yellow("schema")} 0x${std.text.fmt_hex_u64(meta.schema_id, 16u64)} ${yellow("raw")}: ${hex}\n")
                                         },
                                     }
-                                    say("---\n")
+                                    say("${dim("---")}\n")
                                     received += 1u64
                                     if count > 0u64 && received >= count {
                                         done = true
@@ -1213,7 +1213,7 @@ priv fn cmd_topic_hz(argv: Vec<str>) -> u8 needs {
                                         let elapsed = t - first_ns
                                         let rate = ((received - 1u64).to_f64() * 1_000_000_000.0f64) / elapsed.to_f64()
                                         let rate_s = std.text.fmt_f64_fixed(rate, 3u64)
-                                        say("average rate: ${rate_s} Hz (${received} messages)\n")
+                                        say("average rate: ${bold(green(rate_s))} Hz ${dim("(${received} messages)")}\n")
                                     }
                                     if count > 0u64 && received >= count {
                                         running = false

@@ -111,7 +111,10 @@ flesh run talker_listener.talker.main -- --count 5
 flesh list                              # list all Flesh packages
 flesh pulse list                        # list Pulse messages in packages
 flesh pulse show minimal_node.DriveCmd  # show one Pulse definition + schema
-flesh topic list                        # list topics found in packages
+flesh node list                         # active nodes (discovery beacons)
+flesh node info talker                  # details for one active node
+flesh topic list                        # active topics only
+flesh topic info chatter                # details for one topic
 ```
 
 `flesh build` (or `flesh build DIR`) builds:
@@ -138,7 +141,19 @@ flesh topic pub cmd two_robot.DriveCmd '{"seq": 1, "vx": 0.5, "omega": 0.1}' --l
 from package sources or accepts `--lane critical|best-effort`, and discovers
 nodes via UDP 7401 (or uses `FLESH_PEERS` / `--peer HOST:PORT`). `echo` and
 `hz` advertise themselves via discovery beacons and print decoded messages /
-rate. See `docs/USER_GUIDE.md` for details.
+rate. `topic list` and `node list` inspect live discovery traffic and only
+show what is currently active. See `docs/USER_GUIDE.md` for details.
+
+Shell completion is built in for bash, zsh and fish:
+
+```sh
+flesh completion bash > ~/.local/share/bash-completion/completions/flesh
+flesh completion zsh  > ~/.zfunc/_flesh      # if ~/.zfunc is on your fpath
+flesh completion fish > ~/.config/fish/completions/flesh.fish
+```
+
+The bash completion installed for this account is already active in new
+shells; open a new terminal (or source the file) after rebuilding.
 
 ## Quickstart
 

@@ -74,12 +74,19 @@ pub fn cmd_list(argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         .Some(p) => p,
         .None => return 1u8,
     }
+    let rows = Vec.new<Vec<str>>()
     let i: u64 = 0u64
     while i < packages.len() {
         let p = packages[i]
-        say("${p.name}  ${p.dir}\n")
+        let row = Vec.new<str>()
+        row.push(p.name.clone())
+        row.push(p.dir.clone())
+        rows.push(row)
         i += 1u64
     }
+    let headers: Vec<str> = ["PACKAGE".clone(), "PATH".clone()]
+    say(table(headers, rows))
+    say("${dim("${packages.len()} package(s)")}\n")
     0u8
 }
 
@@ -107,13 +114,21 @@ pub fn cmd_pulse(argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             .Some(p) => p,
             .None => return 1u8,
         }
+        let rows = Vec.new<Vec<str>>()
         let i: u64 = 0u64
         while i < pulses.len() {
             let p = pulses[i]
             let hex = std.text.fmt_hex_u64(p.schema_id, 16u64)
-            say("${p.package}.${p.name}  ${p.path}  0x${hex}\n")
+            let row = Vec.new<str>()
+            row.push("${p.package}.${p.name}")
+            row.push("0x${hex}")
+            row.push(p.path.clone())
+            rows.push(row)
             i += 1u64
         }
+        let headers: Vec<str> = ["MESSAGE".clone(), "SCHEMA".clone(), "PATH".clone()]
+        say(table(headers, rows))
+        say("${dim("${pulses.len()} pulse(s)")}\n")
         return 0u8
     }
     if sub == "show" {
@@ -153,16 +168,18 @@ pub fn cmd_pulse(argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         }
         let p = pulses[idx[0]]
         let hex = std.text.fmt_hex_u64(p.schema_id, 16u64)
-        say("package: ${p.package}\n")
-        say("message: ${p.name}\n")
-        say("schema: 0x${hex}\n")
-        say("path: ${p.path}\n\n")
+        say(section("Pulse ${p.package}.${p.name}"))
+        say(kv("Package", p.package))
+        say(kv("Message", p.name))
+        say(kv("Schema", "0x${hex}"))
+        say(kv("Path", p.path))
+        say("\n")
         let raw = try {
             std.sys.Fs.read_text(p.path)?
         } catch {
             std.Malformed { .. } => "",
             std.sys.IoError { .. } => {
-                eprint("flesh: cannot read ${p.path}\n")
+                eprint("${red("error:")} cannot read ${p.path}\n")
                 return 1u8
             },
         }
