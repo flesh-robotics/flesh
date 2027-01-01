@@ -35,10 +35,10 @@ another:
 
 ```sh
 # shell 1
-flesh run talker_listener.listener.main
+flesh run talker_listener listener
 
 # shell 2
-flesh run talker_listener.talker.main
+flesh run talker_listener talker
 ```
 
 Each node derives its robot id and default ports from its name and discovery
@@ -69,10 +69,10 @@ You can also run the entries directly through `flesh run` after building:
 
 ```sh
 FLESH_ROBOT_ID=2 FLESH_CONTROL_PORT=17465 FLESH_BULK_PORT=17467 \
-flesh run talker_listener.listener.main -- --count 5
+flesh run talker_listener listener --count 5
 FLESH_ROBOT_ID=1 FLESH_CONTROL_PORT=17464 FLESH_BULK_PORT=17466 \
 FLESH_PEERS="127.0.0.1:17465:17467" \
-flesh run talker_listener.talker.main -- --count 5
+flesh run talker_listener talker --count 5
 ```
 
 ## Two hosts

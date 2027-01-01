@@ -201,9 +201,15 @@ flesh build                           # regenerate messages + build all packages
 FLESH_CONTROL_PORT=17476 FLESH_BULK_PORT=17477 ./examples/minimal_node/build/minimal_node
 
 # no-config two-terminal pair (discovery on 7401, ports derived from names)
-flesh run talker_listener.listener.main
-flesh run talker_listener.talker.main
+flesh run talker_listener listener
+flesh run talker_listener talker
 ```
+
+`flesh run [blood run flags...] <package> <node> [-- args...]` resolves the
+package/node to its entry (for example `talker_listener talker` →
+`talker_listener.talker.main`) and passes arguments after the node to the
+program. The old `flesh run <entry-symbol>` form remains accepted as a
+fallback.
 
 ## 7. Inspect packages, Pulses and topics
 

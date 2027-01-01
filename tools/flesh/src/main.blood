@@ -25,6 +25,12 @@ pub struct PackageInfo {
     pub unloaded: Vec<str>,
 }
 
+pub struct RunTarget {
+    pub package: str,
+    pub name: str,
+    pub symbol: str,
+}
+
 priv struct EntryInfo {
     symbol: str,
     out_name: str,
@@ -485,6 +491,34 @@ pub fn load_packages(base: str) -> Option<Vec<PackageInfo>> needs { std.sys.Fs, 
     .Some(packages)
 }
 
+pub fn collect_run_targets(base: str) -> Vec<RunTarget> needs { std.sys.Fs, std.sys.Stdio } {
+    let out = Vec.new<RunTarget>()
+    let packages = match load_packages(base) {
+        .Some(p) => p,
+        .None => return out,
+    }
+    let i: u64 = 0u64
+    while i < packages.len() {
+        let pkg = packages[i]
+        match discover_entries(pkg) {
+            .Some(entries) => {
+                let j: u64 = 0u64
+                while j < entries.len() {
+                    out.push(RunTarget {
+                        package: pkg.name.clone(),
+                        name: entries[j].out_name.clone(),
+                        symbol: entries[j].symbol.clone(),
+                    })
+                    j += 1u64
+                }
+            },
+            .None => {},
+        }
+        i += 1u64
+    }
+    out
+}
+
 pub fn find_workspace_root() -> str needs { std.sys.Fs } {
     let cwd = try {
         std.sys.Fs.resolve(".")?
@@ -663,7 +697,7 @@ priv fn usage() needs { std.sys.Stdio } {
     eprint("  ${cyan("flesh build")} [DIR] [blood build flags...]\n")
     eprint("  ${cyan("flesh check")} [DIR] [blood check flags...]\n")
     eprint("  ${cyan("flesh test")}  [DIR] [blood test flags...]\n")
-    eprint("  ${cyan("flesh run")}   [blood run args...]\n")
+    eprint("  ${cyan("flesh run")}   [blood run flags...] <package> <node> [-- args...]\n")
     eprint("\n${bold("Inspect")}\n")
     eprint("  ${cyan("flesh list")}  [DIR]              Flesh packages under DIR\n")
     eprint("  ${cyan("flesh pulse list")} [DIR]        Pulse messages in packages\n")
@@ -728,16 +762,64 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
     }
     if command == "run" {
         if argv.len() < 2u64 {
-            eprint("flesh: run requires a blood run entry\n")
-            usage()
+            eprint("${red("error:")} usage: flesh run [blood run flags...] <package> <node> [-- args...]\n")
             return 2u8
         }
-        let run_args = Vec.new<str>()
-        run_args.push("run".clone())
+        let blood_opts = Vec.new<str>()
+        let prog_args = Vec.new<str>()
+        let pkg_arg = ""
+        let node_arg = ""
+        let legacy_entry = ""
+        let collecting: bool = false
         let ri: u64 = 1u64
         while ri < argv.len() {
-            run_args.push(argv[ri].clone())
-            ri += 1u64
+            let a = argv[ri]
+            if collecting {
+                if a == "--" && prog_args.len() == 0u64 {
+                    // optional separator between node and its arguments
+                } else {
+                    prog_args.push(a.clone())
+                }
+                ri += 1u64
+            } else if a == "-h" || a == "--help" {
+                eprint("usage: flesh run [blood run flags...] <package> <node> [-- args...]\n")
+                eprint("  e.g. flesh run talker_listener listener\n")
+                eprint("       flesh run talker_listener talker --count 5\n")
+                return 0u8
+            } else if a == "--dev" || a == "--release" || a == "--symbols" || a == "--offline" {
+                blood_opts.push(a.clone())
+                ri += 1u64
+            } else if a == "--target" {
+                if ri + 1u64 >= argv.len() {
+                    eprint("${red("error:")} --target requires a value\n")
+                    return 2u8
+                }
+                blood_opts.push(a.clone())
+                blood_opts.push(argv[ri + 1u64].clone())
+                ri += 2u64
+            } else if std.text.starts_with(a, "-") {
+                eprint("${red("error:")} unknown run option '${a}'\n")
+                return 2u8
+            } else if std.text.len(pkg_arg) == 0u64 {
+                if std.text.contains(a, ".") {
+                    legacy_entry = a.clone()
+                    collecting = true
+                    ri += 1u64
+                } else {
+                    pkg_arg = a.clone()
+                    ri += 1u64
+                }
+            } else if std.text.len(node_arg) == 0u64 {
+                node_arg = a.clone()
+                collecting = true
+                ri += 1u64
+            } else {
+                ri += 1u64
+            }
+        }
+        if std.text.len(legacy_entry) == 0u64 && (std.text.len(pkg_arg) == 0u64 || std.text.len(node_arg) == 0u64) {
+            eprint("${red("error:")} usage: flesh run [blood run flags...] <package> <node> [-- args...]\n")
+            return 2u8
         }
         let ws = find_workspace_root()
         let dirs = Vec.new<str>()
@@ -753,8 +835,70 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
             }
             di += 1u64
         }
+        let entry_symbol = legacy_entry.clone()
+        if std.text.len(entry_symbol) == 0u64 {
+            let pkg_found: bool = false
+            let pi: u64 = 0u64
+            while pi < packages.len() {
+                let pkg = packages[pi]
+                if pkg.name == pkg_arg {
+                    pkg_found = true
+                    match discover_entries(pkg) {
+                        .Some(entries) => {
+                            let single = entries.len() == 1u64
+                            let ei: u64 = 0u64
+                            while ei < entries.len() {
+                                let e = entries[ei]
+                                if e.out_name == node_arg || e.symbol == node_arg
+                                    || e.symbol == "${pkg_arg}.${node_arg}.main"
+                                    || (node_arg == "main" && single)
+                                {
+                                    entry_symbol = e.symbol.clone()
+                                }
+                                ei += 1u64
+                            }
+                        },
+                        .None => return 1u8,
+                    }
+                }
+                pi += 1u64
+            }
+            if !pkg_found {
+                eprint("${red("error:")} package not found: ${pkg_arg}\n")
+                eprint("  run `${cyan("flesh list")}` to see available packages\n")
+                return 1u8
+            }
+            if std.text.len(entry_symbol) == 0u64 {
+                eprint("${red("error:")} node '${node_arg}' not found in package '${pkg_arg}'\n")
+                let targets = collect_run_targets(ws)
+                let ti: u64 = 0u64
+                while ti < targets.len() {
+                    if targets[ti].package == pkg_arg {
+                        eprint("  available: ${targets[ti].name}\n")
+                    }
+                    ti += 1u64
+                }
+                return 1u8
+            }
+        }
         if !generate_all(packages) {
             return 1u8
+        }
+        let run_args = Vec.new<str>()
+        run_args.push("run".clone())
+        let oi: u64 = 0u64
+        while oi < blood_opts.len() {
+            run_args.push(blood_opts[oi].clone())
+            oi += 1u64
+        }
+        run_args.push(entry_symbol)
+        if prog_args.len() > 0u64 {
+            run_args.push("--".clone())
+            let ai: u64 = 0u64
+            while ai < prog_args.len() {
+                run_args.push(prog_args[ai].clone())
+                ai += 1u64
+            }
         }
         if run_blood(run_args, ".") {
             0u8

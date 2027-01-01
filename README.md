@@ -107,7 +107,7 @@ flesh build                             # like colcon build: all packages under 
 flesh build examples/minimal_node       # only packages under a directory
 flesh check                             # check all workspace members
 flesh test                              # run all workspace tests
-flesh run talker_listener.talker.main -- --count 5
+flesh run talker_listener talker --count 5
 flesh list                              # list all Flesh packages
 flesh pulse list                        # list Pulse messages in packages
 flesh pulse show minimal_node.DriveCmd  # show one Pulse definition + schema
@@ -153,7 +153,8 @@ flesh completion fish > ~/.config/fish/completions/flesh.fish
 ```
 
 The bash completion installed for this account completes commands and
-subcommands, `run` entries, topics, Pulses, node names/ids, and common flags.
+subcommands, `run` packages/nodes, topics, Pulses, node names/ids, and common
+flags.
 It is active in new shells; open a new terminal (or source the file) after
 rebuilding.
 
@@ -175,8 +176,8 @@ regenerates every package's `.pulse` message code into that package's
 files or on a fresh checkout.
 
 To try the basic talker/listener pair interactively (after building), run
-`flesh run talker_listener.listener.main` in one terminal and
-`flesh run talker_listener.talker.main` in another (see
+`flesh run talker_listener listener` in one terminal and
+`flesh run talker_listener talker` in another (see
 `examples/talker_listener/README.md`). Both nodes derive distinct default
 ids/ports from their names and find each other through UDP discovery on
 port 7401; `FLESH_*` environment variables override ids, ports and peers.
