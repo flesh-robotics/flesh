@@ -13,7 +13,7 @@ same-host shared-memory path was prototyped and evaluated.
   connections by `topic_id` as before.
 - **Persistent bulk connections**: each bulk writer keeps one TCP connection
   per peer and reconnects after a failure instead of connecting per frame.
-  Each peer frame still has a 100 ms connect timeout and a 500 ms idle
+  Each peer frame still has a 100 ms connect timeout and a 2 s idle
   write timeout (`BULK_WRITE_TIMEOUT_NS`) that resets whenever bytes make
   progress; a stalled peer loses its frame, while a slow but progressing
   peer can finish a large frame.

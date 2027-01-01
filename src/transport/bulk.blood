@@ -4,7 +4,7 @@ namespace flesh
 pub const TENSOR_META_CAP: u64 = 4096;
 pub const TENSOR_BULK_TAG: u8 = 2;
 /// Idle write timeout for one bulk frame; resets while bytes make progress.
-pub const BULK_WRITE_TIMEOUT_NS: u64 = 500_000_000;
+pub const BULK_WRITE_TIMEOUT_NS: u64 = 2_000_000_000;
 
 pub fn tensor_schema_id() -> u64 {
     schema_id("flesh.Tensor.v1")
