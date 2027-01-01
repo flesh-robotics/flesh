@@ -9,7 +9,7 @@ test "two nodes discover each other over loopback multicast and exchange a messa
         let b_cfg = NodeConfig { robot_id: 2, control_port: 17451, bulk_port: 17452, discovery_port: 17440, peers: no_peers }
         let b = Node.new(b_cfg)?
         let sub: Subscriber<DiscCmd> = try {
-            b.subscribe<DiscCmd>("cmd", .Critical, 0x1111)?
+            b.subscribe_with_schema<DiscCmd>("cmd", .Critical, 0x1111)?
         } catch {
             err => { let _ = err; b.release(); assert false; return },
         }
@@ -20,7 +20,7 @@ test "two nodes discover each other over loopback multicast and exchange a messa
         let a_cfg = NodeConfig { robot_id: 1, control_port: 17450, bulk_port: 17453, discovery_port: 17441, peers: no_peers_a }
         let a = Node.new(a_cfg)?
         let pub_a: Publisher<DiscCmd> = try {
-            a.advertise<DiscCmd>("cmd", .Critical, 0x1111)?
+            a.advertise_with_schema<DiscCmd>("cmd", .Critical, 0x1111)?
         } catch {
             err => { let _ = err; a.release(); assert false; return },
         }
@@ -58,7 +58,7 @@ test "steady-state publish with a live peer allocates nothing" {
         let cfg = NodeConfig { robot_id: 3u64, control_port: 17436, bulk_port: 17437, discovery_port: 17438, peers: no_peers }
         let a = Node.new(cfg)?
         let pub_a: Publisher<DiscCmd> = try {
-            a.advertise<DiscCmd>("cmd", .Critical, 0x1111)?
+            a.advertise_with_schema<DiscCmd>("cmd", .Critical, 0x1111)?
         } catch {
             err => { let _ = err; a.release(); assert false; return },
         }
@@ -103,7 +103,7 @@ test "bye beacon removes a stopped peer" {
         let cfg = NodeConfig { robot_id: 3u64, control_port: 17455u16, bulk_port: 17456u16, discovery_port: 17454u16, peers: no_peers }
         let a = Node.new(cfg)?
         let pub_a: Publisher<DiscCmd> = try {
-            a.advertise<DiscCmd>("cmd", .Critical, 0x1111)?
+            a.advertise_with_schema<DiscCmd>("cmd", .Critical, 0x1111)?
         } catch {
             err => { let _ = err; a.release(); assert false; return },
         }

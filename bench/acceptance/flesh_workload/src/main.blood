@@ -7,6 +7,12 @@ pub struct BenchCmd {
     pub pad: Vec<u8>,
 }
 
+impl flesh.Message for BenchCmd {
+    fn schema_id() -> u64 {
+        0x4242u64
+    }
+}
+
 @derive(Copy, std.Eq, std.Show)
 priv enum BenchRole {
     Sender,
@@ -283,7 +289,7 @@ priv fn sender_thread(move args: SenderArgs) -> SenderResult needs { std.sys.Net
         _ => return fail_result,
     }
     let cmd_pub: flesh.Publisher<BenchCmd> = try {
-        node.advertise<BenchCmd>("bench_cmd", flesh.Lane.Critical, 0x4242u64)?
+        node.advertise<BenchCmd>("bench_cmd", flesh.Lane.Critical)?
     } catch {
         _ => {
             node.release()
@@ -572,7 +578,7 @@ priv fn run_receiver(cfg: BenchCli, path: str) -> u8 needs { std.sys.Net, std.sy
         _ => return 1u8,
     }
     let cmd_sub: flesh.Subscriber<BenchCmd> = try {
-        node.subscribe<BenchCmd>("bench_cmd", flesh.Lane.Critical, 0x4242u64)?
+        node.subscribe<BenchCmd>("bench_cmd", flesh.Lane.Critical)?
     } catch {
         _ => {
             node.release()

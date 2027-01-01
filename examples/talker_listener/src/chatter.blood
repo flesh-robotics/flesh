@@ -22,3 +22,9 @@ pub const LISTENER_BULK_PORT: u16 = 17467;
 pub fn hello_schema_id() -> u64 {
     flesh.schema_id(HELLO_SCHEMA)
 }
+
+impl flesh.Message for HelloMsg {
+    fn schema_id() -> u64 {
+        hello_schema_id()
+    }
+}

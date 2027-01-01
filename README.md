@@ -44,7 +44,8 @@ tests/         all `flesh` tests, mirroring src/ subdirectories
                node_discovery_tests
 examples/two_robot/              two-robot demo, run_local.sh, runbook
 examples/talker_listener/        minimal talker/listener pair (ROS 2 tutorial style)
-examples/minimal_node/           minimal custom-message publisher node
+examples/minimal_node/           minimal node using a generated .fmsg message
+tools/flesh_msgc.py              .fmsg message compiler (generates Blood types)
 bench/acceptance/                Flesh workload (src/ + tests/), ROS 2 baseline,
                                  orchestrator, RESULTS.md
 docs/superpowers/specs/          approved design spec
@@ -60,7 +61,9 @@ packages.
 ## Toolchain
 
 - Blood **0.0.28** (pinned, unmodified)
-- Clang 16 or newer (`$BLOOD_CC` may point to it)
+- Clang 16 or newer (`$BLOOD_CC` may point to it); Flesh builds a small C shim
+  (`src/transport/shm_ffi.c`) for the same-host shared-memory tensor path
+- Python 3 for `tools/flesh_msgc.py` (`.fmsg` message compiler)
 - Linux x86-64 or arm64
 
 If Blood or Clang are installed under `~/.local/bin`, put them on `PATH`
@@ -96,77 +99,55 @@ pass rules hold (a 1-trial/2 s run is a smoke test; use `--trials 30
 
 ## V1 API overview
 
-Messages are plain Blood structs that derive `bind.Pack`; endpoints are typed
-by the message, and the schema id is a 64-bit FNV-1a hash of a canonical
-string (`schema_id("my.Msg.v1")`).
+Messages are defined in `.fmsg` files (ROS-2-style `type name` lines) and
+compiled into Blood structs with a schema id by `tools/flesh_msgc.py`:
 
 ```blood
-namespace robot
-
-@derive(bind.Pack, std.Eq, Copy, std.Show)
-pub struct DriveCmd {
-    pub seq: u64,
-    pub vx: f32,
-    pub omega: f32,
-}
-
-// Inside a node setup function (error cleanup elided; see examples/two_robot):
-let peers: Vec<flesh.PeerConfig> = [
-    flesh.PeerConfig { robot_id: 2, host: "192.168.1.20", control_port: 17461, bulk_port: 17462 },
-]
-let cfg = flesh.NodeConfig {
-    robot_id: 1,
-    control_port: 17460,
-    bulk_port: 17463,
-    discovery_port: 0,        // 0 disables beacons; e.g. 7401 enables discovery
-    peers,
-}
-let node = flesh.Node.new(cfg)?
-let cmd: flesh.Publisher<DriveCmd> =
-    node.advertise<DriveCmd>("cmd", flesh.Lane.Critical, 0x4242)?
-let camera: flesh.TensorPublisher = node.advertise_tensor("camera")?
-let run = node.start()?          // UDP control, TCP bulk, optional discovery threads
-defer run.stop()
-
-// Publish a control message and a 480x640 F32 frame on the Bulk lane:
-cmd.publish(DriveCmd { seq: 1, vx: 0.5, omega: 0.1 })?
-let shape: Vec<u64> = [480, 640]
-let frame = flesh.Tensor.zeros(flesh.DType.F32, move shape)?
-camera.publish(move frame)?      // queues (capacity 2, drop-oldest); never blocks on TCP
+// messages/DriveCmd.fmsg
+u64 seq
+f32 vx
+f32 omega
 ```
 
-The sketch omits error cleanup: fallible setup steps fail with
-`std.sys.IoError` or `TopicError`, and `node`/endpoints must be released on
-error paths (the demo uses explicit `try ... catch` blocks and `defer`).
-The receiving side mirrors it with `node.subscribe<DriveCmd>("cmd",
-flesh.Lane.Critical, 0x4242)` and `node.subscribe_tensor("camera")`; `take()`
-/ `take_envelope()` return the newest control message (decoded, with `seq`,
-`send_ts_ns`, `recv_wall_ns`), and `take_latest()` /
-`take_latest_envelope()` return the newest tensor or `TensorEnvelope`.
-`stats()` on either side returns a `StatsSnapshot` (sent, received, gaps,
-superseded, dropped, rejected, staleness, deadline misses).
+```sh
+python3 tools/flesh_msgc.py --namespace minimal_node messages src/generated
+```
 
-Key types and helpers:
+The generator emits `@derive(bind.Pack, std.Eq, std.Show) pub struct DriveCmd
+{ ... }` plus `impl flesh.Message for DriveCmd` carrying the FNV-1a schema id.
+Node code then contains no addresses, ports or schema numbers:
 
-- `Tensor`, `DType`, `TensorBuf`: typed shape + byte buffer; `zeros`,
-  `with_buf`, `bytes`, `bytes_mut`, `numel`, `byte_len`.
-- `Lane`: `Critical` and `BestEffort` run on UDP control (max 1024-byte
-  payload), `Bulk` runs on TCP streams (max 16,777,216-byte frames) and is
-  the lane used by `TensorPublisher` / `TensorSubscriber`.
-- `NodeConfig` / `PeerConfig`: robot id, control/bulk ports, discovery
-  port, static peers. Publishers send to the union of static and live
-  discovered peers, excluding the node's own robot id.
-- `MessageEnvelope<M>` and `TensorEnvelope`: value plus `seq`,
-  `send_ts_ns`, `recv_wall_ns`.
-- `DeadlineTracker`, `PeriodicClock`: deadline miss/worst-late accounting
-  and periodic cycle arithmetic; put `@budget(max_heap_allocs: 0)` on
-  critical hot helpers.
-- `schema_id`, `topic_id_of`, `check_topic_name`: schema/topic identity.
+```blood
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Threads, std.sys.Clock, std.sys.Poll, std.sys.Fs } {
+    provide { flesh.FleshShm } {
+        let node = flesh.Node.open("minimal_node")?      // transport config from FLESH_* env
+        let cmd = node.advertise<DriveCmd>("cmd", flesh.Lane.Critical)?
+        defer cmd.release()
+        let camera = node.advertise_tensor("camera")?
+        defer camera.release()
+        let run = node.start()?
+        defer run.stop()
+        cmd.publish(DriveCmd { seq: 1, vx: 0.5f32, omega: 0.1f32 })?
+        let frame = flesh.Tensor.zeros(flesh.DType.F32, [480, 640])?
+        camera.publish(move frame)?
+        0u8
+    }
+}
+```
 
-Background threads are exposed through a `RunningNode` handle; stop it with
-`run.stop()` and release endpoints with `.release()` where the type is
-linear (`Publisher`, `Subscriber`, `TensorPublisher`, `TensorSubscriber`,
-`Node` before `start`). Stop the node before releasing subscribers.
+- `flesh.Node.open(name)` reads `FLESH_ROBOT_ID`, `FLESH_CONTROL_PORT`,
+  `FLESH_BULK_PORT`, `FLESH_DISCOVERY_PORT`, `FLESH_PEERS` (all optional;
+  defaults: hash of name, 17460, 17463, 0, empty). The explicit
+  `flesh.Node.new(NodeConfig { ... })` API and
+  `advertise_with_schema`/`subscribe_with_schema` remain for advanced use.
+- `Lane.Critical` / `Lane.BestEffort` use the UDP control plane (payload ≤
+  1024 bytes); tensors use the `Bulk` plane (TCP / same-host shared memory,
+  frames ≤ 16 MiB).
+- Subscribers read with `take()`/`take_envelope()`; tensor subscribers with
+  `take_latest()`/`take_latest_envelope()`. `stats()` returns a
+  `StatsSnapshot`.
+- Messages are plain Blood structs deriving `bind.Pack`; see
+  `examples/minimal_node` and `examples/talker_listener`.
 
 ## Limits (V1)
 
@@ -191,7 +172,7 @@ linear (`Publisher`, `Subscriber`, `TensorPublisher`, `TensorSubscriber`,
 
 - Design spec: `docs/superpowers/specs/2026-12-31-flesh-robotics-middleware-design.md`
 - Implementation plan: `docs/superpowers/plans/2026-12-31-flesh-v1.md`
-- User guide (nodes and custom messages): `docs/USER_GUIDE.md`
+- User guide (nodes and `.fmsg` messages): `docs/USER_GUIDE.md`
 - Two-robot demo: `examples/two_robot/README.md`
 - Talker/listener example: `examples/talker_listener/README.md`
 - Minimal node example: `examples/minimal_node/`

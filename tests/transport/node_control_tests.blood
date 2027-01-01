@@ -19,7 +19,7 @@ test "critical messages cross loopback and newest wins" {
         let b_cfg = NodeConfig { robot_id: 2, control_port: 17411, bulk_port: 17412, discovery_port: 0, peers: peers_b }
         let b = Node.new(b_cfg)?
         let sub: Subscriber<CmdMsg> = try {
-            b.subscribe<CmdMsg>("cmd", .Critical, 0x1111)?
+            b.subscribe_with_schema<CmdMsg>("cmd", .Critical, 0x1111)?
         } catch {
             err => { let _ = err; b.release(); assert false; return },
         }
@@ -30,7 +30,7 @@ test "critical messages cross loopback and newest wins" {
         let a_cfg = NodeConfig { robot_id: 1, control_port: 17410, bulk_port: 17413, discovery_port: 0, peers: peers_a }
         let a = Node.new(a_cfg)?
         let pub_a: Publisher<CmdMsg> = try {
-            a.advertise<CmdMsg>("cmd", .Critical, 0x1111)?
+            a.advertise_with_schema<CmdMsg>("cmd", .Critical, 0x1111)?
         } catch {
             err => { let _ = err; a.release(); b_run.stop(); assert false; return },
         }
@@ -57,7 +57,7 @@ test "schema mismatch is rejected and counted" {
         let b_cfg = NodeConfig { robot_id: 2, control_port: 17401, bulk_port: 17402, discovery_port: 0, peers: peers_b }
         let b = Node.new(b_cfg)?
         let sub: Subscriber<CmdMsg> = try {
-            b.subscribe<CmdMsg>("cmd", .Critical, 0x2222)?
+            b.subscribe_with_schema<CmdMsg>("cmd", .Critical, 0x2222)?
         } catch {
             err => { let _ = err; b.release(); assert false; return },
         }
@@ -68,7 +68,7 @@ test "schema mismatch is rejected and counted" {
         let a_cfg = NodeConfig { robot_id: 1, control_port: 17400, bulk_port: 17403, discovery_port: 0, peers: peers_a }
         let a = Node.new(a_cfg)?
         let pub_a: Publisher<CmdMsg> = try {
-            a.advertise<CmdMsg>("cmd", .Critical, 0x1111)?
+            a.advertise_with_schema<CmdMsg>("cmd", .Critical, 0x1111)?
         } catch {
             err => { let _ = err; a.release(); b_run.stop(); assert false; return },
         }
@@ -91,7 +91,7 @@ test "lane mismatch is rejected and counted" {
         let b_cfg = NodeConfig { robot_id: 2, control_port: 17405, bulk_port: 17406, discovery_port: 0, peers: peers_b }
         let b = Node.new(b_cfg)?
         let sub: Subscriber<CmdMsg> = try {
-            b.subscribe<CmdMsg>("cmd", .Critical, 0x1111)?
+            b.subscribe_with_schema<CmdMsg>("cmd", .Critical, 0x1111)?
         } catch {
             err => { let _ = err; b.release(); assert false; return },
         }
@@ -102,7 +102,7 @@ test "lane mismatch is rejected and counted" {
         let a_cfg = NodeConfig { robot_id: 1, control_port: 17404, bulk_port: 17407, discovery_port: 0, peers: peers_a }
         let a = Node.new(a_cfg)?
         let pub_a: Publisher<CmdMsg> = try {
-            a.advertise<CmdMsg>("cmd", .BestEffort, 0x1111)?
+            a.advertise_with_schema<CmdMsg>("cmd", .BestEffort, 0x1111)?
         } catch {
             err => { let _ = err; a.release(); b_run.stop(); assert false; return },
         }
@@ -124,7 +124,7 @@ test "malformed datagrams are rejected" {
         let b_cfg = NodeConfig { robot_id: 2, control_port: 17408, bulk_port: 17409, discovery_port: 0, peers: peers_b }
         let b = Node.new(b_cfg)?
         let sub: Subscriber<CmdMsg> = try {
-            b.subscribe<CmdMsg>("cmd", .Critical, 0x1111)?
+            b.subscribe_with_schema<CmdMsg>("cmd", .Critical, 0x1111)?
         } catch {
             err => { let _ = err; b.release(); assert false; return },
         }
@@ -152,7 +152,7 @@ test "publish without peers fails NoPeers" {
         let a = Node.new(cfg)?
         errdefer a.release()
         let pub_a: Publisher<CmdMsg> = try {
-            a.advertise<CmdMsg>("cmd", .Critical, 0x1111)?
+            a.advertise_with_schema<CmdMsg>("cmd", .Critical, 0x1111)?
         } catch {
             err => { let _ = err; a.release(); assert false; return },
         }
@@ -178,13 +178,13 @@ test "local class and schema mismatches are rejected" {
         let a = Node.new(cfg)?
         errdefer a.release()
         let pub_a: Publisher<CmdMsg> = try {
-            a.advertise<CmdMsg>("cmd", .Critical, 0x1111)?
+            a.advertise_with_schema<CmdMsg>("cmd", .Critical, 0x1111)?
         } catch {
             err => { let _ = err; a.release(); assert false; return },
         }
         defer pub_a.release()
         let class_bad = try {
-            let dup_pub: Publisher<CmdMsg> = a.advertise<CmdMsg>("cmd", .BestEffort, 0x1111)?
+            let dup_pub: Publisher<CmdMsg> = a.advertise_with_schema<CmdMsg>("cmd", .BestEffort, 0x1111)?
             dup_pub.release()
             false
         } catch {
@@ -196,7 +196,7 @@ test "local class and schema mismatches are rejected" {
         }
         assert class_bad
         let schema_bad = try {
-            let s = a.subscribe<CmdMsg>("cmd", .Critical, 0x2222)?
+            let s = a.subscribe_with_schema<CmdMsg>("cmd", .Critical, 0x2222)?
             s.release()
             false
         } catch {

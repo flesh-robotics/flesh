@@ -8,6 +8,12 @@ pub struct DriveCmd {
     pub omega: f32,
 }
 
+impl flesh.Message for DriveCmd {
+    fn schema_id() -> u64 {
+        0x4242u64
+    }
+}
+
 @derive(Copy, std.Eq, std.Show)
 priv enum Role {
     A,
@@ -192,7 +198,7 @@ priv fn robot_a_thread(move args: APubArgs) -> u8 needs { std.sys.Net, std.sys.T
         _ => return 1u8,
     }
     let cmd_pub: flesh.Publisher<DriveCmd> = try {
-        node.advertise<DriveCmd>("cmd", flesh.Lane.Critical, 0x4242u64)?
+        node.advertise<DriveCmd>("cmd", flesh.Lane.Critical)?
     } catch {
         _ => {
             node.release()
@@ -404,7 +410,7 @@ priv fn run_b_main(cfg: CliArgs) -> u8 needs { std.sys.Net, std.sys.Threads, std
         _ => return 1u8,
     }
     let cmd_sub: flesh.Subscriber<DriveCmd> = try {
-        b.subscribe<DriveCmd>("cmd", flesh.Lane.Critical, 0x4242u64)?
+        b.subscribe<DriveCmd>("cmd", flesh.Lane.Critical)?
     } catch {
         _ => {
             b.release()

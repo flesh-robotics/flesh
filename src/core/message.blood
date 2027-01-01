@@ -1,6 +1,12 @@
 /// Packed message encoding helpers.
 namespace flesh
 
+/// Implemented by generated (or hand-written) message types so endpoints can
+/// derive the schema id from the type instead of taking it as an argument.
+pub trait Message {
+    fn schema_id() -> u64;
+}
+
 pub fn encode_packed<M: bind.Pack>(move m: M) -> Vec<u8> {
     let out = Vec.with_capacity_u8(64)
     bind.Pack.pack(m, mut out.items)
