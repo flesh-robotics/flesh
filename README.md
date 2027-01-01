@@ -69,6 +69,40 @@ packages.
 If Blood or Clang are installed under `~/.local/bin`, put them on `PATH`
 first (`export PATH="$HOME/.local/bin:$PATH"`).
 
+## Build system
+
+There are no `CMakeLists.txt` or `package.xml` files. Blood replaces them with:
+
+- `package.blood` per package: name, source root (`src`), `deps`,
+  capabilities, optional C/FFI build inputs and an optional `entry`.
+- `workspace.blood`: the list of workspace members.
+
+Dependencies are declared in each package's `deps` — all examples and the
+benchmark workload declare `Dep { name: "flesh", ... }`. Blood reads that
+graph and builds/checks dependencies automatically, so there is no manual
+compile order to maintain. `tools/pulsec.blood` is a standalone std-only
+script run by `./build.sh`, not a package dependency.
+
+Common wrapper commands from the repository root:
+
+```sh
+./build.sh all                          # regenerate messages + build all executables
+./build.sh check                        # check all workspace members
+./build.sh test                         # run all workspace tests
+./build.sh build two_robot.main -o examples/two_robot/build/two_robot
+./build.sh run talker_listener.talker.main
+```
+
+`./build.sh all` builds:
+
+| Entry | Output |
+| --- | --- |
+| `minimal_node.main` | `examples/minimal_node/build/minimal_node` |
+| `talker_listener.listener.main` | `examples/talker_listener/build/listener` |
+| `talker_listener.talker.main` | `examples/talker_listener/build/talker` |
+| `two_robot.main` | `examples/two_robot/build/two_robot` |
+| `bench_flesh.main` | `bench/acceptance/flesh_workload/build/bench_flesh` |
+
 ## Quickstart
 
 From the repository root:

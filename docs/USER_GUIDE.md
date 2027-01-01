@@ -203,7 +203,8 @@ it pins loopback ports for repeatable measurements.
 ## 6. Run the examples
 
 ```sh
-./examples/minimal_node/build.sh      # pulsec + blood build
+./build.sh all                        # regenerate messages + build every executable
+./examples/minimal_node/build.sh      # pulsec + blood build (one example)
 FLESH_CONTROL_PORT=17476 FLESH_BULK_PORT=17477 ./examples/minimal_node/build/minimal_node
 
 ./examples/talker_listener/run_local.sh
