@@ -33,8 +33,9 @@ Package {
   `provide { flesh.FleshShm } { ... }`, and list
   `std.sys.Env, std.sys.Net, std.sys.Threads, std.sys.Clock, std.sys.Poll, std.sys.Fs`
   in `needs` (plus `std.sys.Stdio` to print).
-- Register the package in `workspace.blood` and use `./build.sh check`
-  (instead of bare `blood check`) so generated message code exists.
+- Register the package in `workspace.blood` and use
+  `blood run tools/flesh.blood -- check` (or run `./tools/flesh.blood` to build
+  all packages) so generated message code exists.
 
 ## 2. Define a message in `.pulse`
 
@@ -53,17 +54,14 @@ message type names; append `[]` for a variable-length list (`f32[]` →
 `Vec<f32>`). ROS-style aliases (`uint64`, `float32`, `int32`, ...) are
 accepted. Fixed-size arrays `[N]` are not supported.
 
-Blood has no pre-build hook, so the repository's `./build.sh` wrapper runs
-`pulsec` before invoking `blood`. From the repository root:
-
-```sh
-./build.sh check
-./build.sh build minimal_node.main -o examples/minimal_node/build/minimal_node
-```
-
-It regenerates every package's messages into that package's
-`build/generated/` directory (the namespace is taken from `package.blood`)
-and then forwards the arguments to `blood`. To run the generator directly:
+Blood has no pre-build hook, so the repository's colcon-like build tool
+`tools/flesh.blood` runs `pulsec` before building. `./tools/flesh.blood`
+builds all packages under the current directory; to build one directory:
+`blood run tools/flesh.blood -- build examples/minimal_node`. It regenerates
+every discovered package's messages into that package's `build/generated/`
+directory (the namespace is taken from `package.blood`), orders packages by
+their `deps`, and builds every executable entry into `build/<entry>`. To run
+the generator directly:
 
 ```sh
 blood run tools/pulsec.blood -- --namespace minimal_node \
@@ -94,8 +92,8 @@ impl flesh.Message for DriveCmd {
   fields, computed by the generator; changing a field changes the id, so
   mismatched versions are rejected automatically.
 - Generated files live under `build/generated/` (ignored by git) and are
-  rebuilt from the `.pulse` files on every `./build.sh` invocation; do not
-  edit them or run bare `blood check`/`blood build`/`blood run` on a fresh
+  rebuilt from the `.pulse` files on every `tools/flesh.blood` invocation; do
+  not edit them or run bare `blood check`/`blood build`/`blood run` on a fresh
   checkout without generating first.
 - Endpoints that use a generated message do not pass a schema id:
   `node.advertise<DriveCmd>("cmd", flesh.Lane.Critical)` looks it up through
@@ -203,14 +201,10 @@ it pins loopback ports for repeatable measurements.
 ## 6. Run the examples
 
 ```sh
-./build.sh all                        # regenerate messages + build every executable
-./examples/minimal_node/build.sh      # pulsec + blood build (one example)
+./tools/flesh.blood                   # regenerate messages + build all packages
 FLESH_CONTROL_PORT=17476 FLESH_BULK_PORT=17477 ./examples/minimal_node/build/minimal_node
 
-./examples/talker_listener/run_local.sh
-./examples/two_robot/run_local.sh
-
 # no-config two-terminal pair (discovery on 7401, ports derived from names)
-./build.sh run talker_listener.listener.main
-./build.sh run talker_listener.talker.main
+blood run talker_listener.listener.main
+blood run talker_listener.talker.main
 ```

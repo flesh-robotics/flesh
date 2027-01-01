@@ -42,11 +42,11 @@ tests/         all `flesh` tests, mirroring src/ subdirectories
                isolation_tests
   transport/   discovery_tests, node_control_tests, node_tensor_tests,
                node_discovery_tests
-examples/two_robot/              two-robot demo, run_local.sh, runbook
+examples/two_robot/              two-robot demo and runbook
 examples/talker_listener/        minimal talker/listener pair (ROS 2 tutorial style)
 examples/minimal_node/           minimal node using a generated .pulse message
+tools/flesh.blood                 colcon-like workspace build tool (Blood)
 tools/pulsec.blood                Blood .pulse message compiler
-build.sh                          build wrapper: regenerate messages, then run blood
 bench/acceptance/                Flesh workload (src/ + tests/), ROS 2 baseline,
                                  orchestrator, RESULTS.md
 docs/superpowers/specs/          approved design spec
@@ -80,20 +80,21 @@ There are no `CMakeLists.txt` or `package.xml` files. Blood replaces them with:
 Dependencies are declared in each package's `deps` — all examples and the
 benchmark workload declare `Dep { name: "flesh", ... }`. Blood reads that
 graph and builds/checks dependencies automatically, so there is no manual
-compile order to maintain. `tools/pulsec.blood` is a standalone std-only
-script run by `./build.sh`, not a package dependency.
+compile order to maintain. `tools/flesh.blood` is the Blood-native build tool
+that discovers packages recursively, regenerates their `.pulse` messages,
+orders them by `deps` and builds every executable entry. `tools/pulsec.blood`
+is a standalone std-only script invoked by the build tool.
 
-Common wrapper commands from the repository root:
+Common commands from the repository root:
 
 ```sh
-./build.sh all                          # regenerate messages + build all executables
-./build.sh check                        # check all workspace members
-./build.sh test                         # run all workspace tests
-./build.sh build two_robot.main -o examples/two_robot/build/two_robot
-./build.sh run talker_listener.talker.main
+./tools/flesh.blood                     # like colcon build: all packages under .
+blood run tools/flesh.blood -- build examples/minimal_node
+blood run tools/flesh.blood -- check    # check all workspace members
+blood run tools/flesh.blood -- test     # run all workspace tests
 ```
 
-`./build.sh all` builds:
+`./tools/flesh.blood` (or `blood run tools/flesh.blood -- build DIR`) builds:
 
 | Entry | Output |
 | --- | --- |
@@ -108,30 +109,30 @@ Common wrapper commands from the repository root:
 From the repository root:
 
 ```sh
-./build.sh check
-./build.sh test
-./examples/two_robot/run_local.sh
-./examples/talker_listener/run_local.sh
+./tools/flesh.blood                     # regenerate messages + build all packages
+blood run tools/flesh.blood -- check    # check all workspace members
+blood run tools/flesh.blood -- test     # run all workspace tests
 ```
 
-`./build.sh` is the build wrapper: run `./build.sh <command>` (for example
-`./build.sh check`). It regenerates every package's `.pulse` message code into
-that package's `build/generated/` directory and then runs the same arguments
-through `blood` (`check`, `test`, `build`, `run`, ...). Blood has no pre-build hook,
-so use `./build.sh` after editing `.pulse` files or on a fresh checkout.
+`./tools/flesh.blood` is a colcon-like Blood build tool: it scans the current
+directory recursively for `package.blood` files, builds their dependency
+order, regenerates every package's `.pulse` message code into that package's
+`build/generated/` directory, and builds every `pub fn main` entry into
+`build/<entry>`. Blood has no pre-build hook, so run it after editing `.pulse`
+files or on a fresh checkout.
 
-To try the basic talker/listener pair interactively, run
-`./build.sh run talker_listener.listener.main` in one terminal and
-`./build.sh run talker_listener.talker.main` in another (see
+To try the basic talker/listener pair interactively (after building), run
+`blood run talker_listener.listener.main` in one terminal and
+`blood run talker_listener.talker.main` in another (see
 `examples/talker_listener/README.md`). Both nodes derive distinct default
 ids/ports from their names and find each other through UDP discovery on
 port 7401; `FLESH_*` environment variables override ids, ports and peers.
 
-Run the acceptance comparison on loopback (build the Flesh benchmark binary
-first):
+Run the acceptance comparison on loopback (build the benchmark binary with
+`./tools/flesh.blood` first, which produces
+`bench/acceptance/flesh_workload/build/bench_flesh`):
 
 ```sh
-./build.sh build bench_flesh.main -o bench/acceptance/flesh_workload/build/bench_flesh
 (cd bench/acceptance && python3 run_acceptance.py --trials 1 --seconds 2)
 ```
 
@@ -152,9 +153,9 @@ f32 vx
 f32 omega
 ```
 
-`./build.sh` runs `pulsec` for every package with a `messages/` directory and
-writes the generated source to `<package>/build/generated/` (ignored by git)
-before invoking `blood`. To run the generator by hand:
+`./tools/flesh.blood` runs `pulsec` for every package with a `messages/`
+directory and writes the generated source to `<package>/build/generated/`
+(ignored by git) before invoking `blood`. To run the generator by hand:
 
 ```sh
 blood run tools/pulsec.blood -- --namespace minimal_node \
@@ -196,8 +197,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Thr
   `StatsSnapshot`.
 - Messages are plain Blood structs deriving `bind.Pack`; see
   `examples/minimal_node` and `examples/talker_listener`. Generated message
-  code lives in `build/generated/` and is never committed; re-run `./build.sh`
-  after editing `.pulse` files.
+  code lives in `build/generated/` and is never committed; re-run
+  `./tools/flesh.blood` after editing `.pulse` files.
 
 ## Limits (V1)
 

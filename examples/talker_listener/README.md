@@ -11,20 +11,23 @@ A minimal publisher/subscriber pair, the Flesh equivalent of the ROS 2
 
 The message is defined in `messages/HelloMsg.pulse` and compiled by the Blood
 generator `tools/pulsec.blood` into `build/generated/hello_msg.blood` (the
-root `./build.sh` wrapper does this automatically before building). Both
-programs call `flesh.Node.open("talker")` / `flesh.Node.open("listener")`;
-addresses, ports and peers come from `FLESH_*` environment variables, not from
-code.
+root build tool `tools/flesh.blood` does this automatically before building).
+Both programs call `flesh.Node.open("talker")` /
+`flesh.Node.open("listener")`; addresses, ports and peers come from `FLESH_*`
+environment variables, not from code.
 
-## Local smoke test
+## Build
+
+From the repository root:
 
 ```sh
-./examples/talker_listener/run_local.sh
+./tools/flesh.blood                  # all packages
+# or only this example:
+blood run tools/flesh.blood -- build examples/talker_listener
 ```
 
-The script regenerates the message code, builds both programs into `build/`,
-runs the listener with `--count 5` and the talker with `--count 5` on loopback
-ports, checks the expected lines, and prints `talker/listener OK`.
+Both programs are built into `examples/talker_listener/build/listener` and
+`examples/talker_listener/build/talker`.
 
 ## Two-terminal walkthrough (no configuration)
 
@@ -33,10 +36,10 @@ another:
 
 ```sh
 # shell 1
-./build.sh run talker_listener.listener.main
+blood run talker_listener.listener.main
 
 # shell 2
-./build.sh run talker_listener.talker.main
+blood run talker_listener.talker.main
 ```
 
 Each node derives its robot id and default ports from its name and discovery
@@ -48,30 +51,29 @@ run until Ctrl-C.
 ### Bounded run with explicit ports and static peer
 
 To exit automatically after N messages, give the two nodes explicit ports and
-point the talker at the listener (this is what `run_local.sh` does). From this
-directory, build both with the root wrapper (it regenerates the message code
-first):
+point the talker at the listener. From the repository root:
 
 ```sh
-../../build.sh build talker_listener.listener.main -o build/listener
-../../build.sh build talker_listener.talker.main -o build/talker
+blood run tools/flesh.blood -- build examples/talker_listener
 
 # shell 1
-FLESH_ROBOT_ID=2 FLESH_CONTROL_PORT=17465 FLESH_BULK_PORT=17467 build/listener --count 5
+FLESH_ROBOT_ID=2 FLESH_CONTROL_PORT=17465 FLESH_BULK_PORT=17467 \
+examples/talker_listener/build/listener --count 5
 
 # shell 2
 FLESH_ROBOT_ID=1 FLESH_CONTROL_PORT=17464 FLESH_BULK_PORT=17466 \
-FLESH_PEERS="127.0.0.1:17465:17467" build/talker --count 5
+FLESH_PEERS="127.0.0.1:17465:17467" \
+examples/talker_listener/build/talker --count 5
 ```
 
-You can also run them with the wrapper from the repository root:
+You can also run the entries directly through `blood run` after building:
 
 ```sh
 FLESH_ROBOT_ID=2 FLESH_CONTROL_PORT=17465 FLESH_BULK_PORT=17467 \
-./build.sh run talker_listener.listener.main -- --count 5
+blood run talker_listener.listener.main -- --count 5
 FLESH_ROBOT_ID=1 FLESH_CONTROL_PORT=17464 FLESH_BULK_PORT=17466 \
 FLESH_PEERS="127.0.0.1:17465:17467" \
-./build.sh run talker_listener.talker.main -- --count 5
+blood run talker_listener.talker.main -- --count 5
 ```
 
 ## Two hosts
@@ -101,7 +103,6 @@ the return path). `FLESH_PEERS` supports several entries separated by `;`.
 | `src/chatter.blood` | topic name constant |
 | `src/talker.blood` | publisher program (`talker_listener.talker.main`) |
 | `src/listener.blood` | subscriber program (`talker_listener.listener.main`) |
-| `run_local.sh` | regenerate + loopback smoke test |
 
 CLI: `talker [--count N]`, `listener [--count N]` (`0` = run until
 interrupted). Environment (all optional): `FLESH_ROBOT_ID` (default hash of

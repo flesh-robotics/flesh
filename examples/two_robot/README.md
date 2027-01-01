@@ -10,40 +10,44 @@ thread.
 
 The message lives in `messages/DriveCmd.pulse` and is compiled by the Blood
 generator `tools/pulsec.blood` into `build/generated/drive_cmd.blood`
-(`DriveCmd` + `impl flesh.Message`); `./build.sh` runs it automatically and
-the generated file is ignored by git. Node code contains no addresses or
-ports: it calls `flesh.Node.open("robot-a")` / `flesh.Node.open("robot-b")`,
-and transport settings come from `FLESH_*` environment variables.
+(`DriveCmd` + `impl flesh.Message`); the build tool `tools/flesh.blood` runs
+it automatically and the generated file is ignored by git. Node code contains
+no addresses or ports: it calls `flesh.Node.open("robot-a")` /
+`flesh.Node.open("robot-b")`, and transport settings come from `FLESH_*`
+environment variables.
 
-## Local loopback smoke test
+## Local loopback run
 
 From the repository root:
 
 ```sh
-./examples/two_robot/run_local.sh
+./tools/flesh.blood
 ```
 
-The script regenerates the message code, builds `two_robot.main`, runs
-`robot-b` for 4 seconds, starts `robot-a` half a second later, and checks the
-`stats`/`result` lines (`demo OK` on success). The environment it uses:
+That regenerates the message code and builds `two_robot.main` into
+`examples/two_robot/build/two_robot`. Run the two roles in two terminals:
 
 ```sh
-# robot B (receiver)
+# terminal 1: robot B (receiver)
 FLESH_ROBOT_ID=2 FLESH_CONTROL_PORT=17461 FLESH_BULK_PORT=17462 \
-    build/two_robot robot-b --seconds 4
+    examples/two_robot/build/two_robot robot-b --seconds 4
 
-# robot A (publisher, static peer points at B)
+# terminal 2: robot A (publisher, static peer points at B)
 FLESH_ROBOT_ID=1 FLESH_CONTROL_PORT=17460 FLESH_BULK_PORT=17463 \
 FLESH_PEERS="127.0.0.1:17461:17462" \
-    build/two_robot robot-a --seconds 3
+    examples/two_robot/build/two_robot robot-a --seconds 3
 ```
+
+Robot B prints `stats ...` lines and a final `result misses=... received=...`
+line.
 
 ## Two-host procedure
 
-Build on each robot (`../../build.sh build two_robot.main -o build/two_robot`
-from this directory, or copy the binary). Ports used in this demo:
-A control 17460 / bulk 17463; B control 17461 / bulk 17462 (set through
-`FLESH_*` environment variables).
+Build on each robot with `blood run tools/flesh.blood -- build` from the
+repository root (or `blood run ../../tools/flesh.blood -- build .` from this
+directory), then copy `build/two_robot`. Ports used in this demo: A control
+17460 / bulk 17463; B control 17461 / bulk 17462 (set through `FLESH_*`
+environment variables).
 
 On robot B:
 

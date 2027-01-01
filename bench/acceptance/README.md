@@ -26,8 +26,7 @@ python3 run_acceptance.py --trials 30 --seconds 5
 `--flesh-bin PATH`):
 
 ```sh
-cd bench/acceptance/flesh_workload
-../../../build.sh build bench_flesh.main -o build/bench_flesh
+blood run tools/flesh.blood -- build bench/acceptance/flesh_workload
 ```
 
 Each trial runs three pairs on loopback (`127.0.0.1`), one after another:

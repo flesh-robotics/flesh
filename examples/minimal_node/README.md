@@ -10,27 +10,31 @@ f32 omega
 
 The Blood compiler `tools/pulsec.blood` compiles it into
 `build/generated/drive_cmd.blood` (`DriveCmd` struct + `impl flesh.Message`
-carrying the schema id); the root `./build.sh` wrapper runs that generator
-automatically before every `blood` command. The generated file is ignored by
+carrying the schema id); the root build tool `tools/flesh.blood` runs that
+generator automatically before building. The generated file is ignored by
 git. The node code in `src/main.blood` has no addresses or ports: it calls
 `flesh.Node.open("minimal_node")` and `node.advertise<DriveCmd>("cmd", ...)`.
 
 ## Build and run
 
 ```sh
-./examples/minimal_node/build.sh    # pulsec + blood build
+./tools/flesh.blood                  # pulsec + build all packages under .
 ./examples/minimal_node/build/minimal_node
 ```
 
-The example's `build.sh` delegates to the root wrapper:
+To build only this package:
 
 ```sh
-../../build.sh build minimal_node.main -o build/minimal_node
+blood run tools/flesh.blood -- build examples/minimal_node
 ```
 
-You can also run the node interactively from the repository root with
-`./build.sh run minimal_node.main` (the package uses `src: "."` so Blood sees
-`build/generated/`).
+From this directory the same is:
+
+```sh
+blood run ../../tools/flesh.blood -- build .
+```
+
+The package uses `src: "."` so Blood sees `build/generated/`.
 
 `Node.open` reads its transport settings from the environment (all optional):
 

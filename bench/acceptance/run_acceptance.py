@@ -388,7 +388,7 @@ def main():
     if not os.path.exists(bench_bin):
         print("Flesh benchmark binary not found: %s" % bench_bin, file=sys.stderr)
         print(
-            "Build it first from the repository root: ./build.sh build bench_flesh.main -o bench/acceptance/flesh_workload/build/bench_flesh",
+            "Build it first from the repository root: blood run tools/flesh.blood -- build bench/acceptance/flesh_workload",
             file=sys.stderr,
         )
         return 2
