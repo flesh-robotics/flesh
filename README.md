@@ -189,3 +189,4 @@ linear (`Publisher`, `Subscriber`, `TensorPublisher`, `TensorSubscriber`,
 - Acceptance benchmark and results: `bench/acceptance/README.md`,
   `bench/acceptance/RESULTS.md`
 - Deployment notes: `docs/DEPLOYMENT.md`
+- Transport notes (including the shared-memory evaluation): `docs/TRANSPORT.md`
