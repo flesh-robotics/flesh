@@ -240,8 +240,8 @@ flesh topic hz chatter --count 5
 - `flesh topic list` lists only active topics observed over the timeout
   window (default 1300 ms): control messages received after sending a Flesh
   discovery beacon, plus topics from packages with active nodes. `topic info`
-  shows topic id, message/schema, lane, packages, observed publishers and frame
-  count.
+  shows topic id, message/schema, lane, packages, observed publishers,
+  active subscribers and frame count.
 - `flesh topic pub` flags: `--rate HZ` (default 1), `--count N` (default 1;
   `0` runs until interrupted), `--lane critical|best-effort` (otherwise
   inferred from source `advertise`/`subscribe` calls), `--peer HOST:PORT`

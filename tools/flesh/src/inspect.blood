@@ -657,6 +657,17 @@ priv fn name_in_list_local(names: Vec<str>, name: str) -> bool {
     false
 }
 
+priv fn u64_in_list_local(ids: Vec<u64>, id: u64) -> bool {
+    let i: u64 = 0u64
+    while i < ids.len() {
+        if ids[i] == id {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
 pub fn cmd_topic_info(argv: Vec<str>) -> u8 needs {
     std.sys.Env,
     std.sys.Fs,
@@ -787,6 +798,28 @@ pub fn cmd_topic_info(argv: Vec<str>) -> u8 needs {
     if std.text.len(message) == 0u64 {
         message = "unknown".clone()
     }
+    let static_sub_ids = Vec.new<u64>()
+    let si2: u64 = 0u64
+    while si2 < static_topics.len() {
+        let st = static_topics[si2]
+        if st.name == topic && st.kind == "sub" && std.text.len(st.node) > 0u64 {
+            let raw_id = fnv1a64_str(st.node)
+            let sid = if raw_id == 0u64 { 1u64 } else { raw_id }
+            if !u64_in_list_local(static_sub_ids, sid) {
+                static_sub_ids.push(sid)
+            }
+        }
+        si2 += 1u64
+    }
+    let subscribers = Vec.new<u64>()
+    let sni: u64 = 0u64
+    while sni < obs.nodes.len() {
+        let nid = obs.nodes[sni].robot_id
+        if u64_in_list_local(static_sub_ids, nid) && !u64_in_list_local(subscribers, nid) {
+            subscribers.push(nid)
+        }
+        sni += 1u64
+    }
     say(section("Topic ${topic}"))
     say(kv("Topic ID", "0x${std.text.fmt_hex_u64(tid.to_u64(), 8u64)} (${tid})"))
     say(kv("Message", message))
@@ -820,6 +853,19 @@ pub fn cmd_topic_info(argv: Vec<str>) -> u8 needs {
         }
         say(bullet(label))
         k += 1u64
+    }
+    say(kv("Subscribers", "${subscribers.len()}"))
+    let sk: u64 = 0u64
+    while sk < subscribers.len() {
+        let id = subscribers[sk]
+        let nname = known_node_name(known, id)
+        let label = if std.text.len(nname) > 0u64 {
+            "${green(nname)} ${dim("(id=${id})")}"
+        } else {
+            "id=${id}".clone()
+        }
+        say(bullet(label))
+        sk += 1u64
     }
     if frames > 0u64 {
         say(kv("Frames", "${frames} ${dim("(last seq ${last_seq})")}"))

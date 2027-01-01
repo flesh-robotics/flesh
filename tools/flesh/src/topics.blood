@@ -7,6 +7,7 @@ pub struct TopicInfo {
     pub message: str,
     pub lane: str,
     pub package: str,
+    pub node: str,
 }
 
 priv struct SourceText {
@@ -328,6 +329,8 @@ priv fn scan_topics_text(
         li += 1u64
     }
     let pos: u64 = 0u64
+    let node_scan_pos: u64 = 0u64
+    let current_node = "".clone()
     let going: bool = true
     while going {
         let at = match next_topic_call(clean, pos) {
@@ -338,6 +341,37 @@ priv fn scan_topics_text(
             },
         }
         if going {
+            let look: u64 = node_scan_pos
+            let looking: bool = true
+            while looking {
+                let nopen: Option<u64> = try {
+                    .Some(std.text.find_from(clean, "Node.open(\"", look)?)
+                } catch {
+                    _ => .None,
+                }
+                match nopen {
+                    .Some(nat) => {
+                        if nat < at {
+                            let start = nat + std.text.len("Node.open(\"")
+                            let close = try {
+                                std.text.find_from(clean, "\"", start)?
+                            } catch {
+                                _ => clean.len(),
+                            }
+                            if close > start {
+                                current_node = clean[start..close].clone()
+                            }
+                            look = close + 1u64
+                        } else {
+                            looking = false
+                        }
+                    },
+                    .None => {
+                        looking = false
+                    },
+                }
+            }
+            node_scan_pos = at
             let dot = at + 1u64
             let kw_len: u64 = 0u64
             let is_pub: bool = false
@@ -434,6 +468,7 @@ priv fn scan_topics_text(
                                         message,
                                         lane,
                                         package: package.clone(),
+                                        node: current_node.clone(),
                                     })
                                 },
                                 .None => {}
