@@ -598,12 +598,24 @@ priv fn run_receiver(cfg: BenchCli, path: str) -> u8 needs { std.sys.Net, std.sy
         },
     }
     defer run.stop()
+    let hogs: Vec<std.sys.Thread<()>> = try {
+        spawn_hogs(std.u64.saturating_add(cfg.seconds, 1u64), cfg.hogs)?
+    } catch {
+        _ => {
+            cmd_sub.release()
+            cam_sub.release()
+            return 1u8
+        },
+    }
     let crit_args = CritArgs { sub: cmd_sub, seconds: cfg.seconds }
     let crit: std.sys.Thread<CritSample> = try {
         spawn_crit(move crit_args)?
     } catch {
         _ => {
             cam_sub.release()
+            Vec.drain_with<std.sys.Thread<()>>(move hogs, |move t: std.sys.Thread<()>| {
+                let _ = std.sys.Thread.join(move t)
+            })
             return 1u8
         },
     }
@@ -613,15 +625,9 @@ priv fn run_receiver(cfg: BenchCli, path: str) -> u8 needs { std.sys.Net, std.sy
     } catch {
         _ => {
             let _ = std.sys.Thread.join(move crit)
-            return 1u8
-        },
-    }
-    let hogs: Vec<std.sys.Thread<()>> = try {
-        spawn_hogs(cfg.seconds, cfg.hogs)?
-    } catch {
-        _ => {
-            let _ = std.sys.Thread.join(move crit)
-            let _ = std.sys.Thread.join(move tensor_h)
+            Vec.drain_with<std.sys.Thread<()>>(move hogs, |move t: std.sys.Thread<()>| {
+                let _ = std.sys.Thread.join(move t)
+            })
             return 1u8
         },
     }
