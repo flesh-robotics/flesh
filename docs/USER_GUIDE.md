@@ -8,11 +8,9 @@ at build time.
 
 Working examples:
 
-- `flesh-examples` repo: `examples/minimal_node/` — `messages/DriveCmd.msg`,
-  generated `build/generated/drive_cmd.blood`, and a short publisher node.
-- `examples/talker_listener/` — publisher + subscriber pair.
+- `flesh-examples` repo: `examples/talker_listener/` — publisher/subscriber
+  pair, `.msg` definition, launch file and live parameter.
 - `examples/add_two_ints/` — `.srv` definition, service server and client.
-- `examples/two_robot/` — discovery, custom message and a tensor topic.
 
 ## 1. Package setup
 
@@ -74,7 +72,7 @@ accepted. Fixed-size arrays `[N]` are not supported.
 
 Blood has no pre-build hook, so the Flesh CLI (`flesh`) runs the message
 compiler (`msgc`) before building. `flesh build` builds all packages under the current directory; to
-build one directory use `flesh build examples/minimal_node`. It regenerates
+build one directory use `flesh build examples/talker_listener`. It regenerates
 every discovered package's messages into that package's `build/generated/`
 directory (the namespace is taken from `package.blood`), orders packages by
 their `deps`, checks library packages, and builds every executable entry into
@@ -346,10 +344,10 @@ bulk_port, discovery_port, peers })`, `node.advertise_with_schema<M>(name,
 lane, schema_id)` / `subscribe_with_schema` (use these when a message does
 not implement `flesh.Message`), and tensor endpoints as above.
 
-The `flesh-examples` repo contains `minimal_node`, `talker_listener`, and
-`two_robot` using `.msg` messages and `Node.open`; its benchmark workload
-keeps the explicit `NodeConfig`/`advertise_with_schema` form because it pins
-loopback ports for repeatable measurements.
+The `flesh-examples` repo contains the `talker_listener` and `add_two_ints`
+examples using `.msg`/`.srv` definitions and `Node.open`; its benchmark
+workload keeps the explicit `NodeConfig`/`advertise_with_schema` form because
+it pins loopback ports for repeatable measurements.
 
 ## 6. Run the examples
 
@@ -359,11 +357,14 @@ with your checkout):
 ```sh
 flesh workspace add /path/to/flesh
 flesh build                           # regenerate messages + build all packages
-FLESH_CONTROL_PORT=17476 FLESH_BULK_PORT=17477 ./examples/minimal_node/build/minimal_node
 
 # no-config two-terminal pair (discovery on 7401, ports derived from names)
 flesh run talker_listener listener
 flesh run talker_listener talker
+
+# request/reply service pair
+./examples/add_two_ints/build/server
+./examples/add_two_ints/build/client
 
 # startup parameter override (flag before the package/node)
 flesh run --param rate_hz=10 talker_listener talker
@@ -535,7 +536,7 @@ flesh service call <service> <Package.Service> <json> [--timeout-ms N]
 
 # topic pub: <topic> <Message> <JSON fields> [flags]
 flesh topic pub chatter HelloMsg '{"seq": 1, "data": "hi"}' --count 1
-flesh topic pub cmd two_robot.DriveCmd '{"seq": 1, "vx": 0.5, "omega": 0.1}' --lane critical
+flesh topic pub chatter talker_listener.HelloMsg '{"seq": 1, "data": "hi"}' --lane best-effort
 
 # topic echo / hz: advertise via UDP discovery and print messages/rate
 flesh topic echo chatter --once

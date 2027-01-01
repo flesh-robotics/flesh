@@ -15,7 +15,7 @@ workers.
   hardening steps for deployments that need tighter tails.
 - The critical thread should stay free of allocation and network calls:
   keep message takes and deadline accounting on it, and leave publishing
-  and inference to other threads (as in the `flesh-examples` `two_robot` demo).
+  and inference to other threads (as in the `flesh-examples` `talker_listener`/`add_two_ints` examples).
 - Bulk egress uses one writer thread per node. It keeps one TCP connection
   per peer and reconnects after a failure instead of connecting per frame.
   Each peer frame is bounded by a 100 ms connect timeout (when connecting)
@@ -40,8 +40,6 @@ workers.
 
 | Program | Role | Control (UDP) | Bulk (TCP) | Discovery (UDP) |
 | --- | --- | ---: | ---: | ---: |
-| `two_robot` demo | robot-a | 17460 | 17463 | 7401 (optional) |
-| `two_robot` demo | robot-b | 17461 | 17462 | 7401 (optional) |
 | `talker_listener` example | talker | 17464 | 17466 | 7401 (optional) |
 | `talker_listener` example | listener | 17465 | 17467 | 7401 (optional) |
 | `bench_flesh` | sender (robot 1) | 17500 | 17503 | - |
@@ -53,8 +51,7 @@ beacons are sent to the multicast group `239.255.77.77` on UDP 7401; nodes
 also unicast beacons to beacon sources they have already heard from, which
 helps on networks that block multicast.
 
-Fixed peer pairing rule (used by both `two_robot --peer` and `bench_flesh
---peer`):
+Fixed peer pairing rule (used by `bench_flesh --peer`):
 
 - the sender / robot A assumes the peer is at `control_port + 1`,
   `bulk_port - 1` (robot id 2)
@@ -63,19 +60,8 @@ Fixed peer pairing rule (used by both `two_robot --peer` and `bench_flesh
 
 ## Two-host static-peer commands
 
-Two-robot demo, on robot B:
-
-```sh
-<bin> robot-b --seconds 30 --discovery-port 7401
-```
-
-On robot A (static peer fallback, works even when multicast is blocked):
-
-```sh
-<bin> robot-a --seconds 30 --peer <B-IP> --discovery-port 7401
-```
-
-Benchmark workload, on host B (receiver):
+Talker/listener and the benchmark workload can be paired over explicit static
+peers when multicast is blocked. Benchmark workload, on host B (receiver):
 
 ```sh
 ./flesh_workload/build/bench_flesh receiver \
