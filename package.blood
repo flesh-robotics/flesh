@@ -5,6 +5,7 @@ Package {
     // Workspace members under examples/ and bench/ have their own package.blood
     // and are separate packages.
     src: "."
+    unloaded: ["tools/pulsec.blood"]
     caps: [.Clock, .Fs, .Net, .Scheduler]
     ffi: Ffi {
         symbols: ["flesh_shm_*"]

@@ -27,7 +27,7 @@ python3 run_acceptance.py --trials 30 --seconds 5
 
 ```sh
 cd bench/acceptance/flesh_workload
-blood build bench_flesh.main -o .build/bench_flesh
+../../../build.sh build bench_flesh.main -o build/bench_flesh
 ```
 
 Each trial runs three pairs on loopback (`127.0.0.1`), one after another:
@@ -70,12 +70,12 @@ Flesh (from `bench/acceptance`):
 
 ```sh
 HOGS=$(( $(nproc) - 1 ))
-./flesh_workload/.build/bench_flesh receiver \
+./flesh_workload/build/bench_flesh receiver \
     --peer 127.0.0.1 --control-port 17501 --bulk-port 17502 \
     --seconds 6 --json /tmp/flesh_rx.json --hogs "$HOGS" &
 R=$!
 sleep 0.5
-./flesh_workload/.build/bench_flesh sender \
+./flesh_workload/build/bench_flesh sender \
     --peer 127.0.0.1 --control-port 17500 --bulk-port 17503 \
     --seconds 5 --json /tmp/flesh_tx.json
 wait "$R"
@@ -101,7 +101,7 @@ inbound ports: UDP control 17501 and TCP bulk 17502 (plus the sender's UDP
 Flesh, on host B (receiver):
 
 ```sh
-./flesh_workload/.build/bench_flesh receiver \
+./flesh_workload/build/bench_flesh receiver \
     --peer <A-IP> --control-port 17501 --bulk-port 17502 \
     --seconds 30 --json rx.json --hogs "$(nproc)"
 ```
@@ -109,7 +109,7 @@ Flesh, on host B (receiver):
 Flesh, on host A (sender):
 
 ```sh
-./flesh_workload/.build/bench_flesh sender \
+./flesh_workload/build/bench_flesh sender \
     --peer <B-IP> --control-port 17500 --bulk-port 17503 \
     --seconds 30 --json tx.json
 ```

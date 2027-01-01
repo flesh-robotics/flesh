@@ -376,7 +376,7 @@ def main():
     parser.add_argument("--seconds", type=int, default=5)
     parser.add_argument(
         "--flesh-bin",
-        default=os.path.join(SCRIPT_DIR, "flesh_workload", ".build", "bench_flesh"),
+        default=os.path.join(SCRIPT_DIR, "flesh_workload", "build", "bench_flesh"),
     )
     parser.add_argument("--out", default=os.path.join(SCRIPT_DIR, "RESULTS.md"))
     args = parser.parse_args()
@@ -388,8 +388,7 @@ def main():
     if not os.path.exists(bench_bin):
         print("Flesh benchmark binary not found: %s" % bench_bin, file=sys.stderr)
         print(
-            "Build it first: blood build bench_flesh.main -o %s"
-            % os.path.join(SCRIPT_DIR, "flesh_workload", ".build", "bench_flesh"),
+            "Build it first from the repository root: ./build.sh build bench_flesh.main -o bench/acceptance/flesh_workload/build/bench_flesh",
             file=sys.stderr,
         )
         return 2

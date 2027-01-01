@@ -8,20 +8,29 @@ f32 vx
 f32 omega
 ```
 
-`tools/pulsec.py` compiles it into `src/generated/drive_cmd.blood`
-(`DriveCmd` struct + `impl flesh.Message` carrying the schema id). The node
-code in `src/main.blood` has no addresses or ports: it calls
+The Blood compiler `tools/pulsec.blood` compiles it into
+`build/generated/drive_cmd.blood` (`DriveCmd` struct + `impl flesh.Message`
+carrying the schema id); the root `./build.sh` wrapper runs that generator
+automatically before every `blood` command. The generated file is ignored by
+git. The node code in `src/main.blood` has no addresses or ports: it calls
 `flesh.Node.open("minimal_node")` and `node.advertise<DriveCmd>("cmd", ...)`.
 
 ## Build and run
 
 ```sh
-./examples/minimal_node/build.sh    # regenerate message code, then blood build
-./examples/minimal_node/.build/minimal_node
+./examples/minimal_node/build.sh    # pulsec + blood build
+./examples/minimal_node/build/minimal_node
 ```
 
-(or from this directory: `blood build minimal_node.main -o .build/minimal_node`
-after running the generator with `python3 ../../tools/pulsec.py --namespace minimal_node messages src/generated`).
+The example's `build.sh` delegates to the root wrapper:
+
+```sh
+../../build.sh build minimal_node.main -o build/minimal_node
+```
+
+You can also run the node interactively from the repository root with
+`./build.sh run minimal_node.main` (the package uses `src: "."` so Blood sees
+`build/generated/`).
 
 `Node.open` reads its transport settings from the environment (all optional):
 
@@ -37,5 +46,5 @@ Example with a listener on loopback:
 
 ```sh
 FLESH_ROBOT_ID=1 FLESH_CONTROL_PORT=17476 FLESH_BULK_PORT=17477 \
-FLESH_PEERS="127.0.0.1:17465:17467" .build/minimal_node
+FLESH_PEERS="127.0.0.1:17465:17467" build/minimal_node
 ```

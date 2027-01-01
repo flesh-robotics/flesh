@@ -77,7 +77,7 @@ On robot A (static peer fallback, works even when multicast is blocked):
 Benchmark workload, on host B (receiver):
 
 ```sh
-./flesh_workload/.build/bench_flesh receiver \
+./flesh_workload/build/bench_flesh receiver \
     --peer <A-IP> --control-port 17501 --bulk-port 17502 \
     --seconds 30 --json rx.json --hogs "$(nproc)"
 ```
@@ -85,7 +85,7 @@ Benchmark workload, on host B (receiver):
 On host A (sender):
 
 ```sh
-./flesh_workload/.build/bench_flesh sender \
+./flesh_workload/build/bench_flesh sender \
     --peer <B-IP> --control-port 17500 --bulk-port 17503 \
     --seconds 30 --json tx.json
 ```

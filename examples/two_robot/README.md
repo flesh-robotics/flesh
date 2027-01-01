@@ -8,11 +8,12 @@ critical thread takes `cmd` and records deadline misses with
 camera tensor, burns 5 ms as fake inference, and never runs on the critical
 thread.
 
-The message lives in `messages/DriveCmd.pulse` and is compiled by
-`tools/pulsec.py` into `src/generated/drive_cmd.blood` (`DriveCmd` +
-`impl flesh.Message`). Node code contains no addresses or ports: it calls
-`flesh.Node.open("robot-a")` / `flesh.Node.open("robot-b")`, and transport
-settings come from `FLESH_*` environment variables.
+The message lives in `messages/DriveCmd.pulse` and is compiled by the Blood
+generator `tools/pulsec.blood` into `build/generated/drive_cmd.blood`
+(`DriveCmd` + `impl flesh.Message`); `./build.sh` runs it automatically and
+the generated file is ignored by git. Node code contains no addresses or
+ports: it calls `flesh.Node.open("robot-a")` / `flesh.Node.open("robot-b")`,
+and transport settings come from `FLESH_*` environment variables.
 
 ## Local loopback smoke test
 
@@ -29,18 +30,18 @@ The script regenerates the message code, builds `two_robot.main`, runs
 ```sh
 # robot B (receiver)
 FLESH_ROBOT_ID=2 FLESH_CONTROL_PORT=17461 FLESH_BULK_PORT=17462 \
-    .build/two_robot robot-b --seconds 4
+    build/two_robot robot-b --seconds 4
 
 # robot A (publisher, static peer points at B)
 FLESH_ROBOT_ID=1 FLESH_CONTROL_PORT=17460 FLESH_BULK_PORT=17463 \
 FLESH_PEERS="127.0.0.1:17461:17462" \
-    .build/two_robot robot-a --seconds 3
+    build/two_robot robot-a --seconds 3
 ```
 
 ## Two-host procedure
 
-Build on each robot (`blood build two_robot.main -o .build/two_robot` after
-running the message generator, or copy the binary). Ports used in this demo:
+Build on each robot (`../../build.sh build two_robot.main -o build/two_robot`
+from this directory, or copy the binary). Ports used in this demo:
 A control 17460 / bulk 17463; B control 17461 / bulk 17462 (set through
 `FLESH_*` environment variables).
 
@@ -49,7 +50,7 @@ On robot B:
 ```sh
 FLESH_ROBOT_ID=2 FLESH_CONTROL_PORT=17461 FLESH_BULK_PORT=17462 \
 FLESH_DISCOVERY_PORT=7401 \
-    .build/two_robot robot-b --seconds 30
+    build/two_robot robot-b --seconds 30
 ```
 
 On robot A:
@@ -57,7 +58,7 @@ On robot A:
 ```sh
 FLESH_ROBOT_ID=1 FLESH_CONTROL_PORT=17460 FLESH_BULK_PORT=17463 \
 FLESH_DISCOVERY_PORT=7401 FLESH_PEERS="<B-IP>:17461:17462" \
-    .build/two_robot robot-a --seconds 30
+    build/two_robot robot-a --seconds 30
 ```
 
 Open ports in the firewall:

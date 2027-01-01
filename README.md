@@ -45,7 +45,8 @@ tests/         all `flesh` tests, mirroring src/ subdirectories
 examples/two_robot/              two-robot demo, run_local.sh, runbook
 examples/talker_listener/        minimal talker/listener pair (ROS 2 tutorial style)
 examples/minimal_node/           minimal node using a generated .pulse message
-tools/pulsec.py              .pulse message compiler (generates Blood types)
+tools/pulsec.blood                Blood .pulse message compiler
+build.sh                          build wrapper: regenerate messages, then run blood
 bench/acceptance/                Flesh workload (src/ + tests/), ROS 2 baseline,
                                  orchestrator, RESULTS.md
 docs/superpowers/specs/          approved design spec
@@ -63,7 +64,6 @@ packages.
 - Blood **0.0.28** (pinned, unmodified)
 - Clang 16 or newer (`$BLOOD_CC` may point to it); Flesh builds a small C shim
   (`src/transport/shm_ffi.c`) for the same-host shared-memory tensor path
-- Python 3 for `tools/pulsec.py` (`.pulse` message compiler)
 - Linux x86-64 or arm64
 
 If Blood or Clang are installed under `~/.local/bin`, put them on `PATH`
@@ -74,15 +74,21 @@ first (`export PATH="$HOME/.local/bin:$PATH"`).
 From the repository root:
 
 ```sh
-blood check
-blood test
+./build.sh check
+./build.sh test
 ./examples/two_robot/run_local.sh
 ./examples/talker_listener/run_local.sh
 ```
 
+`./build.sh` is the build wrapper: run `./build.sh <command>` (for example
+`./build.sh check`). It regenerates every package's `.pulse` message code into
+that package's `build/generated/` directory and then runs the same arguments
+through `blood` (`check`, `test`, `build`, `run`, ...). Blood has no pre-build hook,
+so use `./build.sh` after editing `.pulse` files or on a fresh checkout.
+
 To try the basic talker/listener pair interactively, run
-`blood run talker_listener.listener.main` in one terminal and
-`blood run talker_listener.talker.main` in another (see
+`./build.sh run talker_listener.listener.main` in one terminal and
+`./build.sh run talker_listener.talker.main` in another (see
 `examples/talker_listener/README.md`). Both nodes derive distinct default
 ids/ports from their names and find each other through UDP discovery on
 port 7401; `FLESH_*` environment variables override ids, ports and peers.
@@ -91,7 +97,7 @@ Run the acceptance comparison on loopback (build the Flesh benchmark binary
 first):
 
 ```sh
-(cd bench/acceptance/flesh_workload && blood build bench_flesh.main -o .build/bench_flesh)
+./build.sh build bench_flesh.main -o bench/acceptance/flesh_workload/build/bench_flesh
 (cd bench/acceptance && python3 run_acceptance.py --trials 1 --seconds 2)
 ```
 
@@ -102,7 +108,8 @@ pass rules hold (a 1-trial/2 s run is a smoke test; use `--trials 30
 ## V1 API overview
 
 Messages are defined in `.pulse` files (ROS-2-style `type name` lines) and
-compiled into Blood structs with a schema id by `tools/pulsec.py`:
+compiled into Blood structs with a schema id by the Blood compiler
+`tools/pulsec.blood`:
 
 ```blood
 // messages/DriveCmd.pulse
@@ -111,8 +118,13 @@ f32 vx
 f32 omega
 ```
 
+`./build.sh` runs `pulsec` for every package with a `messages/` directory and
+writes the generated source to `<package>/build/generated/` (ignored by git)
+before invoking `blood`. To run the generator by hand:
+
 ```sh
-python3 tools/pulsec.py --namespace minimal_node messages src/generated
+blood run tools/pulsec.blood -- --namespace minimal_node \
+    examples/minimal_node/messages examples/minimal_node/build/generated
 ```
 
 The generator emits `@derive(bind.Pack, std.Eq, std.Show) pub struct DriveCmd
@@ -149,7 +161,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Thr
   `take_latest()`/`take_latest_envelope()`. `stats()` returns a
   `StatsSnapshot`.
 - Messages are plain Blood structs deriving `bind.Pack`; see
-  `examples/minimal_node` and `examples/talker_listener`.
+  `examples/minimal_node` and `examples/talker_listener`. Generated message
+  code lives in `build/generated/` and is never committed; re-run `./build.sh`
+  after editing `.pulse` files.
 
 ## Limits (V1)
 

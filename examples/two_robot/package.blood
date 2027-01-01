@@ -1,6 +1,6 @@
 Package {
     name: "two_robot"
-    src: "src"
+    src: "."
     entry: "two_robot.main"
     deps: [Dep { name: "flesh", caps: [.Clock, .Fs, .Net, .Scheduler], allow_ffi: true }]
 }

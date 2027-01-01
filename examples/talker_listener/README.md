@@ -9,10 +9,12 @@ A minimal publisher/subscriber pair, the Flesh equivalent of the ROS 2
 - **listener**: subscribes to `chatter` and prints `I heard: Hello World: N`
   for each message.
 
-The message is defined in `messages/HelloMsg.pulse` and compiled by
-`tools/pulsec.py` into `src/generated/hello_msg.blood`. Both programs call
-`flesh.Node.open("talker")` / `flesh.Node.open("listener")`; addresses, ports
-and peers come from `FLESH_*` environment variables, not from code.
+The message is defined in `messages/HelloMsg.pulse` and compiled by the Blood
+generator `tools/pulsec.blood` into `build/generated/hello_msg.blood` (the
+root `./build.sh` wrapper does this automatically before building). Both
+programs call `flesh.Node.open("talker")` / `flesh.Node.open("listener")`;
+addresses, ports and peers come from `FLESH_*` environment variables, not from
+code.
 
 ## Local smoke test
 
@@ -20,10 +22,9 @@ and peers come from `FLESH_*` environment variables, not from code.
 ./examples/talker_listener/run_local.sh
 ```
 
-The script regenerates the message code, builds both programs into
-`.build/`, runs the listener with `--count 5` and the talker with
-`--count 5` on loopback ports, checks the expected lines, and prints
-`talker/listener OK`.
+The script regenerates the message code, builds both programs into `build/`,
+runs the listener with `--count 5` and the talker with `--count 5` on loopback
+ports, checks the expected lines, and prints `talker/listener OK`.
 
 ## Two-terminal walkthrough (no configuration)
 
@@ -32,10 +33,10 @@ another:
 
 ```sh
 # shell 1
-blood run talker_listener.listener.main
+./build.sh run talker_listener.listener.main
 
 # shell 2
-blood run talker_listener.talker.main
+./build.sh run talker_listener.talker.main
 ```
 
 Each node derives its robot id and default ports from its name and discovery
@@ -47,29 +48,30 @@ run until Ctrl-C.
 ### Bounded run with explicit ports and static peer
 
 To exit automatically after N messages, give the two nodes explicit ports and
-point the talker at the listener (this is what `run_local.sh` does):
+point the talker at the listener (this is what `run_local.sh` does). From this
+directory, build both with the root wrapper (it regenerates the message code
+first):
 
 ```sh
-python3 ../../tools/pulsec.py --namespace talker_listener messages src/generated
-blood build talker_listener.listener.main -o .build/listener
-blood build talker_listener.talker.main -o .build/talker
+../../build.sh build talker_listener.listener.main -o build/listener
+../../build.sh build talker_listener.talker.main -o build/talker
 
 # shell 1
-FLESH_ROBOT_ID=2 FLESH_CONTROL_PORT=17465 FLESH_BULK_PORT=17467 .build/listener --count 5
+FLESH_ROBOT_ID=2 FLESH_CONTROL_PORT=17465 FLESH_BULK_PORT=17467 build/listener --count 5
 
 # shell 2
 FLESH_ROBOT_ID=1 FLESH_CONTROL_PORT=17464 FLESH_BULK_PORT=17466 \
-FLESH_PEERS="127.0.0.1:17465:17467" .build/talker --count 5
+FLESH_PEERS="127.0.0.1:17465:17467" build/talker --count 5
 ```
 
-You can also run them with `blood run` from the repository root:
+You can also run them with the wrapper from the repository root:
 
 ```sh
 FLESH_ROBOT_ID=2 FLESH_CONTROL_PORT=17465 FLESH_BULK_PORT=17467 \
-blood run talker_listener.listener.main -- --count 5
+./build.sh run talker_listener.listener.main -- --count 5
 FLESH_ROBOT_ID=1 FLESH_CONTROL_PORT=17464 FLESH_BULK_PORT=17466 \
 FLESH_PEERS="127.0.0.1:17465:17467" \
-blood run talker_listener.talker.main -- --count 5
+./build.sh run talker_listener.talker.main -- --count 5
 ```
 
 ## Two hosts
@@ -77,14 +79,14 @@ blood run talker_listener.talker.main -- --count 5
 On the listener host:
 
 ```sh
-FLESH_ROBOT_ID=2 FLESH_CONTROL_PORT=17465 FLESH_BULK_PORT=17467 .build/listener
+FLESH_ROBOT_ID=2 FLESH_CONTROL_PORT=17465 FLESH_BULK_PORT=17467 build/listener
 ```
 
 On the talker host:
 
 ```sh
 FLESH_ROBOT_ID=1 FLESH_CONTROL_PORT=17464 FLESH_BULK_PORT=17466 \
-FLESH_PEERS="<listener-ip>:17465:17467" .build/talker
+FLESH_PEERS="<listener-ip>:17465:17467" build/talker
 ```
 
 Open UDP 17465 inbound on the listener host (and the talker's UDP 17464 for
@@ -95,7 +97,7 @@ the return path). `FLESH_PEERS` supports several entries separated by `;`.
 | File | Contents |
 | --- | --- |
 | `messages/HelloMsg.pulse` | message definition (`u64 seq`, `string data`) |
-| `src/generated/hello_msg.blood` | generated struct + `flesh.Message` impl |
+| `build/generated/hello_msg.blood` | generated struct + `flesh.Message` impl (ignored, rebuilt) |
 | `src/chatter.blood` | topic name constant |
 | `src/talker.blood` | publisher program (`talker_listener.talker.main`) |
 | `src/listener.blood` | subscriber program (`talker_listener.listener.main`) |
