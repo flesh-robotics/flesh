@@ -1,0 +1,6 @@
+Package {
+    name: "bench_flesh"
+    src: "src"
+    entry: "bench_flesh.main"
+    deps: [Dep { name: "flesh", caps: [.Clock, .Net, .Scheduler] }]
+}
