@@ -606,9 +606,11 @@ flesh completion fish > ~/.config/fish/completions/flesh.fish
 Completion is dynamic: it completes
 commands and subcommands (`list`, `pub`, `echo`, `hz`, `info`, `launch`,
 `param`, `service`, ...), run packages/nodes, launch packages/files and build
-flags, flagged option values (`--lane critical|best-effort`), Pulse/message names,
-active topic names for `topic pub/echo/hz/info` (active discovery/observed
-topics only, not uncreated source declarations), active node names/ids for
+flags, flagged option values (`--lane critical|best-effort`), Pulse/message names
+for `topic pub` filtered to the selected active topic's message type/schema
+(or its static declared type when no live schema is cached), active topic
+names for `topic pub/echo/hz/info` (active discovery/observed topics only,
+not uncreated source declarations), active node names/ids for
 `node info`/`param`, active
 parameter names for `param get/set`, active service names for
 `service type/info/call`, local `Package.Service` names for the second
