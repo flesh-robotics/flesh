@@ -25,6 +25,7 @@ src/
     schema.blood         deterministic FNV-1a schema/topic ids
     message.blood        flesh.Message trait
     service.blood        Service trait, ServiceHandler trait, errors and limits
+    remap.blood          launch namespace and remapping name resolution
     topic.blood          topic-name validation
     tensor.blood         Tensor buffers, dtypes and shapes
     tensor_pack.blood    tensor metadata/bytes encoding helpers
@@ -37,7 +38,7 @@ src/
     periodic.blood       PeriodicClock
     stats.blood          atomic topic counters and snapshots
   transport/
-    node.blood           Node, NodeConfig, Publisher/Subscriber, services, startup, params
+    node.blood           Node, NodeConfig, Publisher/Subscriber, services, startup, params, namespace/remap wiring
     params.blood         typed parameter metadata, coercion and limits
     service.blood        service directory, client calls and server worker loop
     control.blood        UDP control receive loop and routing
@@ -123,9 +124,12 @@ When a terminal has active workspaces, `flesh build`, `check`, `test`, and
 loaded underlay workspaces in a temporary workspace, leaving the original
 checkouts untouched. `flesh launch` always stages its build workspace so all
 node entries can be built once, then starts the child processes with prefixed
-logs and coordinated shutdown. Launch files are validated by the YAML subset
-parser in `flesh-tools`; node working directories are the launch-owner package
-source roots, not the temporary staging tree.
+logs and coordinated shutdown. Launch v2 adds namespaces, topic/service
+remappings, recursive includes and respawn policies; launch passes
+`FLESH_NAMESPACE`/`FLESH_REMAPPINGS` to children and core resolves names via
+`core/remap.blood`. Launch files are validated by the YAML subset parser in
+`flesh-tools`; node working directories are the launch-owner package source
+roots, not the temporary staging tree.
 
 ## Related docs
 

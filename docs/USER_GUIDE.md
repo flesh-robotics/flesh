@@ -478,10 +478,26 @@ flesh launch talker_listener talker_listener --arg count=20 --arg rate_hz=10
   `FLESH_PARAMS` built by merging per key: inherited `FLESH_PARAMS` → node
   `env.FLESH_PARAMS` → launch node `params`. Invalid JSON, non-object
   `FLESH_PARAMS`, or `null` values fail before any child starts.
-- Child stdout/stderr are merged and prefixed with `[<name>] `. If a child
-  exits nonzero the launcher terminates its siblings and exits nonzero; if
-  one child exits 0 the others keep running. Ctrl-C (or SIGTERM) stops all
-  children (SIGTERM, then SIGKILL after a short grace period) and cleans up.
+- Launch v2 adds top-level `namespace` and `remappings` (a mapping `from: to`
+  or sequence of `from:=to` strings), top-level `includes` (or singular
+  `include`) with `{ package?, file|launch, args?, namespace?, remappings? }`,
+  and node `namespace`, `remappings`, `respawn` and `respawn_delay_ms`
+  (`respawn_delay` seconds also accepted). Included files resolve as
+  `<package>/launch/<file>.yaml`; include cycles, duplicate fully-qualified
+  labels, unknown fields and bad remaps/respawn values fail before spawning.
+  Namespaces compose into `/a/b` paths; include and node remappings override
+  outer-scope rules for the same source.
+- Each child gets `FLESH_NAMESPACE` and `FLESH_REMAPPINGS` when configured
+  (overriding node `env` for those keys). In `respawn: true` mode a worker
+  restarts an exited child after the delay while the launch is running; a
+  respawned node's nonzero exit does not stop siblings. A non-respawn node's
+  nonzero exit still stops the launch.
+- Child stdout/stderr are merged and prefixed with `[<label>] ` (the
+  namespaced label, or simply `<name>` without a namespace). If a child exits
+  nonzero (and is not respawned) the launcher terminates its siblings and
+  exits nonzero; if one child exits 0 the others keep running. Ctrl-C (or
+  SIGTERM) stops all children (SIGTERM, then SIGKILL after a short grace
+  period) and cleans up.
 
 ## 8. Inspect packages, Pulses and topics
 

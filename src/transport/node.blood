@@ -56,6 +56,8 @@ pub struct Subscriber<M> {
 
 pub struct Node {
     priv name: str,
+    priv node_namespace: str,
+    priv remappings: Vec<RemapRule>,
     priv config: NodeConfig,
     priv fd: std.os.Fd,
     priv tcp: std.os.Fd,
@@ -207,6 +209,8 @@ pub fn Node.new(config: NodeConfig) -> Node needs { std.sys.Net } fails { std.sy
     let service_stop = std.sync.Shared.new_atomic<u32>(0u32)
     Node {
         name: "".clone(),
+        node_namespace: "".clone(),
+        remappings: Vec.new<RemapRule>(),
         config: cfg,
         fd,
         tcp,
@@ -304,7 +308,16 @@ priv fn open_peers() -> Vec<PeerConfig> needs { std.sys.Env } {
 ///                        by all local nodes through SO_REUSEPORT)
 ///   FLESH_PEERS          static peers "host:control:bulk;host:control:bulk"
 pub fn Node.open(name: str) -> Node needs { std.sys.Env, std.sys.Net } fails { std.sys.IoError } {
-    let hashed = schema_id(name)
+    let ns = match std.sys.Env.var_non_empty("FLESH_NAMESPACE") {
+        .Some(raw) => normalize_namespace(raw),
+        .None => "".clone(),
+    }
+    let remappings = match std.sys.Env.var_non_empty("FLESH_REMAPPINGS") {
+        .Some(raw) => parse_remappings_env(raw),
+        .None => Vec.new<RemapRule>(),
+    }
+    let effective = expand_name(ns, name)
+    let hashed = schema_id(effective)
     let default_id: u64 = if hashed == 0u64 { 1u64 } else { hashed }
     let port_off = hashed % 10_000u64
     let robot_id = env_u64("FLESH_ROBOT_ID", default_id)
@@ -316,7 +329,9 @@ pub fn Node.open(name: str) -> Node needs { std.sys.Env, std.sys.Net } fails { s
         peers: open_peers(),
     }
     let n = Node.new(cfg)?
-    n.name = name.clone()
+    n.name = effective.clone()
+    n.node_namespace = ns
+    n.remappings = remappings
     match std.sys.Env.var_non_empty("FLESH_PARAMS") {
         .Some(raw) => n.param_env = .Some(raw),
         .None => {},
@@ -433,15 +448,16 @@ pub fn Node.advertise_service<
     mut n: Node,
     name: str,
 ) -> () needs { std.sys.Threads, std.sys.Net, std.sys.Clock } fails { ServiceError } {
+    let resolved_name = resolve_name(n.node_namespace, n.remappings, name)
     try {
-        check_topic_name(name)?
+        check_topic_name(resolved_name)?
     } catch {
         TopicError.NameTooLong => fail ServiceError.TooLarge,
         _ => fail ServiceError.InvalidName,
     }
     let i: u64 = 0u64
     while i < n.services.len() {
-        if n.services[i].name == name {
+        if n.services[i].name == resolved_name {
             fail ServiceError.DuplicateService
         }
         i += 1u64
@@ -456,7 +472,7 @@ pub fn Node.advertise_service<
     }
     let type_name = Service.service_type_name<Req>()
     let schema_id = Service.service_schema_id<Req>()
-    let name_bytes = std.bytes.of_str(name)
+    let name_bytes = std.bytes.of_str(resolved_name)
     let name_len = name_bytes.view_of().len()
     let type_bytes = std.bytes.of_str(type_name)
     let type_len = type_bytes.view_of().len()
@@ -469,7 +485,7 @@ pub fn Node.advertise_service<
     if n.service_section_bytes + entry_len > MAX_SERVICE_SECTION {
         fail ServiceError.TooLarge
     }
-    let service_id = topic_id_of(name)
+    let service_id = topic_id_of(resolved_name)
     let ch = std.sync.Channel.new<ServiceRawRequest>(64u64)
     let sink = ch.sink()
     let args = ServiceWorkerArgs {
@@ -496,7 +512,7 @@ pub fn Node.advertise_service<
     }
     n.service_section_bytes += entry_len
     n.services.push(ServiceMeta {
-        name: name.clone(),
+        name: resolved_name.clone(),
         service_id,
         schema_id,
         type_name: type_name.clone(),
@@ -516,8 +532,9 @@ pub fn Node.create_service_client<Req: bind.Pack + Message + Service + std.Stora
     n: Node,
     name: str,
 ) -> ServiceClient<Req, Resp> needs { std.sys.Clock } fails { ServiceError } {
+    let resolved_name = resolve_name(n.node_namespace, n.remappings, name)
     try {
-        check_topic_name(name)?
+        check_topic_name(resolved_name)?
     } catch {
         _ => fail ServiceError.InvalidName,
     }
@@ -527,13 +544,13 @@ pub fn Node.create_service_client<Req: bind.Pack + Message + Service + std.Stora
         fail ServiceError.SchemaMismatch { local: expected_response, remote: response_schema }
     }
     let schema_id = Service.service_schema_id<Req>()
-    let service_id = topic_id_of(name)
+    let service_id = topic_id_of(resolved_name)
     let seed0 = std.time.wall_ns().to_u64()
         ^ (std.os.current_pid().to_u64() << 32u64)
         ^ (service_id.to_u64() << 1u64)
     let seed = if seed0 == 0u64 { 1u64 } else { seed0 }
     let client = ServiceClient<Req, Resp> {
-        name: name.clone(),
+        name: resolved_name.clone(),
         service_id,
         schema_id,
         response_schema_id: response_schema,
@@ -554,7 +571,8 @@ pub fn Node.advertise_with_schema<M: bind.Pack>(mut n: Node, name: str, lane: La
     if !lane.control() {
         fail TopicError.LaneNotDatagram
     }
-    let tid = note_topic(mut n, name, lane, schema_id, true, false)?
+    let resolved_name = resolve_name(n.node_namespace, n.remappings, name)
+    let tid = note_topic(mut n, resolved_name, lane, schema_id, true, false)?
     let dests = peer_dests(n.config.peers, n.config.robot_id)
     let p: Publisher<M> = Publisher {
         dests: dests.clone(),
@@ -583,7 +601,8 @@ pub fn Node.subscribe_with_schema<M: bind.Pack>(mut n: Node, name: str, lane: La
     if !lane.control() {
         fail TopicError.LaneNotDatagram
     }
-    let tid = note_topic(mut n, name, lane, schema_id, false, true)?
+    let resolved_name = resolve_name(n.node_namespace, n.remappings, name)
+    let tid = note_topic(mut n, resolved_name, lane, schema_id, false, true)?
     let (tx, rx) = Latest.channel<RawDatagram>()
     let stats = Shared.new<TopicStats>(TopicStats.new())
     n.routes.push(SubRoute {
@@ -600,7 +619,8 @@ pub fn Node.subscribe_with_schema<M: bind.Pack>(mut n: Node, name: str, lane: La
 
 pub fn Node.advertise_tensor(mut n: Node, name: str) -> TensorPublisher fails { TopicError } {
     let sid = tensor_schema_id()
-    let tid = note_topic(mut n, name, Lane.Bulk, sid, true, false)?
+    let resolved_name = resolve_name(n.node_namespace, n.remappings, name)
+    let tid = note_topic(mut n, resolved_name, Lane.Bulk, sid, true, false)?
     let dests = peer_bulk_dests(n.config.peers, n.config.robot_id)
     let peer_count = dests.len()
     let queue = std.sync.Shared.new_mutex<Staging<Tensor>>(Staging.new<Tensor>(2u64))
@@ -632,7 +652,8 @@ pub fn Node.advertise_tensor(mut n: Node, name: str) -> TensorPublisher fails { 
 
 pub fn Node.subscribe_tensor(mut n: Node, name: str) -> TensorSubscriber fails { TopicError } {
     let sid = tensor_schema_id()
-    let tid = note_topic(mut n, name, Lane.Bulk, sid, false, true)?
+    let resolved_name = resolve_name(n.node_namespace, n.remappings, name)
+    let tid = note_topic(mut n, resolved_name, Lane.Bulk, sid, false, true)?
     let (tx, rx) = Latest.channel<TensorEnvelope>()
     let stats = Shared.new<TopicStats>(TopicStats.new())
     n.tensor_routes.push(TensorRoute {

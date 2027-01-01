@@ -1,0 +1,118 @@
+namespace flesh
+
+@derive(bind.Pack, std.Eq, Copy, std.Show)
+pub struct RemapMsg { pub v: u64 }
+
+impl Message for RemapMsg {
+    fn schema_id() -> u64 { 0x5151u64 }
+}
+
+test "namespace and remapping helpers normalize and resolve names" {
+    assert normalize_namespace("robot1/") == "/robot1"
+    assert normalize_namespace("/a//b/") == "/a/b"
+    assert normalize_namespace("/") == ""
+    assert normalize_namespace("  ") == ""
+    assert compose_namespace("/a", "b") == "/a/b"
+    assert compose_namespace("a", "/b") == "/a/b"
+    assert compose_namespace("/a", "") == "/a"
+    assert expand_name("/a", "topic") == "/a/topic"
+    assert expand_name("/a", "/absolute") == "/absolute"
+    assert expand_name("", "topic") == "topic"
+    let rules = parse_remappings_env("chatter:=/foo; cmd:=alt;bad;x:=;y:=z")
+    assert rules.len() == 3u64
+    assert resolve_name("/a", rules, "chatter") == "/foo"
+    assert resolve_name("/a", rules, "cmd") == "/a/alt"
+    assert resolve_name("/a", rules, "y") == "/a/z"
+    assert resolve_name("/a", rules, "unchanged") == "/a/unchanged"
+    assert resolve_name("", rules, "y") == "z"
+}
+
+test "node namespace and remappings apply to advertised topics" {
+    provide { std.sys.Env.Test, std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.SystemFs, FleshShm } {
+        std.sys.Env.Test.set("FLESH_CONTROL_PORT", "17630")
+        std.sys.Env.Test.set("FLESH_BULK_PORT", "17631")
+        std.sys.Env.Test.set("FLESH_DISCOVERY_PORT", "0")
+        std.sys.Env.Test.set("FLESH_ROBOT_ID", "9501")
+        std.sys.Env.Test.set("FLESH_NAMESPACE", "/robot1")
+        std.sys.Env.Test.set("FLESH_REMAPPINGS", "chatter:=/custom")
+        std.sys.Env.Test.set("FLESH_PEERS", "127.0.0.1:17632:17633")
+        let a = Node.open("ns_talker")?
+        assert a.name == "/robot1/ns_talker"
+        let pub: Publisher<RemapMsg> = try {
+            a.advertise<RemapMsg>("chatter", Lane.Critical)?
+        } catch {
+            err => {
+                let _ = err
+                a.release()
+                assert false
+                return
+            },
+        }
+        defer pub.release()
+        let peers_plain: Vec<PeerConfig> = []
+        let cfg = NodeConfig { robot_id: 9502u64, control_port: 17632u16, bulk_port: 17633u16, discovery_port: 0u16, peers: peers_plain }
+        let b: Node = try {
+            Node.new(cfg)?
+        } catch {
+            err => {
+                let _ = err
+                a.release()
+                assert false
+                return
+            },
+        }
+        let sub: Subscriber<RemapMsg> = try {
+            b.subscribe<RemapMsg>("/custom", Lane.Critical)?
+        } catch {
+            err => {
+                let _ = err
+                b.release()
+                a.release()
+                assert false
+                return
+            },
+        }
+        defer sub.release()
+        let b_run: RunningNode = try {
+            b.start()?
+        } catch {
+            err => {
+                let _ = err
+                a.release()
+                assert false
+                return
+            },
+        }
+        let a_run: RunningNode = try {
+            a.start()?
+        } catch {
+            err => {
+                let _ = err
+                b_run.stop()
+                assert false
+                return
+            },
+        }
+        std.time.sleep(std.time.millis(100))
+        let published: bool = try {
+            pub.publish(RemapMsg { v: 7u64 })?
+            true
+        } catch {
+            _ => false,
+        }
+        assert published
+        let got: Option<RemapMsg> = .None
+        let i: u64 = 0u64
+        while got is .None && i < 100u64 {
+            match sub.take() {
+                .Some(m) => got = .Some(m),
+                .None => {},
+            }
+            std.time.sleep(std.time.millis(5))
+            i += 1u64
+        }
+        assert got == .Some(RemapMsg { v: 7u64 })
+        a_run.stop()
+        b_run.stop()
+    }
+}

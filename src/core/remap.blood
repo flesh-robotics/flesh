@@ -1,0 +1,98 @@
+/// Launch namespace and name-remapping helpers.
+namespace flesh
+
+pub struct RemapRule {
+    pub from: str,
+    pub to: str,
+}
+
+/// Normalize a namespace to a leading-slash, no-trailing-slash path.
+pub fn normalize_namespace(ns: str) -> str {
+    let trimmed = std.text.trim(ns)
+    if std.text.len(trimmed) == 0u64 {
+        return "".clone()
+    }
+    let parts = std.text.split(trimmed, "/")
+    let joined = ""
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let part = std.text.trim(parts[i])
+        if std.text.len(part) > 0u64 {
+            if std.text.len(joined) > 0u64 {
+                joined.push("/")
+            }
+            joined.push(part)
+        }
+        i += 1u64
+    }
+    if std.text.len(joined) == 0u64 {
+        "".clone()
+    } else {
+        "/${joined}"
+    }
+}
+
+pub fn compose_namespace(parent: str, child: str) -> str {
+    let a = normalize_namespace(parent)
+    let b = normalize_namespace(child)
+    if std.text.len(a) == 0u64 {
+        return b
+    }
+    if std.text.len(b) == 0u64 {
+        return a
+    }
+    "${a}${b}"
+}
+
+pub fn expand_name(ns: str, raw: str) -> str {
+    if std.text.starts_with(raw, "/") || std.text.len(ns) == 0u64 {
+        return raw.clone()
+    }
+    "${ns}/${raw}"
+}
+
+pub fn parse_remappings_env(raw: str) -> Vec<RemapRule> {
+    let rules = Vec.new<RemapRule>()
+    let parts = std.text.split(raw, ";")
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let item = std.text.trim(parts[i])
+        if std.text.len(item) > 0u64 {
+            let eq_opt: Option<u64> = try {
+                .Some(std.text.find_from(item, ":=", 0u64)?)
+            } catch {
+                _ => .None,
+            }
+            match eq_opt {
+                .Some(eq) => {
+                    if eq > 0u64 && eq + 2u64 < std.text.len(item) {
+                        let from = std.text.trim(item[0u64..eq])
+                        let to = std.text.trim(item[eq + 2u64..])
+                        if std.text.len(from) > 0u64 && std.text.len(to) > 0u64 {
+                            rules.push(RemapRule { from, to })
+                        }
+                    }
+                },
+                .None => {},
+            }
+        }
+        i += 1u64
+    }
+    rules
+}
+
+pub fn resolve_name(ns: str, rules: Vec<RemapRule>, raw: str) -> str {
+    let expanded = expand_name(ns, raw)
+    let out = expanded.clone()
+    let i: u64 = 0u64
+    while i < rules.len() {
+        let rule = rules[i]
+        let matches = rule.from == expanded || rule.from == raw
+            || expand_name(ns, rule.from) == expanded
+        if matches {
+            out = expand_name(ns, rule.to)
+        }
+        i += 1u64
+    }
+    out
+}
