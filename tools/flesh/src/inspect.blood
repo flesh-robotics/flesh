@@ -27,6 +27,103 @@ pub struct ObserveResult {
     pub topics: Vec<ActiveTopicInfo>,
 }
 
+pub struct ActiveCache {
+    pub fresh: bool,
+    pub nodes: Vec<u64>,
+    pub topics: Vec<str>,
+}
+
+priv fn cache_file() -> str needs { std.sys.Env } {
+    match std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") {
+        .Some(d) => join_path(d, "flesh-active-cache"),
+        .None => match std.sys.Env.var_non_empty("HOME") {
+            .Some(h) => join_path(join_path(join_path(h, ".cache"), "flesh"), "active-cache"),
+            .None => "/tmp/flesh-active-cache".clone(),
+        },
+    }
+}
+
+pub fn save_active_cache(nodes: Vec<NodeInfo>, topics: Vec<ActiveTopicInfo>) needs {
+    std.sys.Env,
+    std.sys.Fs,
+} {
+    let path = cache_file()
+    match parent_dir(path) {
+        .Some(p) => {
+            let _ = try {
+                std.sys.Fs.make_dir_all(p)?
+                true
+            } catch {
+                _ => false,
+            }
+        },
+        .None => {},
+    }
+    let out = "time ${std.perf.now_ns()}\n"
+    let ni: u64 = 0u64
+    while ni < nodes.len() {
+        out.push("node ${nodes[ni].robot_id}\n")
+        ni += 1u64
+    }
+    let ti: u64 = 0u64
+    while ti < topics.len() {
+        out.push("topic ${topics[ti].name}\n")
+        ti += 1u64
+    }
+    let _ = try {
+        std.sys.Fs.write(path, std.bytes.of_str(out))?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+pub fn load_active_cache(ttl_ms: u64) -> ActiveCache needs { std.sys.Env, std.sys.Fs } {
+    let nodes = Vec.new<u64>()
+    let topics = Vec.new<str>()
+    let mut_time: u64 = 0u64
+    let text_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(cache_file())?)
+    } catch {
+        _ => .None,
+    }
+    match text_opt {
+        .Some(text) => {
+            let lines = std.text.lines(text)
+            let i: u64 = 0u64
+            while i < lines.len() {
+                let line = std.text.trim(lines[i])
+                if std.text.starts_with(line, "time ") {
+                    let raw = line[5u64..]
+                    mut_time = try {
+                        std.num.parse_u64(raw)?
+                    } catch {
+                        _ => 0u64,
+                    }
+                } else if std.text.starts_with(line, "node ") {
+                    let raw = line[5u64..]
+                    let parsed: Option<u64> = try {
+                        .Some(std.num.parse_u64(raw)?)
+                    } catch {
+                        _ => .None,
+                    }
+                    match parsed {
+                        .Some(id) => nodes.push(id),
+                        .None => {},
+                    }
+                } else if std.text.starts_with(line, "topic ") {
+                    topics.push(line[6u64..].clone())
+                }
+                i += 1u64
+            }
+        },
+        .None => {},
+    }
+    let now = std.perf.now_ns()
+    let fresh = mut_time > 0u64 && now >= mut_time && now - mut_time <= ttl_ms * 1_000_000u64
+    ActiveCache { fresh, nodes, topics }
+}
+
 priv fn beacon_fields(data: [u8], n: u64) -> Option<(u8, u64, u16, u16)> {
     if n < 18u64 || data[0] != 0x46u8 || data[1] != 0x4Cu8 || data[2] != 0x42u8
         || data[3] != 0x45u8 || data[4] != 1u8
@@ -292,6 +389,7 @@ pub fn observe_session(
     timeout_ms: u64,
 ) -> Option<ObserveResult> needs {
     std.sys.Fs,
+    std.sys.Env,
     std.sys.Stdio,
     std.sys.Net,
     std.sys.Clock,
@@ -456,6 +554,7 @@ pub fn observe_session(
         std.time.sleep(std.time.millis(4))
     }
     let _ = send_beacon(fd, 2u8, port)
+    save_active_cache(nodes, active)
     .Some(ObserveResult { nodes, topics: active })
 }
 
@@ -495,6 +594,7 @@ priv fn parse_timeout_args(argv: Vec<str>, allow_dir: bool) -> Option<(str, u64)
 }
 
 pub fn cmd_topic_list_active(argv: Vec<str>) -> u8 needs {
+    std.sys.Env,
     std.sys.Fs,
     std.sys.Stdio,
     std.sys.Net,
@@ -558,6 +658,7 @@ priv fn name_in_list_local(names: Vec<str>, name: str) -> bool {
 }
 
 pub fn cmd_topic_info(argv: Vec<str>) -> u8 needs {
+    std.sys.Env,
     std.sys.Fs,
     std.sys.Stdio,
     std.sys.Net,
@@ -636,26 +737,6 @@ pub fn cmd_topic_info(argv: Vec<str>) -> u8 needs {
         }
         si += 1u64
     }
-    let active_packages = Vec.new<str>()
-    let ani: u64 = 0u64
-    while ani < obs.nodes.len() {
-        let pkg = known_node_package(known, obs.nodes[ani].robot_id)
-        if std.text.len(pkg) > 0u64 && !name_in_list_local(active_packages, pkg) {
-            active_packages.push(pkg)
-        }
-        ani += 1u64
-    }
-    let pkg_active = {
-        let any = false
-        let pk: u64 = 0u64
-        while pk < static_packages.len() {
-            if name_in_list_local(active_packages, static_packages[pk]) {
-                any = true
-            }
-            pk += 1u64
-        }
-        any
-    }
     let observed: Option<ActiveTopicInfo> = .None
     let ti: u64 = 0u64
     while ti < obs.topics.len() {
@@ -671,7 +752,6 @@ pub fn cmd_topic_info(argv: Vec<str>) -> u8 needs {
     let schema_id: u64 = 0u64
     let message = "".clone()
     let lane = "".clone()
-    let active = false
     let frames: u64 = 0u64
     let last_seq: u64 = 0u64
     let senders = Vec.new<u64>()
@@ -680,7 +760,6 @@ pub fn cmd_topic_info(argv: Vec<str>) -> u8 needs {
             schema_id = o.schema_id
             message = o.message.clone()
             lane = if o.lane_tag == 1u8 { "Critical".clone() } else { "BestEffort".clone() }
-            active = o.frames > 0u64
             frames = o.frames
             last_seq = o.last_seq
             let k: u64 = 0u64
@@ -692,7 +771,6 @@ pub fn cmd_topic_info(argv: Vec<str>) -> u8 needs {
         .None => {
             lane = static_lane.clone()
             message = static_msg.clone()
-            active = pkg_active
             match find_pulse_by_name_index(pulses, static_msg) {
                 .Some(pidx) => {
                     let p = pulses[pidx]
@@ -718,7 +796,6 @@ pub fn cmd_topic_info(argv: Vec<str>) -> u8 needs {
         say(kv("Schema", "-"))
     }
     say(kv("Lane", lane))
-    say(kv("Status", if active { green("active") } else { yellow("inactive") }))
     if static_packages.len() > 0u64 {
         let pkgs = ""
         let k: u64 = 0u64
@@ -753,6 +830,7 @@ pub fn cmd_topic_info(argv: Vec<str>) -> u8 needs {
 }
 
 pub fn cmd_node(argv: Vec<str>) -> u8 needs {
+    std.sys.Env,
     std.sys.Fs,
     std.sys.Stdio,
     std.sys.Net,

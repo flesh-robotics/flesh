@@ -240,7 +240,7 @@ flesh topic hz chatter --count 5
 - `flesh topic list` lists only active topics observed over the timeout
   window (default 1300 ms): control messages received after sending a Flesh
   discovery beacon, plus topics from packages with active nodes. `topic info`
-  shows topic id, message/schema, lane, status, observed publishers and frame
+  shows topic id, message/schema, lane, packages, observed publishers and frame
   count.
 - `flesh topic pub` flags: `--rate HZ` (default 1), `--count N` (default 1;
   `0` runs until interrupted), `--lane critical|best-effort` (otherwise
@@ -264,7 +264,8 @@ flesh completion bash > ~/.local/share/bash-completion/completions/flesh
 
 For zsh/fish use `~/.zfunc/_flesh` (with `~/.zfunc` on `fpath`) and
 `~/.config/fish/completions/flesh.fish`. Completion is dynamic: it completes
-commands and subcommands (`list`, `pub`, `echo`, `hz`, `info`, ...), run entry
-names, flagged option values (`--lane critical|best-effort`), Pulse/message
-names, topic names, and known node names/ids from the current directory.
+commands and subcommands (`list`, `pub`, `echo`, `hz`, `info`, ...), run
+packages/nodes, flagged option values (`--lane critical|best-effort`),
+Pulse/message names, topic names, and active node names/ids for `node info`
+and `topic info` (only currently active entities are offered).
 
