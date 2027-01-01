@@ -19,26 +19,39 @@ in `bench/acceptance/` for comparison.
 ## Workspace layout
 
 ```
-package.blood, workspace.blood   core package `flesh` (caps: Clock, Net, Scheduler)
-src/                             core sources and unit tests
-  tensor.blood    DType, TensorBuf, Tensor
-  lane.blood      Critical, BestEffort, Bulk endpoint classes
-  wire.blood      FLSH frame header, CRC32 IEEE, encode/decode
-  schema.blood    FNV-1a 64 schema ids; message.blood Pack helpers
-  latest.blood    single-slot latest-value mailbox
-  staging.blood   bounded drop-oldest queue
-  deadline.blood, periodic.blood, stats.blood
-  topic.blood     topic name rules and ids
-  control.blood   UDP control plane receive/routing
-  bulk.blood      TCP bulk plane for tensors
-  discovery.blood UDP beacons and dynamic peer table
-  node.blood      Node, Publisher/Subscriber, TensorPublisher/TensorSubscriber
+package.blood, workspace.blood   core package `flesh` (caps: Clock, Net, Scheduler); src: "."
+src/
+  core/        foundational types: VERSION, Lane, schema/topic identity,
+               Tensor/TensorBuf + Pack impl, packed message helpers
+    lib.blood, lane.blood, schema.blood, topic.blood,
+    tensor.blood, tensor_pack.blood, message.blood
+  wire/        FLSH 52-byte frame header, CRC32 IEEE, encode/decode
+    wire.blood
+  runtime/     in-process primitives: latest-value mailbox, drop-oldest
+               staging queue, deadline tracker, periodic clock, topic stats
+    latest.blood, staging.blood, deadline.blood, periodic.blood, stats.blood
+  transport/   UDP control plane, TCP bulk tensor plane, discovery beacons
+               and peer table, Node and typed endpoints
+    control.blood, bulk.blood, discovery.blood, node.blood
+tests/         all `flesh` tests, mirroring src/ subdirectories
+  core/        version_tests, tensor_tests, message_tests
+  wire/        wire_tests
+  runtime/     latest_tests, deadline_tests, periodic_tests, stats_tests,
+               isolation_tests
+  transport/   discovery_tests, node_control_tests, node_tensor_tests,
+               node_discovery_tests
 examples/two_robot/              two-robot demo, run_local.sh, runbook
-bench/acceptance/                Flesh workload, ROS 2 baseline, orchestrator, RESULTS.md
+bench/acceptance/                Flesh workload (src/ + tests/), ROS 2 baseline,
+                                 orchestrator, RESULTS.md
 docs/superpowers/specs/          approved design spec
 docs/superpowers/plans/          implementation plan
 docs/DEPLOYMENT.md               Linux deployment, ports, two-host notes
 ```
+
+The root `package.blood` sets `src: "."` so the top-level `tests/` directory
+belongs to the `flesh` package beside `src/`; workspace members under
+`examples/` and `bench/` have their own `package.blood` and stay separate
+packages.
 
 ## Toolchain
 

@@ -1,6 +1,9 @@
 /// Flesh middleware: Blood-native, real-time, AI-aware robotics middleware.
 Package {
     name: "flesh"
-    src: "src"
+    // The package root is the repo root so tests live in tests/ beside src/.
+    // Workspace members under examples/ and bench/ have their own package.blood
+    // and are separate packages.
+    src: "."
     caps: [.Clock, .Net, .Scheduler]
 }
