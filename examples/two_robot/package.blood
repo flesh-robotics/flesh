@@ -1,0 +1,6 @@
+Package {
+    name: "two_robot"
+    src: "src"
+    entry: "two_robot.main"
+    deps: [Dep { name: "flesh", caps: [.Clock, .Net, .Scheduler] }]
+}
