@@ -60,9 +60,9 @@ flesh build
 ```
 
 Loaded workspaces act as source underlays for `flesh build`, `check`, `test`,
-and `run`; target packages win name collisions and underlay checkouts are not
-modified. Direct `blood` commands do not use terminal workspaces. See
-`docs/USER_GUIDE.md` for details.
+`run`, and `launch`; target packages win name collisions and underlay
+checkouts are not modified. Direct `blood` commands do not use terminal
+workspaces. See `docs/USER_GUIDE.md` for details.
 
 ## Check and test
 
@@ -83,6 +83,10 @@ from the separate `flesh-tools` repository; examples live in
 
 - `flesh.Node.open(name)` opens a node from deployment defaults (`FLESH_*`
   environment variables) and avoids hard-coded addresses/ports.
+- Typed startup parameters: `node.param_bool/u64/i64/f64/str(name, default)`,
+  overridden by `FLESH_PARAMS` JSON from `flesh run --param` or YAML launch
+  files (`flesh launch`); declared values are visible through `flesh param
+  get/list/dump`.
 - Endpoints: `ns.advertise<M>(topic, lane)`, `ns.subscribe<M>(topic, lane)`,
   plus `advertise_tensor` / `subscribe_tensor` for Bulk data.
 - `Lane.Critical` and `Lane.BestEffort` use the UDP control plane (payload

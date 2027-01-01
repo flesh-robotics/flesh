@@ -145,6 +145,7 @@ variables with defaults:
 | `FLESH_BULK_PORT` | `30000 + hash(name) % 10000` | node's TCP bulk port |
 | `FLESH_DISCOVERY_PORT` | `7401` | UDP discovery port; `0` disables discovery |
 | `FLESH_PEERS` | empty | static peers, `host:control:bulk;host:control:bulk` |
+| `FLESH_PARAMS` | unset | optional JSON object of startup parameter overrides |
 
 Because ids and ports default to hashes of the node name, differently named
 nodes on one host run side by side without configuration, and on a LAN they
@@ -187,6 +188,40 @@ match sub.take() {                                                // non-blockin
   discovered; `TooLarge` for oversized control messages; `SendFailed` for
   socket errors.
 
+### Node parameters
+
+Nodes declare typed startup parameters with defaults before `Node.start`:
+
+```blood
+let node = flesh.Node.open("talker")?
+let rate_hz = node.param_u64("rate_hz", 2u64)?   // fails { flesh.ParamError }
+let label = node.param_str("label", "talker")?
+```
+
+Getters: `param_bool`, `param_u64`, `param_i64`, `param_f64`, `param_str`.
+They read `FLESH_PARAMS` (a JSON object) when the node was opened with
+`Node.open`; low-level `Node.new` nodes use defaults and ignore the
+environment. Overrides can be JSON scalars or strings that coerce to the
+declared type (for example `"10"` for `u64`); `null`, arrays, objects, bad
+JSON, wrong types and duplicate names fail with `ParamError`. Parameter names
+are non-empty, at most 64 bytes; a node may declare at most 32 parameters,
+each canonical value at most 256 bytes, with at most 4096 bytes of encoded
+parameter section.
+
+Each node announces its declared parameters (name, type, canonical value) in
+its live discovery metadata, so running nodes can be inspected without source
+scanning:
+
+```sh
+flesh param get talker rate_hz
+flesh param list talker
+flesh param dump talker
+```
+
+`get` prints only the value; `list` prints names and types; `dump` prints
+names, types and values. Use the node id if two active nodes share a name.
+Parameters are startup-only in this version (read-only live inspection).
+
 ## 4. Wiring robots in deployment
 
 - Give each robot a distinct node name (ports and ids derive from it), or
@@ -224,13 +259,19 @@ FLESH_CONTROL_PORT=17476 FLESH_BULK_PORT=17477 ./examples/minimal_node/build/min
 # no-config two-terminal pair (discovery on 7401, ports derived from names)
 flesh run talker_listener listener
 flesh run talker_listener talker
+
+# startup parameter override (flag before the package/node)
+flesh run --param rate_hz=10 talker_listener talker
 ```
 
-`flesh run [blood run flags...] <package> <node> [-- args...]` resolves the
-package/node to its entry (for example `talker_listener talker` →
-`talker_listener.talker.main`) and passes arguments after the node to the
-program. The old `flesh run <entry-symbol>` form remains accepted as a
-fallback.
+`flesh run [blood build flags...] [--param name=value...] <package> <node>
+[-- args...]` resolves the package/node to its entry (for example
+`talker_listener talker` → `talker_listener.talker.main`) and passes arguments
+after the node to the program. `--param` is repeatable; values are parsed as
+JSON booleans/numbers/quoted strings when valid, otherwise as strings, and
+merge per key over inherited `FLESH_PARAMS`. Without `--param`, inherited
+`FLESH_PARAMS` is passed through unchanged. The old `flesh run <entry-symbol>`
+form remains accepted as a fallback.
 
 ### Loading workspaces per terminal
 
@@ -275,7 +316,81 @@ flesh check
 flesh build
 ```
 
-## 7. Inspect packages, Pulses and topics
+## 7. Launch files
+
+Declarative YAML launch files live in `<package>/launch/*.yaml`. List and run
+them with:
+
+```sh
+flesh launch list [package]
+flesh launch [blood build flags...] <package> <launch> [--arg name=value ...]
+```
+
+A launch file is a mapping with an optional `description`, an optional
+`arguments` mapping of scalar defaults, and a required non-empty `nodes`
+sequence:
+
+```yaml
+description: Talker/listener pair with startup parameters
+
+arguments:
+  count: 0
+  rate_hz: 4
+
+nodes:
+  - name: talker
+    package: talker_listener
+    executable: talker
+    args: ["--count", "${count}"]
+    env:
+      FLESH_ROBOT_ID: "1"
+      FLESH_CONTROL_PORT: "17464"
+      FLESH_BULK_PORT: "17466"
+      FLESH_PEERS: "127.0.0.1:17465:17467"
+    params:
+      rate_hz: "${rate_hz}"
+
+  - name: listener
+    package: talker_listener
+    executable: listener
+    args: ["--count", "${count}"]
+    env:
+      FLESH_ROBOT_ID: "2"
+      FLESH_CONTROL_PORT: "17465"
+      FLESH_BULK_PORT: "17467"
+```
+
+```sh
+flesh launch list talker_listener
+flesh launch talker_listener talker_listener
+flesh launch talker_listener talker_listener --arg count=20 --arg rate_hz=10
+```
+
+- Each node requires `package` and `executable`; `name` is optional and
+  defaults to `executable`. Duplicate names are rejected. `args` is a
+  sequence, `env` and `params` are mappings.
+- `--arg name=value` overrides `arguments` defaults; `${name}` placeholders in
+  scalar node values are substituted from those arguments. Undeclared
+  `--arg` names and unknown placeholders are errors.
+- Launch YAML supports mappings, sequences, inline flow sequences (`[...]`),
+  comments, quoted/plain scalars, booleans, numbers and `null`; tabs,
+  anchors/aliases, tags, block scalars, inline mappings and multi-document
+  files are rejected with file/line/column errors.
+- `flesh launch` always builds all distinct node entries once in a temporary
+  staged workspace, applying `--dev`/`--release`/`--symbols`/`--offline`/
+  `--target` exactly like build flags. Loaded workspaces and target source
+  checkouts are not modified, and staging is removed on shutdown.
+- Each child runs with cwd equal to the launch-owner package's source root.
+  Its environment starts from the parent, overlays the node's `env`, and gets
+  `FLESH_PARAMS` built by merging per key: inherited `FLESH_PARAMS` → node
+  `env.FLESH_PARAMS` → launch node `params`. Invalid JSON, non-object
+  `FLESH_PARAMS`, or `null` values fail before any child starts.
+- Child stdout/stderr are merged and prefixed with `[<name>] `. If a child
+  exits nonzero the launcher terminates its siblings and exits nonzero; if
+  one child exits 0 the others keep running. Ctrl-C (or SIGTERM) stops all
+  children (SIGTERM, then SIGKILL after a short grace period) and cleans up.
+
+## 8. Inspect packages, Pulses and topics
 
 ```sh
 flesh --version
@@ -283,11 +398,14 @@ flesh list [DIR]                       # Flesh packages under DIR (default .)
 flesh pulse list [DIR]                 # package.Message, schema id, path
 flesh pulse show <Message> [DIR]       # Package.Message or unique Message
 
-# live discovery (UDP 7401): active nodes and topics only
+# live discovery (UDP 7401): active nodes, topics and parameters only
 flesh node list [--timeout-ms N]
 flesh node info <name|id> [--timeout-ms N]
 flesh topic list [DIR] [--timeout-ms N]
 flesh topic info <topic> [--timeout-ms N]
+flesh param get <name|id> <param-name> [--timeout-ms N]
+flesh param list <name|id> [--timeout-ms N]
+flesh param dump <name|id> [--timeout-ms N]
 
 # topic pub: <topic> <Message> <JSON fields> [flags]
 flesh topic pub chatter HelloMsg '{"seq": 1, "data": "hi"}' --count 1
@@ -322,7 +440,7 @@ flesh topic hz chatter --count 5
 - `flesh topic pub`, `echo` and `hz` use the Flesh control-plane wire format;
   `pub` supports control messages (Pulse JSON), not bulk tensor topics.
 
-## 8. Shell completion
+## 9. Shell completion
 
 `flesh completion <bash|zsh|fish>` prints a completion script:
 
@@ -342,8 +460,9 @@ flesh completion fish > ~/.config/fish/completions/flesh.fish
 ```
 
 Completion is dynamic: it completes
-commands and subcommands (`list`, `pub`, `echo`, `hz`, `info`, ...), run
-packages/nodes, flagged option values (`--lane critical|best-effort`),
-Pulse/message names, topic names, and active node names/ids for `node info`
-and `topic info` (only currently active entities are offered).
+commands and subcommands (`list`, `pub`, `echo`, `hz`, `info`, `launch`,
+`param`, ...), run packages/nodes, launch packages/files and build flags,
+flagged option values (`--lane critical|best-effort`), Pulse/message names,
+topic names, active node names/ids for `node info`/`param`, and active
+parameter names for `param get` (from the live discovery cache).
 

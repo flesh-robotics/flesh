@@ -98,8 +98,9 @@ both machines; see the `flesh-examples` `bench/acceptance/README.md`.
 
 - Discovery is enabled per node with a non-zero `discovery_port` (for
   example `--discovery-port 7401`); `--discovery-port 0` disables it.
-- Beacons and node metadata (name and declared topics) are sent every second;
-  a discovered peer expires after 3 seconds of silence (`PEER_EXPIRY_NS`).
+- Beacons and node metadata (name, declared topics and parameters) are sent
+  every second; a discovered peer expires after 3 seconds of silence
+  (`PEER_EXPIRY_NS`).
   Stopping a node sends a `BYE` beacon so peers remove it immediately instead
   of waiting for expiry.
 - Some WiFi access points and switched networks drop multicast

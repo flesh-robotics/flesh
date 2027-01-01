@@ -36,10 +36,11 @@ src/
     periodic.blood       PeriodicClock
     stats.blood          atomic topic counters and snapshots
   transport/
-    node.blood           Node, NodeConfig, Publisher/Subscriber, startup
+    node.blood           Node, NodeConfig, Publisher/Subscriber, startup, params
+    params.blood         typed parameter metadata, coercion and limits
     control.blood        UDP control receive loop and routing
     bulk.blood           TCP tensor listener/writer and shared-memory slots
-    discovery.blood      UDP beacons and node/topic metadata packets
+    discovery.blood      UDP beacons and node/topic/parameter metadata packets
     shm.blood            same-host FFI shared-memory mapping helpers
     shm_ffi.c            tiny Linux shim for mmap/memcpy/atomics/setsockopt
 ```
@@ -81,12 +82,23 @@ threads.
 Nodes announce themselves on UDP discovery (default port 7401) with the
 original 18-byte `FLBE` beacon plus a separate `FLMD` metadata packet describing
 the node name and declared topics (name, lane, schema id, published/subscribed
-roles). Peers expire after 3 seconds without beacons; `BYE` removes them
-immediately. Static peers from `FLESH_PEERS` remain valid without discovery,
-which also supports networks where multicast is blocked.
+roles). Metadata version 2 appends the node's declared typed parameters:
+name, type tag (`bool`, `u64`, `i64`, `f64`, `str`) and canonical value.
+Version 2 decoders also accept version 1 packets (empty parameter list);
+version 1 decoders reject version 2 metadata while still seeing beacons, so no
+dual emission is done. Metadata is bounded to 8192 bytes (at most 32
+parameters, 64-byte names, 256-byte values and a 4096-byte parameter section);
+oversized metadata fails `Node.start` instead of truncating. Peers expire after
+3 seconds without beacons; `BYE` removes them immediately. Static peers from
+`FLESH_PEERS` remain valid without discovery, which also supports networks
+where multicast is blocked.
+
+Node parameters are declared through typed getters before `Node.start`,
+overridden at startup by `FLESH_PARAMS` JSON (set by `flesh run --param` or a
+YAML launch file), and recorded by the node for metadata announcements.
 
 The `flesh` CLI consumes this live metadata for `node list/info`, `topic
-list/info`, and active completion candidates.
+list/info`, `param get/list/dump`, and active completion candidates.
 
 ## Workspace builds
 
@@ -95,7 +107,11 @@ each package's `build/generated/` directory and invokes Blood for compilation.
 When a terminal has active workspaces, `flesh build`, `check`, `test`, and
 `run` stage target packages together with needed dependency packages from the
 loaded underlay workspaces in a temporary workspace, leaving the original
-checkouts untouched.
+checkouts untouched. `flesh launch` always stages its build workspace so all
+node entries can be built once, then starts the child processes with prefixed
+logs and coordinated shutdown. Launch files are validated by the YAML subset
+parser in `flesh-tools`; node working directories are the launch-owner package
+source roots, not the temporary staging tree.
 
 ## Related docs
 

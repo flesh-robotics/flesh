@@ -1,7 +1,7 @@
 # Launch files and node parameters — design
 
-Status: proposed for approval  
-Date: 2027-01-01  
+Status: implemented
+Date: 2027-01-01
 Repositories: `flesh`, `flesh-tools`, `flesh-examples`
 
 ## Intent
