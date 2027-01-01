@@ -5,7 +5,8 @@ pub const DISCOVERY_MAGIC: [u8] = [0x46, 0x4C, 0x42, 0x45]
 pub const DISCOVERY_VERSION: u8 = 1
 pub const METADATA_MAGIC: [u8] = [0x46, 0x4C, 0x4D, 0x44]
 pub const METADATA_VERSION_V1: u8 = 1
-pub const METADATA_VERSION: u8 = 2
+pub const METADATA_VERSION_V2: u8 = 2
+pub const METADATA_VERSION: u8 = 3
 pub const BEACON_KIND: u8 = 1
 pub const BYE_KIND: u8 = 2
 pub const BEACON_INTERVAL_NS: u64 = 1_000_000_000
@@ -77,6 +78,7 @@ pub struct NodeMeta {
     pub robot_id: u64,
     pub topics: Vec<TopicMeta>,
     pub params: Vec<ParamMeta>,
+    pub services: Vec<ServiceMeta>,
 }
 
 @derive(Copy, std.Eq, std.Show)
@@ -167,6 +169,45 @@ pub fn encode_metadata(m: view NodeMeta) -> Vec<u8> fails { MetadataError } {
         out.push_bytes(pv)
         p += 1u64
     }
+    let services = m.services.view_of()
+    if services.len() > MAX_SERVICE_COUNT {
+        fail MetadataError.TooLarge
+    }
+    out.push_u16_le(services.len().to_u16())
+    let mut_service_section: u64 = 2u64
+    let svc: u64 = 0u64
+    while svc < services.len() {
+        let sm = services[svc]
+        let snb = std.bytes.of_str(sm.name)
+        let sn = snb.view_of()
+        if sn.len() == 0u64 || sn.len() > MAX_SERVICE_NAME {
+            fail MetadataError.TooLarge
+        }
+        let stb = std.bytes.of_str(sm.type_name)
+        let st = stb.view_of()
+        if st.len() == 0u64 || st.len() > MAX_SERVICE_TYPE {
+            fail MetadataError.TooLarge
+        }
+        let q: u64 = 0u64
+        while q < svc {
+            if services[q].name == sm.name {
+                fail MetadataError.Malformed
+            }
+            q += 1u64
+        }
+        let entry_len = 16u64 + sn.len() + st.len()
+        mut_service_section += entry_len
+        if mut_service_section > MAX_SERVICE_SECTION {
+            fail MetadataError.TooLarge
+        }
+        out.push_u32_le(sm.service_id)
+        out.push_u64_le(sm.schema_id)
+        out.push_u16_le(sn.len().to_u16())
+        out.push_u16_le(st.len().to_u16())
+        out.push_bytes(sn)
+        out.push_bytes(st)
+        svc += 1u64
+    }
     if out.len() > MAX_METADATA_PACKET {
         fail MetadataError.TooLarge
     }
@@ -186,7 +227,9 @@ pub fn decode_metadata(bytes: [u8]) -> NodeMeta fails { MetadataError } {
         fail MetadataError.BadMagic
     }
     let version = bytes[4]
-    if version != METADATA_VERSION_V1 && version != METADATA_VERSION {
+    if version != METADATA_VERSION_V1 && version != METADATA_VERSION_V2
+        && version != METADATA_VERSION
+    {
         fail MetadataError.BadVersion
     }
     let robot_id = std.bytes.load_u64_le(bytes, 6u64)
@@ -231,7 +274,7 @@ pub fn decode_metadata(bytes: [u8]) -> NodeMeta fails { MetadataError } {
         i += 1u64
     }
     let params = Vec.new<ParamMeta>()
-    if version == METADATA_VERSION {
+    if version == METADATA_VERSION_V2 || version == METADATA_VERSION {
         if mut_pos + 2u64 > bytes.len() {
             fail MetadataError.TooShort
         }
@@ -279,10 +322,63 @@ pub fn decode_metadata(bytes: [u8]) -> NodeMeta fails { MetadataError } {
             p += 1u64
         }
     }
+    let services = Vec.new<ServiceMeta>()
+    if version == METADATA_VERSION {
+        if mut_pos + 2u64 > bytes.len() {
+            fail MetadataError.TooShort
+        }
+        let scount = std.bytes.load_u16_le(bytes, mut_pos).to_u64()
+        mut_pos += 2u64
+        if scount > MAX_SERVICE_COUNT {
+            fail MetadataError.TooLarge
+        }
+        let mut_service_section: u64 = 2u64
+        let svc: u64 = 0u64
+        while svc < scount {
+            if mut_pos + 16u64 > bytes.len() {
+                fail MetadataError.TooShort
+            }
+            let service_id = std.bytes.load_u32_le(bytes, mut_pos)
+            let schema_id = std.bytes.load_u64_le(bytes, mut_pos + 4u64)
+            let nlen = std.bytes.load_u16_le(bytes, mut_pos + 12u64).to_u64()
+            let tlen = std.bytes.load_u16_le(bytes, mut_pos + 14u64).to_u64()
+            mut_pos += 16u64
+            if nlen == 0u64 || nlen > MAX_SERVICE_NAME || tlen == 0u64
+                || tlen > MAX_SERVICE_TYPE
+            {
+                fail MetadataError.TooLarge
+            }
+            if mut_pos + nlen + tlen > bytes.len() {
+                fail MetadataError.TooShort
+            }
+            let sname = meta_str(bytes[mut_pos..mut_pos + nlen])?
+            mut_pos += nlen
+            let stype = meta_str(bytes[mut_pos..mut_pos + tlen])?
+            mut_pos += tlen
+            mut_service_section += 16u64 + nlen + tlen
+            if mut_service_section > MAX_SERVICE_SECTION {
+                fail MetadataError.TooLarge
+            }
+            let q: u64 = 0u64
+            while q < services.len() {
+                if services[q].name == sname {
+                    fail MetadataError.Malformed
+                }
+                q += 1u64
+            }
+            services.push(ServiceMeta {
+                name: sname,
+                service_id,
+                schema_id,
+                type_name: stype,
+            })
+            svc += 1u64
+        }
+    }
     if mut_pos != bytes.len() {
         fail MetadataError.TooLarge
     }
-    NodeMeta { name, robot_id, topics, params }
+    NodeMeta { name, robot_id, topics, params, services }
 }
 
 @derive(std.Eq, std.Show)

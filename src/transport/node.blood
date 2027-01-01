@@ -541,6 +541,7 @@ pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Thre
         robot_id: n.config.robot_id,
         topics: n.entries.clone(),
         params: n.params.clone(),
+        services: Vec.new<ServiceMeta>(),
     }
     let metadata_bytes: Vec<u8> = try {
         encode_metadata(meta_probe)?

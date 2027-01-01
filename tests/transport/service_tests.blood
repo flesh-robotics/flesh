@@ -1,0 +1,124 @@
+namespace flesh
+
+test "metadata v3 carries services and enforces service limits" {
+    let services = Vec.new<ServiceMeta>()
+    services.push(ServiceMeta {
+        name: "add_two_ints",
+        service_id: 0x11223344u32,
+        schema_id: 0xABCDEF0123456789u64,
+        type_name: "demo.AddTwoInts",
+    })
+    let meta = NodeMeta {
+        name: "server",
+        robot_id: 42u64,
+        topics: Vec.new<TopicMeta>(),
+        params: Vec.new<ParamMeta>(),
+        services,
+    }
+    let bytes = encode_metadata(meta)?
+    assert bytes[4] == 3u8
+    let got = decode_metadata(bytes.view_of())?
+    assert got.services.len() == 1u64
+    let sv = got.services.view_of()
+    assert sv[0].name == "add_two_ints"
+    assert sv[0].service_id == 0x11223344u32
+    assert sv[0].schema_id == 0xABCDEF0123456789u64
+    assert sv[0].type_name == "demo.AddTwoInts"
+
+    let too_many = Vec.new<ServiceMeta>()
+    let i: u64 = 0u64
+    while i < 33u64 {
+        too_many.push(ServiceMeta {
+            name: "s${i}",
+            service_id: i.to_u32(),
+            schema_id: i,
+            type_name: "demo.S",
+        })
+        i += 1u64
+    }
+    assert (try {
+        let _ = encode_metadata(NodeMeta {
+            name: "n",
+            robot_id: 1u64,
+            topics: Vec.new<TopicMeta>(),
+            params: Vec.new<ParamMeta>(),
+            services: too_many,
+        })?
+        false
+    } catch { MetadataError.TooLarge => true, _ => false })
+
+    let long_type = Vec.new<ServiceMeta>()
+    long_type.push(ServiceMeta {
+        name: "s",
+        service_id: 1u32,
+        schema_id: 2u64,
+        type_name: "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    })
+    assert (try {
+        let _ = encode_metadata(NodeMeta {
+            name: "n",
+            robot_id: 1u64,
+            topics: Vec.new<TopicMeta>(),
+            params: Vec.new<ParamMeta>(),
+            services: long_type,
+        })?
+        false
+    } catch { MetadataError.TooLarge => true, _ => false })
+}
+
+test "service wire frames validate kind, lane and payload limits" {
+    let h = FrameHeader {
+        kind: FrameKind.Service,
+        lane: Lane.Service,
+        sender_id: 7u64,
+        topic_id: 99u32,
+        schema_id: 123u64,
+        seq: 5u64,
+        send_ts_ns: 100u64,
+        payload_len: 3u32,
+        checksum: 0u32,
+    }
+    let payload: Vec<u8> = [1u8, 2u8, 3u8]
+    let bytes = encode_frame(h, payload.view_of())?
+    let (got_h, got_body) = decode_service_frame(bytes.view_of())?
+    assert got_h.kind == FrameKind.Service && got_h.lane == Lane.Service
+    assert got_h.topic_id == 99u32 && got_h.seq == 5u64
+    assert got_body.len() == 3u64 && got_body[2] == 3u8
+    assert (try {
+        let _ = decode_frame(bytes.view_of())?
+        false
+    } catch { FrameError.BadKind => true, _ => false })
+
+    let bad_lane = FrameHeader {
+        kind: FrameKind.Service,
+        lane: Lane.Critical,
+        sender_id: 7u64,
+        topic_id: 99u32,
+        schema_id: 123u64,
+        seq: 5u64,
+        send_ts_ns: 100u64,
+        payload_len: 3u32,
+        checksum: 0u32,
+    }
+    assert (try {
+        let _ = encode_frame(bad_lane, payload.view_of())?
+        false
+    } catch { FrameError.BadClass => true, _ => false })
+
+    let big = Vec.filled<u8>(MAX_SERVICE_PAYLOAD + 1u64, 0u8)
+    let too_big = FrameHeader {
+        kind: FrameKind.Service,
+        lane: Lane.Service,
+        sender_id: 7u64,
+        topic_id: 99u32,
+        schema_id: 123u64,
+        seq: 5u64,
+        send_ts_ns: 100u64,
+        payload_len: (MAX_SERVICE_PAYLOAD + 1u64).to_u32(),
+        checksum: 0u32,
+    }
+    assert (try {
+        let _ = encode_frame(too_big, big.view_of())?
+        false
+    } catch { FrameError.TooLarge => true, _ => false })
+}

@@ -12,6 +12,7 @@ pub const MAX_BULK_PAYLOAD: u64 = 16_777_216
 pub enum FrameKind {
     Control,
     Bulk,
+    Service,
 }
 
 @derive(Copy, std.Eq, std.Show)
@@ -63,6 +64,7 @@ priv fn kind_tag(k: FrameKind) -> u8 {
     match k {
         FrameKind.Control => 1,
         FrameKind.Bulk => 2,
+        FrameKind.Service => 3,
     }
 }
 
@@ -84,6 +86,14 @@ priv fn validate_header(h: FrameHeader, payload: [u8]) -> () fails { FrameError 
                 fail FrameError.BadClass
             }
             if h.payload_len.to_u64() > MAX_BULK_PAYLOAD {
+                fail FrameError.TooLarge
+            }
+        }
+        FrameKind.Service => {
+            if h.lane != Lane.Service {
+                fail FrameError.BadClass
+            }
+            if h.payload_len.to_u64() > MAX_SERVICE_PAYLOAD {
                 fail FrameError.TooLarge
             }
         }
@@ -147,6 +157,7 @@ pub fn parse_header(bytes: [u8]) -> FrameHeader fails { FrameError } {
     let kind = match bytes[5] {
         1 => FrameKind.Control,
         2 => FrameKind.Bulk,
+        3 => FrameKind.Service,
         _ => fail FrameError.BadKind,
     }
     let lane = match Lane.from_wire_tag(bytes[6]) {
@@ -177,6 +188,14 @@ pub fn parse_header(bytes: [u8]) -> FrameHeader fails { FrameError } {
                 fail FrameError.TooLarge
             }
         }
+        FrameKind.Service => {
+            if lane != Lane.Service {
+                fail FrameError.BadClass
+            }
+            if payload_len.to_u64() > MAX_SERVICE_PAYLOAD {
+                fail FrameError.TooLarge
+            }
+        }
     }
     FrameHeader { kind, lane, sender_id, topic_id, schema_id, seq, send_ts_ns, payload_len, checksum }
 }
@@ -193,6 +212,21 @@ pub fn verify_payload(h: FrameHeader, payload: [u8]) -> bool {
 pub fn decode_frame(bytes: [u8]) -> (FrameHeader, Vec<u8>) fails { FrameError } {
     let h = parse_header(bytes)?
     if h.kind != FrameKind.Control {
+        fail FrameError.BadKind
+    }
+    if bytes.len() != HEADER_BYTES + h.payload_len.to_u64() {
+        fail FrameError.LengthMismatch
+    }
+    let body = bytes[HEADER_BYTES..].to_vec()
+    if !verify_payload(h, body.view_of()) {
+        fail FrameError.ChecksumMismatch
+    }
+    (h, body)
+}
+
+pub fn decode_service_frame(bytes: [u8]) -> (FrameHeader, Vec<u8>) fails { FrameError } {
+    let h = parse_header(bytes)?
+    if h.kind != FrameKind.Service {
         fail FrameError.BadKind
     }
     if bytes.len() != HEADER_BYTES + h.payload_len.to_u64() {

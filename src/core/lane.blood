@@ -6,6 +6,7 @@ pub enum Lane {
     Critical,
     BestEffort,
     Bulk,
+    Service,
 }
 
 pub fn Lane.wire_tag(l: Lane) -> u8 {
@@ -13,6 +14,7 @@ pub fn Lane.wire_tag(l: Lane) -> u8 {
         Lane.Critical => 1,
         Lane.BestEffort => 2,
         Lane.Bulk => 3,
+        Lane.Service => 4,
     }
 }
 
@@ -21,6 +23,7 @@ pub fn Lane.from_wire_tag(tag: u8) -> Option<Lane> {
         1 => .Some(Lane.Critical),
         2 => .Some(Lane.BestEffort),
         3 => .Some(Lane.Bulk),
+        4 => .Some(Lane.Service),
         _ => .None,
     }
 }
@@ -30,5 +33,6 @@ pub fn Lane.control(l: Lane) -> bool {
         Lane.Critical => true,
         Lane.BestEffort => true,
         Lane.Bulk => false,
+        Lane.Service => false,
     }
 }
