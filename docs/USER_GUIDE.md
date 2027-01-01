@@ -611,8 +611,10 @@ names, topic names, active node names/ids for `node info`/`param`, active
 parameter names for `param get/set`, active service names for
 `service type/info/call`, local `Package.Service` names for the second
 `service call` argument (active metadata from the live discovery cache), and
-partial JSON request fields/booleans for `topic pub` and `service call`
-using the local `.pulse`/`.srv` definitions (including nested message fields
-and arrays of messages). JSON completion fits tool-style aliases; quote JSON
-arguments with single quotes in bash, e.g. `'{"a": 2}'`.
+a full editable JSON request template for `topic pub` and `service call`
+when tabbing right after the message/type (for example
+`'{"a": 0, "b": 0}'`), plus partial JSON field/boolean completion using the
+local `.pulse`/`.srv` definitions (including nested message fields and arrays
+of messages). JSON completion keeps arguments inside single quotes in bash,
+e.g. `'{"a": 2}'`.
 
