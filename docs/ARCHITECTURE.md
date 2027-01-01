@@ -21,9 +21,10 @@ checkout is loaded per terminal as an underlay with `flesh workspace add`.
 ```text
 src/
   core/
-    lane.blood           Critical, BestEffort, Bulk lanes
+    lane.blood           Critical, BestEffort, Bulk, Service lanes
     schema.blood         deterministic FNV-1a schema/topic ids
     message.blood        flesh.Message trait
+    service.blood        Service trait, ServiceHandler trait, errors and limits
     topic.blood          topic-name validation
     tensor.blood         Tensor buffers, dtypes and shapes
     tensor_pack.blood    tensor metadata/bytes encoding helpers
@@ -36,11 +37,12 @@ src/
     periodic.blood       PeriodicClock
     stats.blood          atomic topic counters and snapshots
   transport/
-    node.blood           Node, NodeConfig, Publisher/Subscriber, startup, params
+    node.blood           Node, NodeConfig, Publisher/Subscriber, services, startup, params
     params.blood         typed parameter metadata, coercion and limits
+    service.blood        service directory, client calls and server worker loop
     control.blood        UDP control receive loop and routing
     bulk.blood           TCP tensor listener/writer and shared-memory slots
-    discovery.blood      UDP beacons and node/topic/parameter metadata packets
+    discovery.blood      UDP beacons and node/topic/parameter/service metadata packets
     shm.blood            same-host FFI shared-memory mapping helpers
     shm_ffi.c            tiny Linux shim for mmap/memcpy/atomics/setsockopt
 ```
@@ -50,8 +52,11 @@ src/
 Every frame has a 52-byte `FLSH` header with kind, lane, sender id, topic id,
 schema id, sequence, timestamp, payload length and CRC32. Control frames
 (`Critical`, `BestEffort`) travel over UDP and are bounded to 1024 payload
-bytes. Tensor frames (`Bulk`) travel over TCP or, for same-host peers, through
-`/dev/shm` slots, and are bounded to 16 MiB per frame.
+bytes. Service request/reply frames (`Service` kind/lane) reuse the UDP
+control port with a 60,000-byte payload cap, a leading request/response tag
+byte, 100 ms client retries and a 32-entry per-service dedup cache. Tensor
+frames (`Bulk`) travel over TCP or, for same-host peers, through `/dev/shm`
+slots, and are bounded to 16 MiB per frame.
 
 The control plane is latest-wins at each subscriber: a `Latest` slot holds only
 the newest datagram, and unread older values are counted as superseded. Bulk
@@ -71,6 +76,10 @@ rather than blocking critical publishers or subscribers.
   one TCP connection per peer, falls back to shared memory for same-host peers,
   and writes with a progress-based idle timeout so a stalled peer only loses
   its topic's frame.
+- Each advertised service gets one worker thread and bounded queue; the
+  control receive thread routes validated service requests to it, and the
+  worker suppresses response sends once shutdown starts. `stop`/`release`
+  wait for in-flight handlers before joining workers.
 - Discovery, when enabled, runs in its own thread and can send `BYE` on stop.
 
 Critical transport operations avoid allocation and network calls on the
@@ -84,21 +93,26 @@ original 18-byte `FLBE` beacon plus a separate `FLMD` metadata packet describing
 the node name and declared topics (name, lane, schema id, published/subscribed
 roles). Metadata version 2 appends the node's declared typed parameters:
 name, type tag (`bool`, `u64`, `i64`, `f64`, `str`) and canonical value.
-Version 2 decoders also accept version 1 packets (empty parameter list);
-version 1 decoders reject version 2 metadata while still seeing beacons, so no
-dual emission is done. Metadata is bounded to 8192 bytes (at most 32
-parameters, 64-byte names, 256-byte values and a 4096-byte parameter section);
-oversized metadata fails `Node.start` instead of truncating. Peers expire after
-3 seconds without beacons; `BYE` removes them immediately. Static peers from
-`FLESH_PEERS` remain valid without discovery, which also supports networks
-where multicast is blocked.
+Metadata version 3 appends advertised services (service id, combined schema
+id, service name and type name); v3 decoders accept v1/v2/v3 while v2 decoders
+reject v3 without dual emission. Metadata is bounded to 8192 bytes (at most 32
+parameters, 64-byte names, 256-byte values, a 4096-byte parameter section, 32
+services, 64-byte service names, 128-byte type names and a 4096-byte service
+section); oversized metadata fails `Node.start` instead of truncating. Peers
+expire after 3 seconds without beacons; `BYE` removes them immediately,
+including service directory entries. Static peers from `FLESH_PEERS` remain
+valid without discovery for topics, which also supports networks where
+multicast is blocked; service selection requires discovery metadata.
 
 Node parameters are declared through typed getters before `Node.start`,
 overridden at startup by `FLESH_PARAMS` JSON (set by `flesh run --param` or a
 YAML launch file), and recorded by the node for metadata announcements.
 
 The `flesh` CLI consumes this live metadata for `node list/info`, `topic
-list/info`, `param get/list/dump`, and active completion candidates.
+list/info`, `param get/list/dump`, `service list/type/info/call`, and active
+completion candidates. Generated `.srv` code comes from `pulsec`; the core
+implements the `Service`/`ServiceHandler` traits, typed clients and service
+transport.
 
 ## Workspace builds
 

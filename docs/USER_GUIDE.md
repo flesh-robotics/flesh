@@ -11,6 +11,7 @@ Working examples:
 - `flesh-examples` repo: `examples/minimal_node/` — `messages/DriveCmd.pulse`,
   generated `build/generated/drive_cmd.blood`, and a short publisher node.
 - `examples/talker_listener/` — publisher + subscriber pair.
+- `examples/add_two_ints/` — `.srv` definition, service server and client.
 - `examples/two_robot/` — discovery, custom message and a tensor topic.
 
 ## 1. Package setup
@@ -109,6 +110,28 @@ impl flesh.Message for DriveCmd {
 - Endpoints that use a generated message do not pass a schema id:
   `node.advertise<DriveCmd>("cmd", flesh.Lane.Critical)` looks it up through
   `flesh.Message`.
+
+### Services in `.srv`
+
+Services live in `services/<Name>.srv` and use the same field syntax as
+`.pulse`, with one `---` separator between the request and response sections:
+
+```
+# services/AddTwoInts.srv
+int64 a
+int64 b
+---
+int64 sum
+```
+
+Both sections may be empty. `flesh build`/`check`/`test`/`run`/`launch`
+compile `services/` alongside `messages/` into `build/generated/`: the file
+stem must be a capitalized Blood identifier, and `pkg.AddTwoInts` generates
+`AddTwoIntsRequest` and `AddTwoIntsResponse` types that derive `bind.Pack`
+and implement `flesh.Message`; the request type also implements
+`flesh.Service` with the service type name, combined service schema id and
+response schema id. A `.srv` name colliding with generated `.pulse` names is
+rejected by generation.
 
 ## 3. Create a node without addresses or ports
 
@@ -222,6 +245,73 @@ flesh param dump talker
 names, types and values. Use the node id if two active nodes share a name.
 Parameters are startup-only in this version (read-only live inspection).
 
+### Services
+
+Callbacks cannot cross Blood's OS-thread boundary, so service handlers are
+static types implementing `flesh.ServiceHandler<Request, Response>` (usually
+a zero-field struct) rather than stored closures:
+
+```blood
+priv struct AddHandler {}
+
+impl flesh.ServiceHandler<add_two_ints.AddTwoIntsRequest, add_two_ints.AddTwoIntsResponse> for AddHandler {
+    fn handle(move req: add_two_ints.AddTwoIntsRequest) -> add_two_ints.AddTwoIntsResponse {
+        add_two_ints.AddTwoIntsResponse { sum: req.a + req.b }
+    }
+}
+
+let node = flesh.Node.open("add_two_ints_server")?
+node.advertise_service<add_two_ints.AddTwoIntsRequest, add_two_ints.AddTwoIntsResponse, AddHandler>("add_two_ints")?
+let run = node.start()?
+defer run.stop()
+```
+
+On the client side:
+
+```blood
+let node = flesh.Node.open("add_two_ints_client")?
+let client = node.create_service_client<AddTwoIntsRequest, AddTwoIntsResponse>("add_two_ints")?
+defer client.release()
+let run = node.start()?
+defer run.stop()
+
+if client.wait_for_service(5000u64) {
+    let response = client.call(AddTwoIntsRequest { a: 2, b: 3 }, 2000u64)?
+    let sum = response.sum
+}
+```
+
+- `advertise_service` registers a typed service owned by the node; each
+  service gets its own worker thread and bounded queue. Duplicate names fail
+  `ServiceError.DuplicateService`; limits are 32 services per node, 64-byte
+  service names, 128-byte type names and a 4096-byte metadata service
+  section. Handlers are pure (no `needs`/`fails`) and execute one at a time
+  per service; different services run independently.
+- `create_service_client` checks the request/response service schemas and
+  returns a client sharing the node's live service directory. `Node`'s own
+  advertised services are inserted as a local self entry at
+  `127.0.0.1:<control_port>`, so same-node calls work with discovery disabled.
+- `wait_for_service(timeout_ms)` polls for a server advertising the same
+  service name and combined schema id. `call(request, timeout_ms)` spends one
+  total deadline on server discovery, request send/retry and response wait.
+  Only matching-schema servers are candidates (lowest robot id wins); a call
+  pins to the first selected server and retries there every 100 ms without
+  failover. Errors include `NoServer`, `SchemaMismatch { local, remote }`
+  (only mismatched servers present), `Timeout` (no response), `TooLarge`,
+  `Malformed`, `SendFailed`, `InvalidName` and `DuplicateService`.
+- `call_async(request, timeout_ms)` returns a `ServiceCall<Response>` with
+  `wait()` and `release()` handles for non-blocking use. `client.release()`
+  and `run.stop()` do not cancel outstanding async calls; each call owns its
+  socket/deadline independently. `stop()`/`release()` stop accepting new
+  service requests, drop queued requests, and wait for an in-flight handler
+  to return.
+- Service frames travel on the existing UDP control port (no new port) using
+  the `Service` frame kind/lane; payloads are capped at 60,000 bytes including
+  the request/response tag byte. Server dedup keeps the last 32 completed
+  request responses per service keyed by client id, source address and request
+  id, resending the cached response on retransmits without rerunning the
+  handler.
+
 ## 4. Wiring robots in deployment
 
 - Give each robot a distinct node name (ports and ids derive from it), or
@@ -231,7 +321,10 @@ Parameters are startup-only in this version (read-only live inspection).
   BYE on stop). If multicast is blocked, set `FLESH_DISCOVERY_PORT=0` and
   list static peers in `FLESH_PEERS` (`host:control:bulk;...`).
 - Both sides must use the same message definition (same generated schema id),
-  topic name and lane.
+  topic name and lane. Services likewise require matching combined service
+  schema ids; discovery metadata v3 advertises services so remote calls can
+  select a matching server, while static peers without discovery do not
+  populate the service directory.
 
 ## 5. Advanced / low-level API
 
@@ -406,6 +499,10 @@ flesh topic info <topic> [--timeout-ms N]
 flesh param get <name|id> <param-name> [--timeout-ms N]
 flesh param list <name|id> [--timeout-ms N]
 flesh param dump <name|id> [--timeout-ms N]
+flesh service list [--timeout-ms N]
+flesh service type <service> [--timeout-ms N]
+flesh service info <service> [--timeout-ms N]
+flesh service call <service> <Package.Service> <json> [--timeout-ms N]
 
 # topic pub: <topic> <Message> <JSON fields> [flags]
 flesh topic pub chatter HelloMsg '{"seq": 1, "data": "hi"}' --count 1
@@ -439,6 +536,20 @@ flesh topic hz chatter --count 5
   per received message.
 - `flesh topic pub`, `echo` and `hz` use the Flesh control-plane wire format;
   `pub` supports control messages (Pulse JSON), not bulk tensor topics.
+- `flesh service list` groups active servers by `(service, type, schema)` and
+  prints SERVICE, TYPE, SCHEMA and SERVERS columns; empty output prints
+  `No active services found`. `service type` prints the single active
+  `Package.Service` name (exiting 1 with variants listed if multiple type
+  names are active; same type with differing schema ids still prints the
+  type). `service info` shows the service id and one section per distinct
+  `(type, schema)` group with active server name/id, host and control port.
+- `flesh service call` looks up the local `.srv` definition in the
+  current/active workspaces, encodes the JSON request with the same rules as
+  `topic pub`, discovers a matching server within the total `--timeout-ms`
+  budget, retries until a response arrives, and prints one `field: value`
+  line per response field (nothing for an empty response). Missing
+  definitions, no server, schema mismatch, timeout or decode failures exit 1;
+  usage errors exit 2.
 
 ## 9. Shell completion
 
@@ -461,8 +572,10 @@ flesh completion fish > ~/.config/fish/completions/flesh.fish
 
 Completion is dynamic: it completes
 commands and subcommands (`list`, `pub`, `echo`, `hz`, `info`, `launch`,
-`param`, ...), run packages/nodes, launch packages/files and build flags,
-flagged option values (`--lane critical|best-effort`), Pulse/message names,
-topic names, active node names/ids for `node info`/`param`, and active
-parameter names for `param get` (from the live discovery cache).
+`param`, `service`, ...), run packages/nodes, launch packages/files and build
+flags, flagged option values (`--lane critical|best-effort`), Pulse/message
+names, topic names, active node names/ids for `node info`/`param`, active
+parameter names for `param get`, active service names for
+`service type/info/call`, and local `Package.Service` names for the second
+`service call` argument (active metadata from the live discovery cache).
 

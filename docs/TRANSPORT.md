@@ -34,24 +34,62 @@ CPU, with 47/47 tests passing.
 
 Discovery keeps its original 18-byte beacon datagram (`FLBE`, version 1)
 with kind, robot id, control port and bulk port. Each node also sends a
-separate metadata datagram (`FLMD`, version 2) on the same discovery port and
+separate metadata datagram (`FLMD`, version 3) on the same discovery port and
 interval, multicast and unicast to learned beacon sources. It carries the
 node name, robot id, a list of declared topics (flags for published and/or
-subscribed, lane tag, topic id, schema id and topic name), and declared node
-parameters (name, type tag and canonical value). Parameter entries are
-bounded: at most 32 parameters per node, 64-byte names, 256-byte values, a
-4096-byte parameter section and an 8192-byte total metadata packet; the getters
-and `Node.start` fail rather than truncating or splitting metadata. All
-discovery receive buffers are 8192 bytes.
+subscribed, lane tag, topic id, schema id and topic name), declared node
+parameters (name, type tag and canonical value), and advertised services
+(service id, combined schema id, service name and type name). Parameter
+entries are bounded: at most 32 parameters per node, 64-byte names, 256-byte
+values, a 4096-byte parameter section; service entries are bounded to 32
+services, 64-byte names, 128-byte type names and a 4096-byte service section;
+the total metadata packet is at most 8192 bytes. Getters and `Node.start`
+fail rather than truncating or splitting metadata. All discovery receive
+buffers are 8192 bytes.
 
-Version 2 decoders accept version 1 metadata packets with an empty parameter
-list. Version 1 decoders reject version 2 metadata as a bad version while the
-legacy beacon layout remains unchanged, so they still see peers; there is no
-dual emission. Malformed or unknown metadata is ignored. `BYE` beacons still
-remove a stopped node immediately. The `flesh` CLI consumes this live
-metadata for `node list/info`, `topic list/info`, `param get/list/dump` and
-active completion candidates, including bulk/tensor topics, parameters and
+Version 3 decoders accept version 1 metadata packets (empty parameters and
+services) and version 2 packets (empty services). Version 2 decoders accept
+v1/v2 but reject v3 metadata as a bad version while the legacy beacon layout
+remains unchanged, so they still see peers; there is no dual emission.
+Malformed or unknown metadata is ignored. `BYE` beacons and expiry still
+remove a stopped node immediately, including its service directory entries.
+The `flesh` CLI consumes this live metadata for `node list/info`, `topic
+list/info`, `param get/list/dump`, `service list/type/info/call` and active
+completion candidates, including bulk/tensor topics, services, parameters and
 nodes with custom `FLESH_ROBOT_ID` values.
+
+## Services transport
+
+Services reuse the node's UDP control port and the existing 52-byte `FLSH`
+frame (kind `Service` tag 3, lane `Service` tag 4, payload up to 60,000 bytes
+including a leading wrapper byte `1 = request` or `2 = response`, CRC32 via
+the common frame codec). `FrameHeader` fields carry sender robot id, service
+id (same hash as topic ids), combined service schema id, client request id
+(non-zero per call, reused on retries) and wall send time.
+
+- Each advertised service owns one worker thread and a bounded request queue.
+  The control receive thread validates and routes incoming request frames to
+  the matching service/schema route; unknown service/schema frames are
+  ignored. Workers decode the request, invoke the static handler, encode the
+  response and send it from the node's control socket to the request source
+  address/port. Queue overflow drops requests; the client retransmits.
+- Client calls bind an ephemeral UDP socket, wait for a matching-schema server
+  in the shared service directory (lowest robot id wins, mismatched servers
+  ignored while a match may appear), pin to the first selected server, send
+  every 100 ms until a valid response or closure of the total deadline, and
+  verify sender id, endpoint address, service id, schema id and request id.
+  If only mismatched servers are seen by the deadline the call fails
+  `SchemaMismatch`; no server at all fails `NoServer`; a sent request with no
+  response fails `Timeout`. Requests and responses larger than the payload
+  cap fail `TooLarge`/are not sent.
+- Each service worker keeps a 32-entry FIFO dedup cache keyed by
+  `(client robot id, source address, request id)`. Retransmits of a completed
+  request resend the cached response without rerunning the handler. Response
+  send is skipped once service shutdown starts; `RunningNode.stop` and
+  `Node.release` stop accepting new requests, drop queued work and join the
+  in-flight handler. Async `ServiceCall` handles own their deadline/socket and
+  are not cancelled by client or node release; callers consume them with
+  `wait()` or `release()`.
 
 ## Same-host shared memory (FFI, implemented)
 

@@ -1,6 +1,6 @@
 # Flesh services — design
 
-Status: proposed for approval
+Status: implemented
 Date: 2027-01-01
 Repositories: `flesh`, `flesh-tools`, `flesh-examples`
 
