@@ -2,10 +2,8 @@
 Package {
     name: "flesh"
     // The package root is the repo root so tests live in tests/ beside src/.
-    // Workspace members under examples/ and bench/ have their own package.blood
-    // and are separate packages.
     src: "."
-    caps: [.Clock, .Fs, .Net, .Scheduler]
+    caps: [.Clock, .Env, .Fs, .Net, .Scheduler]
     ffi: Ffi {
         symbols: ["flesh_shm_*"]
         common: Link { c_sources: ["src/transport/shm_ffi.c"] }
