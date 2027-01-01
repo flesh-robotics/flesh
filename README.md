@@ -24,7 +24,7 @@ Flesh is standalone: robot programs are written in Blood against Flesh's
 ## Core layout
 
 ```text
-package.blood      core package `flesh` (caps: Clock, Fs, Net, Scheduler)
+package.blood      core package `flesh` (caps: Clock, Env, Fs, Net, Scheduler)
 src/
   core/            version, lanes, schema/topic ids, Tensor, packed messages
   wire/            52-byte FLSH header, CRC32, control/bulk frame codec
@@ -56,6 +56,8 @@ From this repository:
 blood check
 blood test
 ```
+
+CI runs both with Blood 0.0.28 on Linux (`.github/workflows/ci.yml`).
 
 `flesh` CLI workflows (`flesh build`, `flesh run`, `flesh topic ...`) come
 from the separate `flesh-tools` repository; examples live in

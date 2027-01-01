@@ -19,7 +19,12 @@ Working examples:
 Package {
     name: "minimal_node"
     src: "."
-    deps: [Dep { name: "flesh", caps: [.Clock, .Fs, .Net, .Scheduler], allow_ffi: true }]
+    deps: [Dep {
+        name: "flesh"
+        source: .Path { path: "../../vendor/flesh" }
+        caps: [.Clock, .Env, .Fs, .Net, .Scheduler]
+        allow_ffi: true
+    }]
 }
 ```
 
@@ -27,8 +32,12 @@ Package {
   `build/generated/` directory (Blood scans the package root; generated files
   stay out of `src/`). The package name is also the default namespace used by
   the build wrapper for `.pulse` messages.
-- `caps` cover what `flesh` declares; `allow_ffi: true` lets a program provide
-  `flesh.FleshShm` (used by the same-host shared-memory tensor path).
+- `source` names the core package: use a `.Path` workspace dependency for a
+  checked-out/submodule core (as in `flesh-examples`, which pins `vendor/flesh`),
+  or a `.Git { url: ... }` dependency when fetching it from a remote.
+- `caps` cover what `flesh` declares (`.Clock`, `.Env`, `.Fs`, `.Net`,
+  `.Scheduler`); `allow_ffi: true` lets a program provide `flesh.FleshShm`
+  (used by the same-host shared-memory tensor path).
 - Programs that start a node wrap the startup and run loop in
   `provide { flesh.FleshShm } { ... }`, and list
   `std.sys.Env, std.sys.Net, std.sys.Threads, std.sys.Clock, std.sys.Poll, std.sys.Fs`
@@ -175,9 +184,10 @@ match sub.take() {                                                // non-blockin
 
 - Give each robot a distinct node name (ports and ids derive from it), or
   set `FLESH_ROBOT_ID`, `FLESH_CONTROL_PORT` and `FLESH_BULK_PORT` explicitly.
-- Discovery is on by default on UDP 7401 (multicast beacons, 1 s interval,
-  3 s expiry, BYE on stop). If multicast is blocked, set `FLESH_DISCOVERY_PORT=0`
-  and list static peers in `FLESH_PEERS` (`host:control:bulk;...`).
+- Discovery is on by default on UDP 7401 (multicast beacons + metadata
+  announcing the node name and declared topics, 1 s interval, 3 s expiry,
+  BYE on stop). If multicast is blocked, set `FLESH_DISCOVERY_PORT=0` and
+  list static peers in `FLESH_PEERS` (`host:control:bulk;...`).
 - Both sides must use the same message definition (same generated schema id),
   topic name and lane.
 
@@ -187,7 +197,8 @@ The original explicit API remains available when a program needs full
 control: `flesh.Node.new(flesh.NodeConfig { robot_id, control_port,
 bulk_port, discovery_port, peers })`, `node.advertise_with_schema<M>(name,
 lane, schema_id)` / `subscribe_with_schema` (use these when a message does
-not implement `flesh.Message`), and tensor endpoints as above. The examples
+not implement `flesh.Message`), and tensor endpoints as above.
+
 The `flesh-examples` repo contains `minimal_node`, `talker_listener`, and
 `two_robot` using `.pulse` messages and `Node.open`; its benchmark workload
 keeps the explicit `NodeConfig`/`advertise_with_schema` form because it pins
@@ -213,6 +224,7 @@ fallback.
 ## 7. Inspect packages, Pulses and topics
 
 ```sh
+flesh --version
 flesh list [DIR]                       # Flesh packages under DIR (default .)
 flesh pulse list [DIR]                 # package.Message, schema id, path
 flesh pulse show <Message> [DIR]       # Package.Message or unique Message
@@ -232,15 +244,18 @@ flesh topic echo chatter --once
 flesh topic hz chatter --count 5
 ```
 
-- `flesh node list` and `node info` read discovery beacons; default node ids
-  derived from `Node.open("name")` are shown with their source names. Nodes
-  with custom `FLESH_ROBOT_ID` values appear by id (use the id with
-  `node info`).
-- `flesh topic list` lists only active topics observed over the timeout
-  window (default 1300 ms): control messages received after sending a Flesh
-  discovery beacon, plus topics from packages with active nodes. `topic info`
-  shows topic id, message/schema, lane, packages, observed publishers,
-  active subscribers and frame count.
+- `flesh node list` and `node info` read live discovery beacons and metadata:
+  each node announces its name and declared topics (name, lane, schema id,
+  published/subscribed role), so names, custom `FLESH_ROBOT_ID` values and
+  topic roles are shown from the running node rather than source scanning.
+  `node info` lists the node's published and subscribed topics, including
+  tensor topics.
+- `flesh topic list` lists only live active topics over the timeout window
+  (default 1300 ms): topics announced by active nodes plus control messages
+  observed on the discovery window. Bulk/tensor topics advertised by active
+  nodes are included. `topic info` shows topic id, message/schema, lane,
+  packages, active publishers/subscribers (by node name and id) and frame
+  count.
 - `flesh topic pub` flags: `--rate HZ` (default 1), `--count N` (default 1;
   `0` runs until interrupted), `--lane critical|best-effort` (otherwise
   inferred from source `advertise`/`subscribe` calls), `--peer HOST:PORT`
@@ -255,14 +270,24 @@ flesh topic hz chatter --count 5
 
 ## 8. Shell completion
 
-`flesh completion <bash|zsh|fish>` prints a completion script. For bash:
+`flesh completion <bash|zsh|fish>` prints a completion script:
 
 ```sh
+# bash
+mkdir -p ~/.local/share/bash-completion/completions
 flesh completion bash > ~/.local/share/bash-completion/completions/flesh
+source ~/.local/share/bash-completion/completions/flesh
+
+# zsh (with ~/.zfunc on fpath before compinit)
+mkdir -p ~/.zfunc
+flesh completion zsh > ~/.zfunc/_flesh
+
+# fish
+mkdir -p ~/.config/fish/completions
+flesh completion fish > ~/.config/fish/completions/flesh.fish
 ```
 
-For zsh/fish use `~/.zfunc/_flesh` (with `~/.zfunc` on `fpath`) and
-`~/.config/fish/completions/flesh.fish`. Completion is dynamic: it completes
+Completion is dynamic: it completes
 commands and subcommands (`list`, `pub`, `echo`, `hz`, `info`, ...), run
 packages/nodes, flagged option values (`--lane critical|best-effort`),
 Pulse/message names, topic names, and active node names/ids for `node info`

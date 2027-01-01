@@ -28,6 +28,21 @@ These changes cut the Flesh acceptance medians from 3-5 critical misses,
 (20/30 trials clean), 1.14 ms jitter, 16.2 ms tensor p99 and 110 ms sender
 CPU, with 47/47 tests passing.
 
+## Discovery metadata
+
+Discovery keeps its original 18-byte beacon datagram (`FLBE`, version 1)
+with kind, robot id, control port and bulk port. Each node also sends a
+separate metadata datagram (`FLMD`, version 1) on the same discovery port and
+interval, multicast and unicast to learned beacon sources. It carries the
+node name, robot id and a list of declared topics: flags (published and/or
+subscribed), lane tag, topic id, schema id and topic name. Malformed or
+unknown metadata is ignored. The legacy beacon layout is unchanged, so
+existing beacon parsers and the 18-byte compatibility tests keep working;
+`BYE` beacons still remove a stopped node immediately. The `flesh` CLI
+consumes this live metadata for `node list/info`, `topic list/info` and active
+completion candidates, including bulk/tensor topics and nodes with custom
+`FLESH_ROBOT_ID` values.
+
 ## Same-host shared memory (FFI, implemented)
 
 The same-host bulk fast path is implemented with a tiny C shim

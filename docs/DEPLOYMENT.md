@@ -41,8 +41,8 @@ workers.
 | --- | --- | ---: | ---: | ---: |
 | `two_robot` demo | robot-a | 17460 | 17463 | 7401 (optional) |
 | `two_robot` demo | robot-b | 17461 | 17462 | 7401 (optional) |
-| `talker_listener` example | talker | 17464 | 17466 | - |
-| `talker_listener` example | listener | 17465 | 17467 | - |
+| `talker_listener` example | talker | 17464 | 17466 | 7401 (optional) |
+| `talker_listener` example | listener | 17465 | 17467 | 7401 (optional) |
 | `bench_flesh` | sender (robot 1) | 17500 | 17503 | - |
 | `bench_flesh` | receiver (robot 2) | 17501 | 17502 | - |
 
@@ -97,9 +97,10 @@ both machines; see the `flesh-examples` `bench/acceptance/README.md`.
 
 - Discovery is enabled per node with a non-zero `discovery_port` (for
   example `--discovery-port 7401`); `--discovery-port 0` disables it.
-- Beacons are broadcast every second; a discovered peer expires after 3
-  seconds of silence (`PEER_EXPIRY_NS`). Stopping a node sends a `BYE`
-  beacon so peers remove it immediately instead of waiting for expiry.
+- Beacons and node metadata (name and declared topics) are sent every second;
+  a discovered peer expires after 3 seconds of silence (`PEER_EXPIRY_NS`).
+  Stopping a node sends a `BYE` beacon so peers remove it immediately instead
+  of waiting for expiry.
 - Some WiFi access points and switched networks drop multicast
   (`239.255.77.77`). If discovery does not find the peer, pass the other
   robot's host explicitly with `--peer <IP>`. Static peers never expire and
