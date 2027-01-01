@@ -199,6 +199,7 @@ pub struct ServiceWorkerArgs {
     pub chan: std.sync.Channel<ServiceRawRequest>,
     pub fd_raw: i32,
     pub stop: Shared<std.sync.Atomic<u32>>,
+    pub activity: Shared<std.sync.Mutex<ServiceActivityTable>>,
 }
 
 priv fn service_stop_requested(stop: Shared<std.sync.Atomic<u32>>) -> bool {
@@ -271,6 +272,7 @@ pub fn service_worker_loop<
         chan,
         fd_raw,
         stop,
+        activity,
     } = move args
     let cache = Vec.new<ServiceCacheEntry>()
     let running = true
@@ -291,6 +293,16 @@ pub fn service_worker_loop<
                                 && cache[ci].addr == req.addr
                             {
                                 if !service_stop_requested(stop) {
+                                    let _ = activity.with_mutex(|mut t: ServiceActivityTable| -> bool {
+                                        ServiceActivityTable.record(
+                                            mut t,
+                                            service_id,
+                                            schema_id,
+                                            req.client_id,
+                                            true,
+                                        )
+                                        true
+                                    })
                                     service_send_response(
                                         fd_raw,
                                         self_id,
@@ -316,6 +328,16 @@ pub fn service_worker_loop<
                             match decoded {
                                 .Some(request) => {
                                     let response = ServiceHandler.handle<H>(move request)
+                                    let _ = activity.with_mutex(|mut t: ServiceActivityTable| -> bool {
+                                        ServiceActivityTable.record(
+                                            mut t,
+                                            service_id,
+                                            schema_id,
+                                            req.client_id,
+                                            false,
+                                        )
+                                        true
+                                    })
                                     let packed = encode_packed(move response)
                                     if packed.len() + 1u64 <= MAX_SERVICE_PAYLOAD
                                         && !service_stop_requested(stop)
@@ -356,6 +378,7 @@ pub fn service_worker_loop<
     }
     std.sync.Channel.release(move chan)
     Shared.release_atomic(move stop)
+    Shared.release_mutex(move activity)
 }
 
 pub enum ServiceCallResult<Resp: std.Storable + std.Portable> {

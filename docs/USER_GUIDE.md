@@ -340,9 +340,10 @@ if client.wait_for_service(5000u64) {
   list static peers in `FLESH_PEERS` (`host:control:bulk;...`).
 - Both sides must use the same message definition (same generated schema id),
   topic name and lane. Services likewise require matching combined service
-  schema ids; discovery metadata v3 advertises services so remote calls can
-  select a matching server, while static peers without discovery do not
-  populate the service directory.
+  schema ids; discovery metadata v4 advertises services, active clients and
+  server call counters so remote calls can select a matching server and
+  inspection can show client/activity visibility, while static peers without
+  discovery do not populate the service directory.
 
 ## 5. Advanced / low-level API
 
@@ -569,7 +570,8 @@ flesh topic hz chatter --count 5
   critical|best-effort` (otherwise inferred from source `advertise`/`subscribe`
   calls), `--peer HOST:PORT` (repeatable; also reads `FLESH_PEERS`),
   `--discovery-ms N` (default 1300). Every publish prints a simple trace line
-  `pub <topic> seq=<n> peers=<count> bytes=<payload>`.
+  `pub <topic> seq=<n> peers=<count> bytes=<payload>`; `--quiet`/`-q`
+  suppresses those per-publish trace lines while keeping the final summary.
 - `flesh topic echo` flags: `--once`/`--count N` (default endless),
   `--timeout-ms N`. The decoder matches each frame schema id to a message in
   the workspace.
@@ -577,13 +579,17 @@ flesh topic hz chatter --count 5
   per received message.
 - `flesh topic pub`, `echo` and `hz` use the Flesh control-plane wire format;
   `pub` supports control messages (message JSON), not bulk tensor topics.
-- `flesh service list` groups active servers by `(service, type, schema)` and
-  prints SERVICE, TYPE, SCHEMA and SERVERS columns; empty output prints
-  `No active services found`. `service type` prints the single active
-  `Package.Service` name (exiting 1 with variants listed if multiple type
-  names are active; same type with differing schema ids still prints the
-  type). `service info` shows the service id and one section per distinct
-  `(type, schema)` group with active server name/id, host and control port.
+- `flesh service list` groups active service participants by `(service, type,
+  schema)` and prints SERVICE, TYPE, SCHEMA, SERVERS, CLIENTS and CALLS
+  columns; empty output prints `No active services found`. Client-only
+  services appear with zero servers. `service type` prints the single active
+  `Package.Service` name for servers (exiting 1 with variants listed if
+  multiple type names are active; same type with differing schema ids still
+  prints the type). `service info` shows the service id and one section per
+  distinct `(type, schema)` group with active servers (name/id, host, control
+  port, call/retry counts and last caller) and active clients (node name/id,
+  host and control port). Calls are counted when a handler runs; retries are
+  deduplicated retransmits that replayed a cached response.
 - `flesh service call` looks up the local `.srv` definition in the
   current/active workspaces, encodes the JSON request with the same rules as
   `topic pub`, discovers a matching server within the total `--timeout-ms`
@@ -593,7 +599,7 @@ flesh topic hz chatter --count 5
   usage errors exit 2.
 - Nodes with declared parameters advertise the built-in
   `flesh/set_parameter` (`flesh.SetParameter`) service in discovery metadata
-  v3; `flesh param set` targets that node-specific service and prints
+  v4; `flesh param set` targets that node-specific service and prints
   `<name> = <canonical value>`.
 
 ## 9. Shell completion
@@ -631,6 +637,8 @@ a full editable JSON request template for `topic pub` and `service call`
 when tabbing right after the message/type (for example
 `'{"a": 0, "b": 0}'`), plus partial JSON field/boolean completion using the
 local `.msg`/`.srv` definitions (including nested message fields and arrays
-of messages). JSON completion keeps arguments inside single quotes in bash,
-e.g. `'{"a": 2}'`.
+of messages). Empty JSON value slots offer scalar placeholders (`0`, `""`,
+`true`/`false`) and container starts (`{`, `[`), so nested objects and arrays
+can be completed step by step. JSON completion keeps arguments inside single
+quotes in bash, e.g. `'{"a": 2}'`.
 

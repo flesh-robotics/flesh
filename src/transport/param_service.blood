@@ -9,6 +9,7 @@ pub struct ParamWorkerArgs {
     pub fd_raw: i32,
     pub stop: Shared<std.sync.Atomic<u32>>,
     pub state: Shared<std.sync.Mutex<ParamState>>,
+    pub activity: Shared<std.sync.Mutex<ServiceActivityTable>>,
 }
 
 priv struct ParamCacheEntry {
@@ -59,6 +60,7 @@ pub fn param_worker_loop(move args: ParamWorkerArgs) needs { std.sys.Net, std.sy
         fd_raw,
         stop,
         state,
+        activity,
     } = move args
     let cache = Vec.new<ParamCacheEntry>()
     let running: bool = true
@@ -79,6 +81,16 @@ pub fn param_worker_loop(move args: ParamWorkerArgs) needs { std.sys.Net, std.sy
                                 && cache[ci].addr == req.addr
                             {
                                 if !service_stop_requested(stop) {
+                                    let _ = activity.with_mutex(|mut t: ServiceActivityTable| -> bool {
+                                        ServiceActivityTable.record(
+                                            mut t,
+                                            service_id,
+                                            schema_id,
+                                            req.client_id,
+                                            true,
+                                        )
+                                        true
+                                    })
                                     service_send_response(
                                         fd_raw,
                                         self_id,
@@ -104,6 +116,16 @@ pub fn param_worker_loop(move args: ParamWorkerArgs) needs { std.sys.Net, std.sy
                             match decoded {
                                 .Some(request) => {
                                     let result = param_apply(state, request.name.clone(), request.value.clone())
+                                    let _ = activity.with_mutex(|mut t: ServiceActivityTable| -> bool {
+                                        ServiceActivityTable.record(
+                                            mut t,
+                                            service_id,
+                                            schema_id,
+                                            req.client_id,
+                                            false,
+                                        )
+                                        true
+                                    })
                                     let response = SetParameterResponse {
                                         ok: result.0,
                                         value: result.1,
@@ -150,4 +172,5 @@ pub fn param_worker_loop(move args: ParamWorkerArgs) needs { std.sys.Net, std.sy
     std.sync.Channel.release(move chan)
     Shared.release_atomic(move stop)
     std.sync.Shared.release_mutex(move state)
+    Shared.release_mutex(move activity)
 }

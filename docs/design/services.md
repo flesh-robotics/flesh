@@ -1,6 +1,6 @@
 # Flesh services — design
 
-Status: implemented
+Status: implemented (with metadata v4 service client/activity visibility extension)
 Date: 2027-01-01
 Repositories: `flesh`, `flesh-tools`, `flesh-examples`
 
@@ -263,8 +263,9 @@ control socket (no new port), with wire support added to `FrameKind` and
 
 ### Server discovery and timeouts
 
-The existing UDP discovery metadata packet is extended to version 3 with a
-service section after topics and parameters:
+The existing UDP discovery metadata packet is extended to version 4. Version
+3 added the service section after topics and parameters; version 4 appends
+service client registrations and server activity counters:
 
 ```text
 u16 service_count
@@ -275,26 +276,52 @@ repeat service_count:
     u16 type_len
     name bytes
     type bytes
+u16 client_count
+repeat client_count:
+    u32 service_id
+    u64 schema_id
+    u16 name_len
+    u16 type_len
+    name bytes
+    type bytes
+u16 activity_count
+repeat activity_count:
+    u32 service_id
+    u64 schema_id
+    u64 calls
+    u64 retries
+    u64 last_client_id
 ```
 
-- Limits: 32 services/node, service name ≤ 64 bytes, type name ≤ 128 bytes,
-  encoded service section ≤ 4096 bytes, total metadata packet ≤ 8192 bytes
-  (existing limits unchanged). `advertise_service` fails `TooLarge` when a
-  service count/name/type/section limit is exceeded; `Node.start` still fails
-  if the complete metadata packet exceeds 8192 bytes.
-- Version 3 decoders accept v1 (empty topics/params/services as before), v2
-  (topics+params, empty services), and v3. Version 2 readers reject v3
-  metadata as `BadVersion`; beacons and `BYE` remain unchanged, no dual
-  emission.
-- Core discovery updates a shared `ServiceDirectory` from accepted v3
+- Limits: 32 services/node, 32 clients/node, 32 activity entries, service and
+  client names ≤ 64 bytes, type names ≤ 128 bytes, each of the service and
+  client sections ≤ 4096 bytes, total metadata packet ≤ 8192 bytes (existing
+  limits unchanged). `advertise_service` and `create_service_client` fail
+  `TooLarge` when their count/name/type/section limits are exceeded;
+  `Node.start` still fails if the complete metadata packet exceeds 8192 bytes.
+- Version 4 decoders accept v1 (empty parameters/services/clients/activity),
+  v2 (topics+params), v3 (services, empty clients/activity) and v4. Version 2
+  and 3 readers reject v4 metadata as `BadVersion`; beacons and `BYE` remain
+  unchanged, no dual emission.
+- Core discovery updates a shared `ServiceDirectory` from accepted v3/v4
   metadata: server robot id, host, control port, service id, type name, and
   schema id. Entries are removed on `BYE` or peer expiry.
+- Clients are registered in node metadata by `create_service_client` (name,
+  service id, schema id and type name); the discovery thread advertises them
+  with the service list. Server-side activity counters live in a shared
+  `ServiceActivityTable`: service workers increment `calls` when a handler
+  runs and `retries` when a retransmit is answered from the dedup cache, and
+  record the last caller robot id. Discovery snapshots the table into each
+  metadata announcement (including the 1 s beacon and immediate param-change
+  re-announcement).
 - A client with multiple matching servers chooses the lowest robot id
   deterministically. Service calls require discovery metadata; static peers
   without discovery cannot provide service server directory entries in this
   milestone.
 - `wait_for_service` and the server-discovery phase of `call` poll the live
   service directory while respecting the call deadline.
+- `RunningNode.service_stats(service_id, schema_id)` exposes the node's latest
+  activity counters for tests and application introspection.
 
 ## CLI and completion
 
@@ -309,17 +336,21 @@ flesh service call <service> <Package.Service> <json> [--timeout-ms N]
 
 - Output/behavior mirrors the inspect commands: live discovery metadata is
   read through the existing observation machinery; default timeout 1300 ms.
-- `service list` groups active servers by `(service name, type, schema id)`
-  and prints one row per group with SERVICE, TYPE, SCHEMA (hex), and SERVERS
-  columns; the same service name with differing types/schemas appears on
-  separate rows. Empty result prints a “No active services found” line.
+- `service list` groups active servers and clients by `(service name, type,
+  schema id)` and prints one row per group with SERVICE, TYPE, SCHEMA (hex),
+  SERVERS, CLIENTS and CALLS (sum of server calls) columns; the same service
+  name with differing types/schemas appears on separate rows, and client-only
+  services appear with zero servers. Empty result prints a “No active services
+  found” line.
 - `service type` prints only `package.Service` when all active servers for
   that service name agree on a single type name; multiple type names exit 1
   with the variants listed. Same type name with different schema ids still
   prints that type; schema disagreements are reported by `info`/`call`.
 - `service info` prints service id and one section per distinct
   `(type, schema id)` group with its active servers (node name/id, host,
-  control port), so conflicting active servers are all visible.
+  control port, calls/retries and last caller) and active clients (node
+  name/id, host and control port), so conflicting active servers and clients
+  are all visible.
 - `service call` finds the local `.srv` definition in current/active
   workspaces to encode the JSON request and decode the response. It waits for
   a matching server up to the total `--timeout-ms` budget, then uses the same
@@ -332,8 +363,9 @@ flesh service call <service> <Package.Service> <json> [--timeout-ms N]
   service names for `type`/`info`/`call`, and completes local
   `Package.Service` type names for the second `service call` positional.
 - The active completion cache is extended with live service entries
-  (`service`, type, and node metadata) so service completion is available
-  without a fresh discovery window; cache TTL stays 2000 ms.
+  (`service`, type, and node metadata) for both servers and clients, so
+  service completion (including client-only services) is available without a
+  fresh discovery window; cache TTL stays 2000 ms.
 
 ## Build and tooling integration
 
@@ -346,7 +378,8 @@ flesh service call <service> <Package.Service> <json> [--timeout-ms N]
 - `flesh-tools` gains service definition collection (for `call` and type
   completion) analogous to `collect_messages`.
 - Core adds `services.blood`, service wire/transport support, discovery
-  metadata v3 fields and directory parsing, and `Service` trait/error types.
+  metadata v4 fields (services, clients, activity) and directory parsing, and
+  `Service` trait/error types.
 - Examples add a small `examples/add_two_ints` package (`AddTwoInts.srv`,
   server node, client node) and CI smoke coverage; existing examples remain
   unchanged.
@@ -362,8 +395,8 @@ flesh service call <service> <Package.Service> <json> [--timeout-ms N]
   boundary, retry/dedup (handler invoked once on duplicate request id),
   no-server timeout, server wait timeout, response timeout, schema mismatch,
   handler slow/pending, stop/release cleanup, async handle wait/release, and
-  metadata v1/v2/v3 compatibility and size limits.
-- Tools: metadata v3 parsing and `service list/type/info` output/errors,
+  metadata v1/v2/v3/v4 compatibility and size limits.
+- Tools: metadata v4 parsing and `service list/type/info` output/errors,
   `service call` JSON encode/decode and timeout/no-server/schema errors
   against a synthetic UDP service responder, local `.srv` lookup, and
   completion candidates/cache.

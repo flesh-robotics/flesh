@@ -34,29 +34,35 @@ CPU, with 47/47 tests passing.
 
 Discovery keeps its original 18-byte beacon datagram (`FLBE`, version 1)
 with kind, robot id, control port and bulk port. Each node also sends a
-separate metadata datagram (`FLMD`, version 3) on the same discovery port and
+separate metadata datagram (`FLMD`, version 4) on the same discovery port and
 interval, multicast and unicast to learned beacon sources. It carries the
 node name, robot id, a list of declared topics (flags for published and/or
 subscribed, lane tag, topic id, schema id and topic name), declared node
-parameters (name, type tag and canonical value), and advertised services
-(service id, combined schema id, service name and type name). Parameter
-entries are bounded: at most 32 parameters per node, 64-byte names, 256-byte
-values, a 4096-byte parameter section; service entries are bounded to 32
-services, 64-byte names, 128-byte type names and a 4096-byte service section;
-the total metadata packet is at most 8192 bytes. Getters and `Node.start`
-fail rather than truncating or splitting metadata. All discovery receive
-buffers are 8192 bytes.
+parameters (name, type tag and canonical value), advertised services
+(service id, combined schema id, service name and type name), advertised
+service clients (service id, schema id, service name and type name), and
+server activity per service (calls, deduplicated retries and last caller robot
+id). Parameter entries are bounded: at most 32 parameters per node, 64-byte
+names, 256-byte values, a 4096-byte parameter section; service entries are
+bounded to 32 services, 64-byte names, 128-byte type names and a 4096-byte
+service section; client entries are bounded to 32 clients, 64-byte names,
+128-byte type names and a 4096-byte client section; activity entries are
+bounded to 32; the total metadata packet is at most 8192 bytes. Getters and
+`Node.start` fail rather than truncating or splitting metadata. All discovery
+receive buffers are 8192 bytes.
 
-Version 3 decoders accept version 1 metadata packets (empty parameters and
-services) and version 2 packets (empty services). Version 2 decoders accept
-v1/v2 but reject v3 metadata as a bad version while the legacy beacon layout
-remains unchanged, so they still see peers; there is no dual emission.
+Version 4 decoders accept version 1 metadata packets (empty parameters,
+services, clients and activity), version 2 packets (topics and parameters),
+and version 3 packets (services, empty clients/activity). Version 2 and
+version 3 decoders reject version 4 metadata as a bad version while the legacy
+beacon layout remains unchanged, so they still see peers; there is no dual
+emission.
 Malformed or unknown metadata is ignored. `BYE` beacons and expiry still
 remove a stopped node immediately, including its service directory entries.
 The `flesh` CLI consumes this live metadata for `node list/info`, `topic
 list/info`, `param get/list/dump`, `service list/type/info/call` and active
-completion candidates, including bulk/tensor topics, services, parameters and
-nodes with custom `FLESH_ROBOT_ID` values.
+completion candidates, including bulk/tensor topics, services, service clients,
+activity counters, parameters and nodes with custom `FLESH_ROBOT_ID` values.
 
 ## Services transport
 
@@ -94,9 +100,12 @@ id (same hash as topic ids), combined service schema id, client request id
   `flesh/set_parameter` service of type `flesh.SetParameter`. It shares the
   service worker/cache/shutdown machinery, updates the shared runtime
   `ParamState` (canonicalized per declared type), and increments a version.
-  The discovery thread re-encodes `FLMD` v3 metadata immediately when that
+  The discovery thread re-encodes `FLMD` v4 metadata immediately when that
   version changes (as well as on its 1 s beacon cadence), so live parameter
   values propagate to `param get/list/dump` without restarting the node.
+  Service workers update a shared activity table on each handled request and
+  cached retry, and discovery snapshots it into the metadata activity section
+  on every announcement.
 
 ## Same-host shared memory (FFI, implemented)
 

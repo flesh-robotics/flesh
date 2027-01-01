@@ -1,6 +1,6 @@
 namespace flesh
 
-test "metadata v3 carries services and enforces service limits" {
+test "metadata v4 carries services clients and activity and enforces service limits" {
     let services = Vec.new<ServiceMeta>()
     services.push(ServiceMeta {
         name: "add_two_ints",
@@ -8,15 +8,32 @@ test "metadata v3 carries services and enforces service limits" {
         schema_id: 0xABCDEF0123456789u64,
         type_name: "demo.AddTwoInts",
     })
+    let clients = Vec.new<ServiceClientMeta>()
+    clients.push(ServiceClientMeta {
+        name: "add_two_ints",
+        service_id: 0x11223344u32,
+        schema_id: 0xABCDEF0123456789u64,
+        type_name: "demo.AddTwoInts",
+    })
+    let activity = Vec.new<ServiceActivity>()
+    activity.push(ServiceActivity {
+        service_id: 0x11223344u32,
+        schema_id: 0xABCDEF0123456789u64,
+        calls: 3u64,
+        retries: 1u64,
+        last_client_id: 77u64,
+    })
     let meta = NodeMeta {
         name: "server",
         robot_id: 42u64,
         topics: Vec.new<TopicMeta>(),
         params: Vec.new<ParamMeta>(),
         services,
+        clients,
+        activity,
     }
     let bytes = encode_metadata(meta)?
-    assert bytes[4] == 3u8
+    assert bytes[4] == 4u8
     let got = decode_metadata(bytes.view_of())?
     assert got.services.len() == 1u64
     let sv = got.services.view_of()
@@ -24,6 +41,34 @@ test "metadata v3 carries services and enforces service limits" {
     assert sv[0].service_id == 0x11223344u32
     assert sv[0].schema_id == 0xABCDEF0123456789u64
     assert sv[0].type_name == "demo.AddTwoInts"
+    assert got.clients.len() == 1u64
+    let cv = got.clients.view_of()
+    assert cv[0].name == "add_two_ints" && cv[0].service_id == 0x11223344u32
+    assert cv[0].schema_id == 0xABCDEF0123456789u64 && cv[0].type_name == "demo.AddTwoInts"
+    assert got.activity.len() == 1u64
+    let av = got.activity.view_of()
+    assert av[0].service_id == 0x11223344u32 && av[0].schema_id == 0xABCDEF0123456789u64
+    assert av[0].calls == 3u64 && av[0].retries == 1u64 && av[0].last_client_id == 77u64
+
+    // v3 metadata without clients/activity still decodes.
+    let v4_services = encode_metadata(NodeMeta {
+        name: "server",
+        robot_id: 42u64,
+        topics: Vec.new<TopicMeta>(),
+        params: Vec.new<ParamMeta>(),
+        services: Vec.new<ServiceMeta>(),
+        clients: Vec.new<ServiceClientMeta>(),
+        activity: Vec.new<ServiceActivity>(),
+    })?
+    let v3 = Vec.with_capacity_u8(v4_services.len() - 4u64)
+    let vi: u64 = 0u64
+    while vi < v4_services.len() - 4u64 {
+        v3.push(v4_services[vi])
+        vi += 1u64
+    }
+    v3[4] = 3u8
+    let v3_got = decode_metadata(v3.view_of())?
+    assert v3_got.clients.len() == 0u64 && v3_got.activity.len() == 0u64
 
     let too_many = Vec.new<ServiceMeta>()
     let i: u64 = 0u64
@@ -43,6 +88,8 @@ test "metadata v3 carries services and enforces service limits" {
             topics: Vec.new<TopicMeta>(),
             params: Vec.new<ParamMeta>(),
             services: too_many,
+            clients: Vec.new<ServiceClientMeta>(),
+            activity: Vec.new<ServiceActivity>(),
         })?
         false
     } catch { MetadataError.TooLarge => true, _ => false })
@@ -61,6 +108,8 @@ test "metadata v3 carries services and enforces service limits" {
             topics: Vec.new<TopicMeta>(),
             params: Vec.new<ParamMeta>(),
             services: long_type,
+            clients: Vec.new<ServiceClientMeta>(),
+            activity: Vec.new<ServiceActivity>(),
         })?
         false
     } catch { MetadataError.TooLarge => true, _ => false })
@@ -159,6 +208,65 @@ test "service call round-trips through a local server with discovery disabled" {
         assert resp.sum == 5i64
         let got_schema = client.call(AddReq { a: -1i64, b: 4i64 }, 1000u64)?
         assert got_schema.sum == 3i64
+        client.release()
+        run.stop()
+    }
+}
+
+test "service activity tracks calls retries and caller" {
+    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.SystemFs, FleshShm } {
+        let no_peers: Vec<PeerConfig> = []
+        let cfg = NodeConfig { robot_id: 9015u64, control_port: 17850u16, bulk_port: 17851u16, discovery_port: 0u16, peers: no_peers }
+        let n = Node.new(cfg)?
+        let client = try {
+            n.create_service_client<AddReq, AddResp>("activity_add")?
+        } catch {
+            err => {
+                let _ = err
+                n.release()
+                assert false
+                return
+            },
+        }
+        let advertised: bool = try {
+            n.advertise_service<AddReq, AddResp, AddHandler>("activity_add")?
+            true
+        } catch {
+            err => {
+                let _ = err
+                client.release()
+                n.release()
+                assert false
+                return
+            },
+        }
+        let run = try {
+            n.start()?
+        } catch {
+            err => {
+                let _ = err
+                client.release()
+                assert false
+                return
+            },
+        }
+        assert advertised
+        errdefer run.stop()
+        errdefer client.release()
+        assert client.wait_for_service(200u64)
+        let sid = topic_id_of("activity_add")
+        let schema = Service.service_schema_id<AddReq>()
+        assert run.service_stats(sid, schema) == .None
+        let r1 = client.call(AddReq { a: 1i64, b: 2i64 }, 1000u64)?
+        assert r1.sum == 3i64
+        let r2 = client.call(AddReq { a: 4i64, b: 5i64 }, 1000u64)?
+        assert r2.sum == 9i64
+        match run.service_stats(sid, schema) {
+            .Some(a) => {
+                assert a.calls == 2u64 && a.retries == 0u64 && a.last_client_id == 9015u64
+            },
+            .None => assert false,
+        }
         client.release()
         run.stop()
     }
@@ -717,7 +825,7 @@ test "discovery metadata v3 updates live service directory and bye removes it" {
         let beacon = encode_beacon(Beacon { kind: BEACON_KIND, robot_id: 9101u64, control_port: 17828u16, bulk_port: 17829u16 })
         let metas = Vec.new<ServiceMeta>()
         metas.push(ServiceMeta { name: "remote_add", service_id: topic_id_of("remote_add"), schema_id: 0x2222u64, type_name: "test.Add" })
-        let meta = NodeMeta { name: "remote", robot_id: 9101u64, topics: Vec.new<TopicMeta>(), params: Vec.new<ParamMeta>(), services: metas }
+        let meta = NodeMeta { name: "remote", robot_id: 9101u64, topics: Vec.new<TopicMeta>(), params: Vec.new<ParamMeta>(), services: metas, clients: Vec.new<ServiceClientMeta>(), activity: Vec.new<ServiceActivity>() }
         let mbytes = encode_metadata(meta)?
         let _ = std.sys.Net.send_to(tx, dest, beacon.view_of())?
         let _ = std.sys.Net.send_to(tx, dest, mbytes.view_of())?

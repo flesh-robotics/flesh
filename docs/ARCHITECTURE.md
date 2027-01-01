@@ -97,15 +97,19 @@ the node name and declared topics (name, lane, schema id, published/subscribed
 roles). Metadata version 2 appends the node's declared typed parameters:
 name, type tag (`bool`, `u64`, `i64`, `f64`, `str`) and canonical value.
 Metadata version 3 appends advertised services (service id, combined schema
-id, service name and type name); v3 decoders accept v1/v2/v3 while v2 decoders
-reject v3 without dual emission. Metadata is bounded to 8192 bytes (at most 32
-parameters, 64-byte names, 256-byte values, a 4096-byte parameter section, 32
-services, 64-byte service names, 128-byte type names and a 4096-byte service
-section); oversized metadata fails `Node.start` instead of truncating. Peers
-expire after 3 seconds without beacons; `BYE` removes them immediately,
-including service directory entries. Static peers from `FLESH_PEERS` remain
-valid without discovery for topics, which also supports networks where
-multicast is blocked; service selection requires discovery metadata.
+id, service name and type name). Version 4 appends advertised service clients
+(service name, service id, schema id and type name) and server-side activity
+counters per service (calls, deduplicated retries and last caller robot id);
+v4 decoders accept v1/v2/v3/v4 while v2/v3 decoders reject v4 without dual
+emission. Metadata is bounded to 8192 bytes (at most 32 parameters, 64-byte
+names, 256-byte values, a 4096-byte parameter section, 32 services, 64-byte
+service names, 128-byte type names, a 4096-byte service section, 32 service
+clients in a separate 4096-byte section and 32 activity entries); oversized
+metadata fails `Node.start` instead of truncating. Peers expire after 3
+seconds without beacons; `BYE` removes them immediately, including service
+directory entries. Static peers from `FLESH_PEERS` remain valid without
+discovery for topics, which also supports networks where multicast is blocked;
+service selection requires discovery metadata.
 
 Node parameters are declared through typed getters before `Node.start`,
 overridden at startup by `FLESH_PARAMS` JSON (set by `flesh run --param` or a
