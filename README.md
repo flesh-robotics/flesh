@@ -18,7 +18,7 @@ Flesh is standalone: robot programs are written in Blood against Flesh's
 | Repository | Contents |
 | --- | --- |
 | `flesh-robotics/flesh` | Core middleware package (`flesh`) — this repo |
-| `flesh-robotics/flesh-tools` | `pulsec` compiler and the `flesh` CLI |
+| `flesh-robotics/flesh-tools` | `msgc` compiler and the `flesh` CLI |
 | `flesh-robotics/flesh-examples` | Example nodes and the ROS 2 acceptance benchmark |
 
 ## Core layout
@@ -33,7 +33,7 @@ src/
 tests/             core/wire/runtime/transport tests
 docs/
   ARCHITECTURE.md  module map, threading and transport design
-  USER_GUIDE.md    nodes, Pulse messages, CLI workflow
+  USER_GUIDE.md    nodes, messages, CLI workflow
   TRANSPORT.md     transport and FFI shared-memory notes
   DEPLOYMENT.md    Linux deployment and two-host notes
 ```
@@ -95,7 +95,7 @@ from the separate `flesh-tools` repository; examples live in
 - Subscribers use `take()`/`take_envelope()`; tensor subscribers use
   `take_latest()`/`take_latest_envelope()`. `stats()` returns a
   `StatsSnapshot`.
-- Messages are Pulse definitions compiled into Blood structs with
+- Messages are `.msg` definitions compiled into Blood structs with
   `bind.Pack` and a `flesh.Message` schema id.
 - Same-host tensor topics use `/dev/shm/flesh-<bulk_port>-<topic_id>.shm`
   through FFI, with TCP fallback for remote peers, stale files, or large
@@ -114,7 +114,7 @@ from the separate `flesh-tools` repository; examples live in
 ## Links
 
 - Architecture overview: `docs/ARCHITECTURE.md`
-- User guide (nodes, Pulse messages, CLI): `docs/USER_GUIDE.md`
+- User guide (nodes, messages, CLI): `docs/USER_GUIDE.md`
 - Transport notes: `docs/TRANSPORT.md`
 - Deployment notes: `docs/DEPLOYMENT.md`
 - Tools: `flesh-robotics/flesh-tools`

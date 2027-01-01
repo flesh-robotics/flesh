@@ -16,7 +16,7 @@ without hard-coding values in Blood source:
   node parameters.
 
 The Flesh three-repo split stays intact: core package is `std`-only,
-`flesh-tools` is `std` + `pulsec`, and examples use the core as a workspace
+`flesh-tools` is `std` + `msgc`, and examples use the core as a workspace
 underlay.
 
 ## Decisions from the discussion

@@ -8,7 +8,7 @@ Repositories: `flesh`, `flesh-tools`, `flesh-examples`
 
 Add ROS 2-style request/reply services to Flesh:
 
-- `.srv` service definitions compiled by the existing `pulsec` toolchain.
+- `.srv` service definitions compiled by the existing `msgc` toolchain.
 - Typed service servers and clients on `flesh.Node`, with blocking and
   non-blocking calls, explicit server-wait timeouts, and reply timeouts.
 - Reliable request/reply over the existing node control endpoints without
@@ -36,7 +36,7 @@ be implemented as a built-in service without changing the runtime model.
 
 ### Files and syntax
 
-Services live in `<package>/services/*.srv`. `.pulse` remains the format for
+Services live in `<package>/services/*.srv`. `.msg` remains the format for
 topic messages in `<package>/messages/`.
 
 ```text
@@ -47,7 +47,7 @@ int64 b
 int64 sum
 ```
 
-- Field syntax, comments (`#`), and type mapping are identical to `.pulse`
+- Field syntax, comments (`#`), and type mapping are identical to `.msg`
   (`type name` or `name: type`; primitive aliases, strings, lists, and message
   type names).
 - Exactly one separator line (`---` after trimming/removing comments) is
@@ -65,7 +65,7 @@ int64 sum
 
 ### Generated Blood
 
-`pulsec` remains the single definition compiler; a new `compile_services`
+`msgc` remains the single definition compiler; a new `compile_services`
 entry point (plus reusable `load_service_file` and `ServiceDef` metadata)
 handles `.srv` files. `flesh build`/`check`/`test`/`run`/`launch` compile both
 `messages/` and `services/` into `build/generated/`.
@@ -89,7 +89,7 @@ impl flesh.Service for AddTwoIntsRequest {
 
 - CamelCase `AddTwoIntsRequest` / `AddTwoIntsResponse` matches Blood's
   existing type style; the generated request/response names are checked
-  against `.pulse` message names and duplicate service names so collisions
+  against `.msg` message names and duplicate service names so collisions
   fail with a clear generation error.
 - Request/response schema ids use the existing FNV-1a message canonical form
   with their generated names. The combined service schema id hashes namespace,
@@ -337,14 +337,14 @@ flesh service call <service> <Package.Service> <json> [--timeout-ms N]
 
 ## Build and tooling integration
 
-- `pulsec` gets `ServiceDef`, `load_service_file`, `compile_services`, and
+- `msgc` gets `ServiceDef`, `load_service_file`, `compile_services`, and
   schema/canonical helpers. Existing message compilation and `Message`
   `schema_id` behavior are unchanged.
 - `flesh/src/main.blood` `generate_all` compiles `messages/` and `services/`
   when those directories exist, regenerating both into `build/generated/`;
   `flesh list`/package discovery remains unchanged.
 - `flesh-tools` gains service definition collection (for `call` and type
-  completion) analogous to `collect_pulses`.
+  completion) analogous to `collect_messages`.
 - Core adds `services.blood`, service wire/transport support, discovery
   metadata v3 fields and directory parsing, and `Service` trait/error types.
 - Examples add a small `examples/add_two_ints` package (`AddTwoInts.srv`,
@@ -353,10 +353,10 @@ flesh service call <service> <Package.Service> <json> [--timeout-ms N]
 
 ## Testing
 
-- `pulsec`/generation: valid `.srv` with both sections, empty request, empty
+- `msgc`/generation: valid `.srv` with both sections, empty request, empty
   response, comments, multiple `---`/missing `---`, duplicate fields,
   unknown/bad field syntax, capitalization errors, generated schema ids and
-  empty struct compilation; collision with `.pulse` names fails clearly.
+  empty struct compilation; collision with `.msg` names fails clearly.
 - Core: schema/encode/decode unit tests; loopback request/reply with multiple
   services per node, multiple clients, empty request/response, large payload
   boundary, retry/dedup (handler invoked once on duplicate request id),

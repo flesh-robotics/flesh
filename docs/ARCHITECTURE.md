@@ -9,11 +9,11 @@ stay independent of application code.
 | Repository | Responsibility |
 | --- | --- |
 | `flesh` | Core `flesh` package: wire format, transport, runtime, discovery |
-| `flesh-tools` | `pulsec` (`.pulse` compiler) and the `flesh` workspace CLI |
+| `flesh-tools` | `msgc` (`.msg` compiler) and the `flesh` workspace CLI |
 | `flesh-examples` | Example nodes and the loopback/two-host acceptance benchmark |
 
 The core package depends only on Blood `std`. `flesh-tools` depends only on
-`std` and `pulsec`. Examples depend on the core by package name; the core
+`std` and `msgc`. Examples depend on the core by package name; the core
 checkout is loaded per terminal as an underlay with `flesh workspace add`.
 
 ## Core source map
@@ -115,13 +115,13 @@ The `flesh` CLI consumes this live metadata for `node list/info`, `topic
 list/info`, `param get/set/list/dump`, `service list/type/info/call`, and
 active completion candidates. Metadata is re-encoded and re-announced
 immediately when a node's live parameter state changes. Generated `.srv` code
-comes from `pulsec`; the core implements the `Service`/`ServiceHandler`
+comes from `msgc`; the core implements the `Service`/`ServiceHandler`
 traits, typed clients, service transport and the built-in
 `flesh.SetParameter` live-parameter service.
 
 ## Workspace builds
 
-`flesh-tools` resolves `.pulse` definitions into generated Blood code under
+`flesh-tools` resolves `.msg` definitions into generated Blood code under
 each package's `build/generated/` directory and invokes Blood for compilation.
 When a terminal has active workspaces, `flesh build`, `check`, `test`, and
 `run` stage target packages together with needed dependency packages from the
@@ -137,7 +137,7 @@ roots, not the temporary staging tree.
 
 ## Related docs
 
-- `docs/USER_GUIDE.md` — writing nodes, Pulse messages and CLI workflows
+- `docs/USER_GUIDE.md` — writing nodes, messages and CLI workflows
 - `docs/TRANSPORT.md` — transport evolution, shared memory and bulk timeouts
 - `docs/DEPLOYMENT.md` — deployment, ports, two-host notes and troubleshooting
 - `flesh-tools/docs/CLI_REFERENCE.md` — complete CLI command reference
