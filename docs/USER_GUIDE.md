@@ -21,7 +21,6 @@ Package {
     src: "."
     deps: [Dep {
         name: "flesh"
-        source: .Path { path: "../../vendor/flesh" }
         caps: [.Clock, .Env, .Fs, .Net, .Scheduler]
         allow_ffi: true
     }]
@@ -32,9 +31,14 @@ Package {
   `build/generated/` directory (Blood scans the package root; generated files
   stay out of `src/`). The package name is also the default namespace used by
   the build wrapper for `.pulse` messages.
-- `source` names the core package: use a `.Path` workspace dependency for a
-  checked-out/submodule core (as in `flesh-examples`, which pins `vendor/flesh`),
-  or a `.Git { url: ... }` dependency when fetching it from a remote.
+- `name: "flesh"` is resolved by package name from the current workspace or,
+  when absent there, from the workspaces loaded in the terminal with
+  `flesh workspace add` (for example `flesh workspace add /path/to/flesh`).
+  Loaded workspaces act as source underlays for `flesh build`, `check`,
+  `test`, and `run`; no `vendor/` copy or `.Path` dependency is needed. A
+  package in the target workspace always wins over an active workspace with
+  the same name, and underlay packages are never built, checked, or tested as
+  outputs. See [Loading workspaces per terminal](#loading-workspaces-per-terminal).
 - `caps` cover what `flesh` declares (`.Clock`, `.Env`, `.Fs`, `.Net`,
   `.Scheduler`); `allow_ffi: true` lets a program provide `flesh.FleshShm`
   (used by the same-host shared-memory tensor path).
@@ -46,6 +50,9 @@ Package {
   `flesh build` to build all packages) so generated message code exists.
   `flesh` is the compiled CLI from the separate `flesh-tools` repo (install it
   once with `blood build flesh.main -o ~/.local/bin/flesh` from that repo).
+  To depend on another workspace without vendoring it, check it out separately
+  and load it in the terminal with `flesh workspace add /path/to/workspace`
+  before building; direct `blood` invocations do not use terminal workspaces.
 
 ## 2. Define a message in `.pulse`
 
@@ -206,7 +213,11 @@ loopback ports for repeatable measurements.
 
 ## 6. Run the examples
 
+Load the core Flesh checkout as an underlay first (replace `/path/to/flesh`
+with your checkout):
+
 ```sh
+flesh workspace add /path/to/flesh
 flesh build                           # regenerate messages + build all packages
 FLESH_CONTROL_PORT=17476 FLESH_BULK_PORT=17477 ./examples/minimal_node/build/minimal_node
 
@@ -242,7 +253,27 @@ workspaces, `flesh run <package> <node>` searches them in priority order from
 any directory and uses the first workspace containing the package; `flesh
 list`, `flesh pulse ...`, `flesh topic ...`, and completion also read from the
 active workspaces. A terminal with no loaded workspaces falls back to the
-current-directory workspace discovery described above.
+current-directory workspace discovery described above. When run from inside a
+workspace, that current workspace is searched before the active list so
+overlay packages shadow underlay packages with the same name.
+
+### Underlay builds
+
+Active workspaces are also underlays for `flesh build`, `flesh check`,
+`flesh test`, and `flesh run`. Dependencies declared by package name (with no
+`.Path`/`.Git` source) resolve from the target workspace first, then from the
+active workspaces in priority order. When a build needs a package from an
+underlay, `flesh` stages the needed source closure in a temporary combined
+Blood workspace, runs Blood there, and writes generated messages and binaries
+back to the original target package directories. Underlay checkouts are never
+modified, and underlay packages are not built, checked, or tested as outputs.
+For example, from `flesh-examples`:
+
+```sh
+flesh workspace add ../flesh
+flesh check
+flesh build
+```
 
 ## 7. Inspect packages, Pulses and topics
 

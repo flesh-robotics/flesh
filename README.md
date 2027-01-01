@@ -48,6 +48,22 @@ package.
   path uses the small C shim `src/transport/shm_ffi.c`
 - Linux x86-64 or arm64
 
+## Workspace underlays
+
+A dependent workspace such as `flesh-examples` declares `Dep { name: "flesh", ... }`
+without a `vendor/` copy. Check out this repository separately and load it in
+each terminal before building or running the dependent workspace:
+
+```sh
+flesh workspace add /path/to/flesh
+flesh build
+```
+
+Loaded workspaces act as source underlays for `flesh build`, `check`, `test`,
+and `run`; target packages win name collisions and underlay checkouts are not
+modified. Direct `blood` commands do not use terminal workspaces. See
+`docs/USER_GUIDE.md` for details.
+
 ## Check and test
 
 From this repository:
