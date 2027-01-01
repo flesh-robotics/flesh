@@ -78,6 +78,10 @@ pub struct Node {
     priv service_directory: Shared<std.sync.Mutex<ServiceDirectory>>,
     priv service_routes: Vec<ServiceRoute>,
     priv service_workers: Vec<std.sys.Thread<()>>,
+    priv actions: Vec<ActionMeta>,
+    priv action_section_bytes: u64,
+    priv action_activity: Shared<std.sync.Mutex<ActionActivityTable>>,
+    priv action_routes: Vec<ActionRoute>,
     priv stop: Shared<std.sync.Atomic<u32>>,
     priv service_stop: Shared<std.sync.Atomic<u32>>,
     priv control_raw: i32,
@@ -95,6 +99,7 @@ pub struct RunningNode {
     priv service_stop: Shared<std.sync.Atomic<u32>>,
     priv param_state: Shared<std.sync.Mutex<ParamState>>,
     priv service_activity: Shared<std.sync.Mutex<ServiceActivityTable>>,
+    priv action_activity: Shared<std.sync.Mutex<ActionActivityTable>>,
 }
 
 priv fn bind_control(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
@@ -211,6 +216,7 @@ pub fn Node.new(config: NodeConfig) -> Node needs { std.sys.Net } fails { std.sy
     let fd = std.os.from_raw(control_raw)
     let service_directory = std.sync.Shared.new_mutex<ServiceDirectory>(ServiceDirectory.new())
     let service_activity = Shared.new_mutex<ServiceActivityTable>(ServiceActivityTable.new())
+    let action_activity = Shared.new_mutex<ActionActivityTable>(ActionActivityTable.new())
     let stop = std.sync.Shared.new_atomic<u32>(0u32)
     let service_stop = std.sync.Shared.new_atomic<u32>(0u32)
     Node {
@@ -237,6 +243,10 @@ pub fn Node.new(config: NodeConfig) -> Node needs { std.sys.Net } fails { std.sy
         service_directory,
         service_routes: Vec.new<ServiceRoute>(),
         service_workers: Vec.new_linear<std.sys.Thread<()>>(),
+        actions: Vec.new<ActionMeta>(),
+        action_section_bytes: 2u64,
+        action_activity,
+        action_routes: Vec.new<ActionRoute>(),
         stop,
         service_stop,
         control_raw,
@@ -605,8 +615,158 @@ pub fn Node.create_service_client<Req: bind.Pack + Message + Service + std.Stora
         self_id: n.config.robot_id,
         directory: Shared.share(n.service_directory),
         next_request_id: Shared.new_atomic<u64>(seed),
+        activity: Shared.share(n.service_activity),
         _request: .None,
         _response: .None,
+    }
+    client
+}
+
+pub fn Node.advertise_action<
+    Goal: bind.Pack + Message + Action + std.Storable + std.Portable,
+    Result: bind.Pack + Message + std.Storable + std.Portable,
+    Feedback: bind.Pack + Message + std.Storable + std.Portable,
+    H: ActionHandler<Goal, Result, Feedback>,
+>(
+    mut n: Node,
+    name: str,
+) -> () needs { std.sys.Threads, std.sys.Net, std.sys.Clock } fails { ServiceError } {
+    let resolved_name = resolve_name(n.node_namespace, n.remappings, name)
+    try {
+        check_topic_name(resolved_name)?
+    } catch {
+        TopicError.NameTooLong => fail ServiceError.TooLarge,
+        _ => fail ServiceError.InvalidName,
+    }
+    let i: u64 = 0u64
+    while i < n.actions.len() {
+        if n.actions[i].name == resolved_name {
+            fail ServiceError.DuplicateService
+        }
+        i += 1u64
+    }
+    if n.actions.len() >= MAX_ACTION_COUNT {
+        fail ServiceError.TooLarge
+    }
+    let result_schema = Message.schema_id<Result>()
+    let expected_result = Action.result_schema_id<Goal>()
+    if result_schema != expected_result {
+        fail ServiceError.SchemaMismatch { local: expected_result, remote: result_schema }
+    }
+    let feedback_schema = Message.schema_id<Feedback>()
+    let expected_feedback = Action.feedback_schema_id<Goal>()
+    if feedback_schema != expected_feedback {
+        fail ServiceError.SchemaMismatch { local: expected_feedback, remote: feedback_schema }
+    }
+    let type_name = Action.action_type_name<Goal>()
+    let schema_id = Action.action_schema_id<Goal>()
+    let name_bytes = std.bytes.of_str(resolved_name)
+    let name_len = name_bytes.view_of().len()
+    let type_bytes = std.bytes.of_str(type_name)
+    let type_len = type_bytes.view_of().len()
+    if name_len == 0u64 || name_len > MAX_SERVICE_NAME || type_len == 0u64
+        || type_len > MAX_SERVICE_TYPE
+    {
+        fail ServiceError.TooLarge
+    }
+    let entry_len = 16u64 + name_len + type_len
+    if n.action_section_bytes + entry_len > MAX_ACTION_SECTION {
+        fail ServiceError.TooLarge
+    }
+    let action_id = topic_id_of(resolved_name)
+    let ch = std.sync.Channel.new<ServiceRawRequest>(64u64)
+    let sink = ch.sink()
+    let args = ActionWorkerArgs {
+        action_id,
+        schema_id,
+        result_schema_id: result_schema,
+        feedback_schema_id: feedback_schema,
+        self_id: n.config.robot_id,
+        chan: ch,
+        fd_raw: n.control_raw,
+        stop: Shared.share(n.service_stop),
+        activity: Shared.share(n.action_activity),
+    }
+    match std.sys.Thread.spawn(move args, { move a => action_worker_loop<Goal, Result, Feedback, H>(move a) }) {
+        Result.Ok(worker) => {
+            n.service_workers.push_linear(move worker)
+        },
+        Result.Err(err) => {
+            let std.sys.Thread.SpawnError { arg, error } = move err
+            let _ = error
+            let ActionWorkerArgs {
+                chan,
+                stop: worker_stop,
+                activity: worker_activity,
+                ..
+            } = move arg
+            std.sync.Channel.release(move chan)
+            Shared.release_atomic(move worker_stop)
+            Shared.release_mutex(move worker_activity)
+            std.sync.Sink.release(move sink)
+            fail ServiceError.SendFailed
+        },
+    }
+    n.action_section_bytes += entry_len
+    n.actions.push(ActionMeta {
+        name: resolved_name.clone(),
+        action_id,
+        schema_id,
+        type_name: type_name.clone(),
+    })
+    n.action_routes.push(ActionRoute { action_id, schema_id, sink })
+    let snapshot = n.actions.clone()
+    let rid = n.config.robot_id
+    let cport = n.config.control_port
+    let _ = n.service_directory.with_mutex(|mut d: ServiceDirectory| -> bool {
+        ServiceDirectory.update_actions(mut d, rid, "127.0.0.1".clone(), cport, snapshot)
+        true
+    })
+    ()
+}
+
+pub fn Node.create_action_client<
+    Goal: bind.Pack + Message + Action + std.Storable + std.Portable,
+    Result: bind.Pack + Message + std.Storable + std.Portable,
+    Feedback: bind.Pack + Message + std.Storable + std.Portable,
+>(
+    n: Node,
+    name: str,
+) -> ActionClient<Goal, Result, Feedback> needs { std.sys.Clock } fails { ServiceError } {
+    let resolved_name = resolve_name(n.node_namespace, n.remappings, name)
+    try {
+        check_topic_name(resolved_name)?
+    } catch {
+        _ => fail ServiceError.InvalidName,
+    }
+    let result_schema = Message.schema_id<Result>()
+    let expected_result = Action.result_schema_id<Goal>()
+    if result_schema != expected_result {
+        fail ServiceError.SchemaMismatch { local: expected_result, remote: result_schema }
+    }
+    let feedback_schema = Message.schema_id<Feedback>()
+    let expected_feedback = Action.feedback_schema_id<Goal>()
+    if feedback_schema != expected_feedback {
+        fail ServiceError.SchemaMismatch { local: expected_feedback, remote: feedback_schema }
+    }
+    let schema_id = Action.action_schema_id<Goal>()
+    let action_id = topic_id_of(resolved_name)
+    let seed0 = std.time.wall_ns().to_u64()
+        ^ (std.os.current_pid().to_u64() << 32u64)
+        ^ (action_id.to_u64() << 1u64)
+    let seed = if seed0 == 0u64 { 1u64 } else { seed0 }
+    let client = ActionClient<Goal, Result, Feedback> {
+        name: resolved_name,
+        action_id,
+        schema_id,
+        result_schema_id: result_schema,
+        feedback_schema_id: feedback_schema,
+        self_id: n.config.robot_id,
+        directory: Shared.share(n.service_directory),
+        next_request_id: Shared.new_atomic<u64>(seed),
+        _goal: .None,
+        _result: .None,
+        _feedback: .None,
     }
     client
 }
@@ -742,6 +902,8 @@ pub fn Node.release(move n: Node) needs { std.sys.Net } {
         service_routes,
         service_workers,
         service_activity,
+        action_routes,
+        action_activity,
         stop,
         service_stop,
         ..
@@ -751,6 +913,9 @@ pub fn Node.release(move n: Node) needs { std.sys.Net } {
         ServiceDirectory.remove_server(mut d, config.robot_id)
     })
     Vec.drain_with<ServiceRoute>(move service_routes, |move r: ServiceRoute| {
+        std.sync.Sink.release(move r.sink)
+    })
+    Vec.drain_with<ActionRoute>(move action_routes, |move r: ActionRoute| {
         std.sync.Sink.release(move r.sink)
     })
     std.sys.Net.close_quiet(move fd)
@@ -772,6 +937,7 @@ pub fn Node.release(move n: Node) needs { std.sys.Net } {
     })
     std.sync.Shared.release_mutex(move service_directory)
     Shared.release_mutex(move service_activity)
+    Shared.release_mutex(move action_activity)
     std.sync.Shared.release_atomic(move service_stop)
     std.sync.Shared.release_atomic(move stop)
 }
@@ -909,6 +1075,9 @@ pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Thre
         services: n.services.clone(),
         clients: n.service_clients.clone(),
         activity: Vec.new<ServiceActivity>(),
+        actions: n.actions.clone(),
+        action_activity: Vec.new<ActionActivity>(),
+        client_activity: Vec.new<ServiceClientActivity>(),
     }
     let metadata_bytes: Vec<u8> = try {
         encode_metadata(meta_probe)?
@@ -934,8 +1103,11 @@ pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Thre
         services,
         service_clients,
         service_activity,
+        actions,
+        action_activity,
         service_directory,
         service_routes,
+        action_routes,
         service_workers,
         stop,
         service_stop,
@@ -945,7 +1117,7 @@ pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Thre
     let control_port = config.control_port
     let bulk_port = config.bulk_port
     let discovery_port = config.discovery_port
-    let udp_args = RecvArgs { fd, routes, service_routes, stop: std.sync.Shared.share(stop) }
+    let udp_args = RecvArgs { fd, routes, service_routes, action_routes, stop: std.sync.Shared.share(stop) }
     let bulk_args = BulkListenArgs { listener: tcp, routes: tensor_routes, stop: std.sync.Shared.share(stop), bulk_port: bulk_port }
     let handle: std.sys.Thread<()> = try {
         spawn_recv(move udp_args)?
@@ -963,6 +1135,7 @@ pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Thre
             std.sync.Shared.release_atomic(move stop)
             Shared.release_mutex(move param_state)
             Shared.release_mutex(move service_activity)
+            Shared.release_mutex(move action_activity)
             fail err
         },
     }
@@ -984,6 +1157,7 @@ pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Thre
             std.sync.Shared.release_atomic(move stop)
             Shared.release_mutex(move param_state)
             Shared.release_mutex(move service_activity)
+            Shared.release_mutex(move action_activity)
             fail err
         },
     }
@@ -1017,6 +1191,7 @@ pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Thre
                 std.sync.Shared.release_atomic(move stop)
                 Shared.release_mutex(move param_state)
                 Shared.release_mutex(move service_activity)
+            Shared.release_mutex(move action_activity)
                 fail std.sys.io(std.sys.IoKind.Invalid, "writer outbox")
             }
             .Some(ob) => {
@@ -1049,6 +1224,7 @@ pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Thre
                         std.sync.Shared.release_atomic(move stop)
                         Shared.release_mutex(move param_state)
                         Shared.release_mutex(move service_activity)
+            Shared.release_mutex(move action_activity)
                         fail err
                     },
                 }
@@ -1075,6 +1251,7 @@ pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Thre
             service_stop,
             param_state,
             service_activity,
+            action_activity,
         }
     } else {
         let socks = try {
@@ -1096,6 +1273,7 @@ pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Thre
                 std.sync.Shared.release_atomic(move stop)
                 Shared.release_mutex(move param_state)
                 Shared.release_mutex(move service_activity)
+            Shared.release_mutex(move action_activity)
                 fail err
             },
         }
@@ -1108,6 +1286,8 @@ pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Thre
             advertised_services: services,
             advertised_clients: service_clients,
             activity: Shared.share(service_activity),
+            advertised_actions: actions,
+            action_activity: Shared.share(action_activity),
             params: Shared.share(param_state),
             own_port: discovery_port,
             own_raw: socks.own_raw,
@@ -1135,6 +1315,7 @@ pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Thre
                 std.sync.Shared.release_atomic(move stop)
                 Shared.release_mutex(move param_state)
                 Shared.release_mutex(move service_activity)
+            Shared.release_mutex(move action_activity)
                 fail err
             },
         }
@@ -1150,6 +1331,7 @@ pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Thre
             service_stop,
             param_state,
             service_activity,
+            action_activity,
         }
     }
 }
@@ -1167,6 +1349,7 @@ pub fn RunningNode.stop(move r: RunningNode) {
         service_stop,
         param_state,
         service_activity,
+        action_activity,
     } = move r
     request_stop(service_stop)
     Vec.drain_with<std.sys.Thread<()>>(move service_workers, |move t: std.sys.Thread<()>| {
@@ -1192,6 +1375,7 @@ pub fn RunningNode.stop(move r: RunningNode) {
     std.sync.Shared.release_atomic(move stop)
     Shared.release_mutex(move param_state)
     Shared.release_mutex(move service_activity)
+            Shared.release_mutex(move action_activity)
 }
 
 /// Latest server-side activity counters for one advertised service, if present.
@@ -1210,6 +1394,46 @@ pub fn RunningNode.service_stats(
         }
         .None
     })
+}
+
+/// Latest client-side counters for one service, if present.
+pub fn RunningNode.service_client_stats(
+    r: RunningNode,
+    service_id: u32,
+    schema_id: u64,
+) -> Option<ServiceClientActivity> {
+    r.service_activity.with_mutex(|mut t: ServiceActivityTable| -> Option<ServiceClientActivity> {
+        let i: u64 = 0u64
+        while i < t.clients.len() {
+            if t.clients[i].service_id == service_id && t.clients[i].schema_id == schema_id {
+                return .Some(t.clients[i])
+            }
+            i += 1u64
+        }
+        .None
+    })
+}
+
+/// Latest action activity counters for one advertised action, if present.
+pub fn RunningNode.action_stats(
+    r: RunningNode,
+    action_id: u32,
+    schema_id: u64,
+) -> Option<ActionActivity> {
+    r.action_activity.with_mutex(|mut t: ActionActivityTable| -> Option<ActionActivity> {
+        ActionActivityTable.lookup(t, action_id, schema_id)
+    })
+}
+
+/// Current live parameter revision for this running node.
+pub fn RunningNode.param_version(r: RunningNode) -> u64 {
+    param_state_version(r.param_state)
+}
+
+/// Block until the parameter revision changes from `since` or timeout expires.
+/// Returns the latest revision (equal to `since` on timeout).
+pub fn RunningNode.param_wait_change(r: RunningNode, since: u64, timeout_ms: u64) -> u64 needs { std.sys.Clock } {
+    param_state_wait_change(r.param_state, since, timeout_ms)
 }
 
 /// Current canonical value of a declared runtime parameter, if present.

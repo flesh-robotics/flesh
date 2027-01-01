@@ -22,6 +22,7 @@ pub struct RecvArgs {
     pub fd: std.os.Fd,
     pub routes: Vec<SubRoute>,
     pub service_routes: Vec<ServiceRoute>,
+    pub action_routes: Vec<ActionRoute>,
     pub stop: Shared<std.sync.Atomic<u32>>,
 }
 
@@ -57,7 +58,7 @@ priv fn stop_requested(stop: Shared<std.sync.Atomic<u32>>) -> bool {
 }
 
 pub fn cleanup_recv_args(move args: RecvArgs) needs { std.sys.Net } {
-    let RecvArgs { fd, routes, service_routes, stop } = move args
+    let RecvArgs { fd, routes, service_routes, action_routes, stop } = move args
     std.sys.Net.close_quiet(move fd)
     Vec.drain_with<SubRoute>(move routes, |move r: SubRoute| {
         let SubRoute { tx, stats, .. } = move r
@@ -67,11 +68,14 @@ pub fn cleanup_recv_args(move args: RecvArgs) needs { std.sys.Net } {
     Vec.drain_with<ServiceRoute>(move service_routes, |move r: ServiceRoute| {
         std.sync.Sink.release(move r.sink)
     })
+    Vec.drain_with<ActionRoute>(move action_routes, |move r: ActionRoute| {
+        std.sync.Sink.release(move r.sink)
+    })
     Shared.release(move stop)
 }
 
 pub fn recv_loop(move args: RecvArgs) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
-    let RecvArgs { fd, routes, service_routes, stop } = move args
+    let RecvArgs { fd, routes, service_routes, action_routes, stop } = move args
     let poller: Option<std.sys.Poller> = try {
         .Some(std.sys.Poll.open()?)
     } catch {
@@ -79,7 +83,7 @@ pub fn recv_loop(move args: RecvArgs) needs { std.sys.Net, std.sys.Clock, std.sy
     }
     match poller {
         .None => {
-            cleanup_recv_args(RecvArgs { fd, routes, service_routes, stop })
+            cleanup_recv_args(RecvArgs { fd, routes, service_routes, action_routes, stop })
         }
         .Some(p) => {
             let raw = std.os.into_raw(move fd)
@@ -93,7 +97,7 @@ pub fn recv_loop(move args: RecvArgs) needs { std.sys.Net, std.sys.Clock, std.sy
             }
             if !registered {
                 try { std.sys.Poll.close(mut p)?; true } catch { _ => false }
-                cleanup_recv_args(RecvArgs { fd: owned, routes, service_routes, stop })
+                cleanup_recv_args(RecvArgs { fd: owned, routes, service_routes, action_routes, stop })
                 return
             }
             let recv_cap = HEADER_BYTES + MAX_SERVICE_PAYLOAD
@@ -133,6 +137,7 @@ pub fn recv_loop(move args: RecvArgs) needs { std.sys.Net, std.sys.Clock, std.sy
                                         info.addr,
                                         routes,
                                         service_routes,
+                                        action_routes,
                                     )
                                 }
                             },
@@ -142,7 +147,7 @@ pub fn recv_loop(move args: RecvArgs) needs { std.sys.Net, std.sys.Clock, std.sy
                 }
             }
             try { std.sys.Poll.close(mut p)?; true } catch { _ => false }
-            cleanup_recv_args(RecvArgs { fd: owned, routes, service_routes, stop })
+            cleanup_recv_args(RecvArgs { fd: owned, routes, service_routes, action_routes, stop })
         }
     }
 }
@@ -211,6 +216,7 @@ pub fn handle_datagram_with_services(
     addr: std.sys.SocketAddr,
     routes: Vec<SubRoute>,
     service_routes: Vec<ServiceRoute>,
+    action_routes: Vec<ActionRoute>,
 ) needs { std.sys.Clock } {
     let kind: Option<FrameKind> = try {
         .Some(parse_header(frame)?.kind)
@@ -233,8 +239,9 @@ pub fn handle_datagram_with_services(
                         while i < sr.len() && !sent {
                             if sr[i].service_id == h.topic_id && sr[i].schema_id == h.schema_id {
                                 let req = ServiceRawRequest {
+                                    tag: SERVICE_REQUEST_TAG,
                                     client_id: h.sender_id,
-                                    addr,
+                                    addr: addr.clone(),
                                     request_id: h.seq,
                                     payload: body.view_of()[1u64..].to_vec(),
                                 }
@@ -242,6 +249,42 @@ pub fn handle_datagram_with_services(
                                 sent = true
                             }
                             i += 1u64
+                        }
+                        if !sent {
+                            let ar = action_routes.view_of()
+                            let ai: u64 = 0u64
+                            while ai < ar.len() && !sent {
+                                if ar[ai].action_id == h.topic_id && ar[ai].schema_id == h.schema_id {
+                                    let req = ServiceRawRequest {
+                                        tag: SERVICE_REQUEST_TAG,
+                                        client_id: h.sender_id,
+                                        addr: addr.clone(),
+                                        request_id: h.seq,
+                                        payload: body.view_of()[1u64..].to_vec(),
+                                    }
+                                    let _ = ar[ai].sink.try_send(move req)
+                                    sent = true
+                                }
+                                ai += 1u64
+                            }
+                        }
+                    } else if body.len() >= 1u64 && body[0] == ACTION_CANCEL_TAG {
+                        let ar = action_routes.view_of()
+                        let ai: u64 = 0u64
+                        let sent = false
+                        while ai < ar.len() && !sent {
+                            if ar[ai].action_id == h.topic_id && ar[ai].schema_id == h.schema_id {
+                                let req = ServiceRawRequest {
+                                    tag: ACTION_CANCEL_TAG,
+                                    client_id: h.sender_id,
+                                    addr: addr.clone(),
+                                    request_id: h.seq,
+                                    payload: body.view_of()[1u64..].to_vec(),
+                                }
+                                let _ = ar[ai].sink.try_send(move req)
+                                sent = true
+                            }
+                            ai += 1u64
                         }
                     }
                 },

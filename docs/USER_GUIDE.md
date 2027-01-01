@@ -11,6 +11,7 @@ Working examples:
 - `flesh-examples` repo: `examples/talker_listener/` — publisher/subscriber
   pair, `.msg` definition, launch file and live parameter.
 - `examples/add_two_ints/` — `.srv` definition, service server and client.
+- `examples/countdown_action/` — `.action` definition, action server and client.
 
 ## 1. Package setup
 
@@ -263,6 +264,29 @@ Node code can read the current live values through the started node handle:
 `flesh param set talker rate_hz 10` changes its publish interval without a
 restart.
 
+For change-driven nodes:
+
+```blood
+let version = run.param_version()
+// ... later, blocks until the parameter revision changes or timeout expires
+let next = run.param_wait_change(version, 500u64)
+let rate = run.param_u64("rate_hz")   // read the new live value
+```
+
+`param_wait_change(since, timeout_ms)` returns the latest revision (equal to
+`since` on timeout), wakes immediately after any runtime `param set`, and can
+be used by multiple watchers. From the CLI:
+
+```sh
+flesh param watch talker rate_hz --count 1 --timeout-ms 5000
+```
+
+`param watch` prints the current value, then one line per observed change
+(default one change; `--count 0` watches until timeout/interrupt). `--timeout-ms`
+defaults to `0` (no deadline) for watch; a timeout before the requested number
+of changes exits 1. Node names/ids and namespaced names match like other param
+commands.
+
 ### Services
 
 Callbacks cannot cross Blood's OS-thread boundary, so service handlers are
@@ -330,6 +354,74 @@ if client.wait_for_service(5000u64) {
   id, resending the cached response on retransmits without rerunning the
   handler.
 
+### Actions
+
+Actions are defined in `actions/<Name>.action` with two `---` separators:
+Goal fields, Result fields, Feedback fields. `msgc` generates `<Name>Goal`,
+`<Name>Result`, `<Name>Feedback` structs and a `flesh.Action` implementation:
+
+```blood
+// actions/Countdown.action
+// u64 count
+// ---
+// u64 final
+// ---
+// u64 remaining
+```
+
+Server side:
+
+```blood
+priv struct CountdownHandler {}
+
+impl flesh.ActionHandler<countdown.CountdownGoal, countdown.CountdownResult, countdown.CountdownFeedback> for CountdownHandler {
+    fn handle(
+        move goal: countdown.CountdownGoal,
+        ctx: flesh.ActionContext<countdown.CountdownFeedback>,
+    ) -> flesh.ActionResult<countdown.CountdownResult> {
+        let i = 0u64
+        while i < goal.count {
+            if ctx.cancelled() {
+                return flesh.ActionResult {
+                    status: flesh.ActionStatus.Canceled,
+                    result: countdown.CountdownResult { final: i },
+                }
+            }
+            ctx.send_feedback(countdown.CountdownFeedback { remaining: goal.count - i })
+            i += 1u64
+        }
+        flesh.ActionResult {
+            status: flesh.ActionStatus.Succeeded,
+            result: countdown.CountdownResult { final: goal.count },
+        }
+    }
+}
+
+node.advertise_action<CountdownGoal, CountdownResult, CountdownFeedback, CountdownHandler>("countdown")?
+```
+
+Client side:
+
+```blood
+let client = node.create_action_client<CountdownGoal, CountdownResult, CountdownFeedback>("countdown")?
+if client.wait_for_action(5000u64) {
+    let call = client.call(CountdownGoal { count: 3u64 }, 3000u64)?
+    // call.outcome.status, call.outcome.result, call.feedbacks
+}
+```
+
+- `send_feedback` queues feedback (pure, callable from handlers); the action
+  worker transmits feedback frames and counts them.
+- `ctx.cancelled()` observes cancel frames sent by other clients; handlers
+  should poll it and return `ActionStatus.Canceled`. Results that complete
+  after a cancel request are still delivered with `Canceled` if the handler
+  did not already change the status.
+- Actions reuse the reliable service control transport with payload tags for
+  goal request, feedback, result and cancel; goal retries are deduplicated and
+  cached results are replayed. Handlers run concurrently per action through
+  the action worker's executor thread. `ActionClient.call` returns feedback
+  received while waiting plus the final result and status.
+
 ## 4. Wiring robots in deployment
 
 - Give each robot a distinct node name (ports and ids derive from it), or
@@ -340,10 +432,11 @@ if client.wait_for_service(5000u64) {
   list static peers in `FLESH_PEERS` (`host:control:bulk;...`).
 - Both sides must use the same message definition (same generated schema id),
   topic name and lane. Services likewise require matching combined service
-  schema ids; discovery metadata v4 advertises services, active clients and
-  server call counters so remote calls can select a matching server and
-  inspection can show client/activity visibility, while static peers without
-  discovery do not populate the service directory.
+  and action schema ids; discovery metadata v5 advertises services, active
+  service clients, server/service-client counters and latency, and actions
+  with goal/feedback/cancel activity so remote calls can select matching
+  servers and inspection can show client/activity visibility, while static
+  peers without discovery do not populate the service directory.
 
 ## 5. Advanced / low-level API
 
@@ -486,7 +579,9 @@ flesh launch talker_listener talker_listener --arg count=20 --arg rate_hz=10
   sequence, `env` and `params` are mappings.
 - `--arg name=value` overrides `arguments` defaults; `${name}` placeholders in
   scalar node values are substituted from those arguments. Undeclared
-  `--arg` names and unknown placeholders are errors.
+  `--arg` names, duplicate argument declarations and unknown placeholders are
+  errors. A `null` default marks an argument as required: launch fails before
+  building if no `--arg` supplies it.
 - Launch YAML supports mappings, sequences, inline flow sequences (`[...]`),
   comments, quoted/plain scalars, booleans, numbers and `null`; tabs,
   anchors/aliases, tags, block scalars, inline mappings and multi-document
@@ -503,12 +598,19 @@ flesh launch talker_listener talker_listener --arg count=20 --arg rate_hz=10
 - Launch v2 adds top-level `namespace` and `remappings` (a mapping `from: to`
   or sequence of `from:=to` strings), top-level `includes` (or singular
   `include`) with `{ package?, file|launch, args?, namespace?, remappings? }`,
-  and node `namespace`, `remappings`, `respawn` and `respawn_delay_ms`
-  (`respawn_delay` seconds also accepted). Included files resolve as
+  and node `namespace`, `remappings`, `respawn`, `respawn_delay_ms`,
+  `respawn_max`, `respawn_max_delay_ms`, `enabled` and
+  `on_exit: default|ignore|shutdown` (`respawn_delay` and
+  `respawn_max_delay` seconds also accepted). Included files resolve as
   `<package>/launch/<file>.yaml`; include cycles, duplicate fully-qualified
   labels, unknown fields and bad remaps/respawn values fail before spawning.
   Namespaces compose into `/a/b` paths; include and node remappings override
-  outer-scope rules for the same source.
+  outer-scope rules for the same source. `enabled` accepts a boolean or a
+  placeholder resolving to `true`/`false`; disabled nodes are skipped before
+  validation. `respawn_max` (0 = unlimited) limits restarts and restart delay
+  doubles per attempt up to `respawn_max_delay_ms` (default 30000 ms).
+  `on_exit: ignore` keeps siblings running regardless of exit code;
+  `on_exit: shutdown` stops siblings on any exit, including 0.
 - Each child gets `FLESH_NAMESPACE` and `FLESH_REMAPPINGS` when configured
   (overriding node `env` for those keys). In `respawn: true` mode a worker
   restarts an exited child after the delay while the launch is running; a
@@ -536,12 +638,16 @@ flesh topic list [DIR] [--timeout-ms N]
 flesh topic info <topic> [--timeout-ms N]
 flesh param get <name|id> <param-name> [--timeout-ms N]
 flesh param set <name|id> <param-name> <value> [--timeout-ms N]
+flesh param watch <name|id> <param-name> [--count N] [--timeout-ms N]
 flesh param list <name|id> [--timeout-ms N]
 flesh param dump <name|id> [--timeout-ms N]
 flesh service list [--timeout-ms N]
 flesh service type <service> [--timeout-ms N]
 flesh service info <service> [--timeout-ms N]
 flesh service call <service> <Package.Service> <json> [--timeout-ms N]
+flesh action list [--timeout-ms N]
+flesh action info <action> [--timeout-ms N]
+flesh action call <action> <Package.Action> <goal-json> [--timeout-ms N] [--cancel-after-ms N]
 
 # topic pub: <topic> <Message> <JSON fields> [flags]
 flesh topic pub chatter HelloMsg '{"seq": 1, "data": "hi"}' --count 1
@@ -578,7 +684,9 @@ flesh topic hz chatter --count 5
 - `flesh topic hz` flags: `--count N`, `--timeout-ms N`; prints average rate
   per received message.
 - `flesh topic pub`, `echo` and `hz` use the Flesh control-plane wire format;
-  `pub` supports control messages (message JSON), not bulk tensor topics.
+  `pub` supports control messages (message JSON), not bulk tensor topics;
+  `echo`/`hz` reject statically declared bulk/tensor topics with a clear
+  diagnostic directing users to tensor endpoints/bench tooling.
 - `flesh service list` groups active service participants by `(service, type,
   schema)` and prints SERVICE, TYPE, SCHEMA, SERVERS, CLIENTS and CALLS
   columns; empty output prints `No active services found`. Client-only
@@ -587,9 +695,10 @@ flesh topic hz chatter --count 5
   multiple type names are active; same type with differing schema ids still
   prints the type). `service info` shows the service id and one section per
   distinct `(type, schema)` group with active servers (name/id, host, control
-  port, call/retry counts and last caller) and active clients (node name/id,
-  host and control port). Calls are counted when a handler runs; retries are
-  deduplicated retransmits that replayed a cached response.
+  port, call/retry counts, last caller and last/max latency in microseconds)
+  and active clients (node name/id, host and control port, plus call/ok/error/
+  timeout/in-flight counters). Calls are counted when a handler runs; retries
+  are deduplicated retransmits that replayed a cached response.
 - `flesh service call` looks up the local `.srv` definition in the
   current/active workspaces, encodes the JSON request with the same rules as
   `topic pub`, discovers a matching server within the total `--timeout-ms`
@@ -597,9 +706,17 @@ flesh topic hz chatter --count 5
   line per response field (nothing for an empty response). Missing
   definitions, no server, schema mismatch, timeout or decode failures exit 1;
   usage errors exit 2.
+- `flesh action list` groups active action servers by `(action, type, schema)`
+  and prints ACTION, TYPE, SCHEMA, SERVERS, GOALS, FEEDBACKS and CANCELS.
+  `action info` shows each server node/id, host/port and goal/feedback/cancel
+  activity including last caller. `action call` looks up the local `.action`
+  definition, encodes goal JSON, waits for a matching server, prints
+  `feedback:` blocks as they arrive, then `status: <Succeeded|Canceled|Aborted|
+  Rejected>` and result fields. `--cancel-after-ms N` sends a cancel frame
+  after N ms from goal start while continuing to wait for the final result.
 - Nodes with declared parameters advertise the built-in
   `flesh/set_parameter` (`flesh.SetParameter`) service in discovery metadata
-  v4; `flesh param set` targets that node-specific service and prints
+  v5; `flesh param set` targets that node-specific service and prints
   `<name> = <canonical value>`.
 
 ## 9. Shell completion
@@ -623,21 +740,24 @@ flesh completion fish > ~/.config/fish/completions/flesh.fish
 
 Completion is dynamic: it completes
 commands and subcommands (`list`, `pub`, `echo`, `hz`, `info`, `launch`,
-`param`, `service`, ...), run packages/nodes, launch packages/files and build
-flags, flagged option values (`--lane critical|best-effort`), message names
+`param`, `service`, `action`, ...), run packages/nodes, launch packages/files
+and build flags, flagged option values (`--lane critical|best-effort`,
+`--cancel-after-ms`), message names
 for `topic pub` filtered to the selected active topic's message type/schema
 (or its static declared type when no live schema is cached), active topic
 names for `topic pub/echo/hz/info` (active discovery/observed topics only,
 not uncreated source declarations), active node names/ids for
 `node info`/`param`, active
-parameter names for `param get/set`, active service names for
-`service type/info/call`, local `Package.Service` names for the second
-`service call` argument (active metadata from the live discovery cache), and
-a full editable JSON request template for `topic pub` and `service call`
-when tabbing right after the message/type (for example
-`'{"a": 0, "b": 0}'`), plus partial JSON field/boolean completion using the
-local `.msg`/`.srv` definitions (including nested message fields and arrays
-of messages). Empty JSON value slots offer scalar placeholders (`0`, `""`,
+parameter names for `param get/set/watch`, active service names for
+`service type/info/call`, active action names and local `Package.Action`
+types for `action info/call`, local `Package.Service` names for the second
+`service call` argument (active metadata from the live discovery cache,
+including client-only services and actions), and a full editable JSON request
+template for `topic pub`, `service call` and `action call` when tabbing right
+after the message/service/action type (for example `'{"a": 0, "b": 0}'`),
+plus partial JSON field/boolean completion using the local `.msg`/`.srv`/
+`.action` definitions (including nested message fields and arrays of
+messages). Empty JSON value slots offer scalar placeholders (`0`, `""`,
 `true`/`false`) and container starts (`{`, `[`), so nested objects and arrays
 can be completed step by step. JSON completion keeps arguments inside single
 quotes in bash, e.g. `'{"a": 2}'`.

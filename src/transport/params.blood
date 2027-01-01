@@ -254,3 +254,39 @@ pub fn param_state_lookup(
         }
     })
 }
+
+/// Current monotonic revision of the live parameter state.
+pub fn param_state_version(state: Shared<std.sync.Mutex<ParamState>>) -> u64 {
+    state.with_mutex(|mut s: ParamState| -> u64 { s.version })
+}
+
+/// Wait until the parameter revision differs from `since` or timeout expires.
+/// Returns the latest revision (equal to `since` on timeout).
+pub fn param_state_wait_change(
+    state: Shared<std.sync.Mutex<ParamState>>,
+    since: u64,
+    timeout_ms: u64,
+) -> u64 needs { std.sys.Clock } {
+    let start = monotonic_ns()
+    let deadline = std.u64.saturating_add(start, std.u64.saturating_mul(timeout_ms, 1_000_000u64))
+    let running = true
+    let result: u64 = since
+    while running {
+        result = param_state_version(state)
+        if result != since {
+            running = false
+        } else {
+            let now = monotonic_ns()
+            if now >= deadline {
+                running = false
+            } else {
+                let remain = deadline - now
+                let sleep_ns = if remain < 5_000_000u64 { remain } else { 5_000_000u64 }
+                if sleep_ns > 0u64 {
+                    std.time.sleep(std.time.nanos(sleep_ns))
+                }
+            }
+        }
+    }
+    result
+}

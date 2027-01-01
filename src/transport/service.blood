@@ -17,6 +17,7 @@ pub struct ServiceServerEntry {
     pub host: str,
     pub control_port: u16,
     pub services: Vec<ServiceMeta>,
+    pub actions: Vec<ActionMeta>,
 }
 
 pub struct ServiceDirectory {
@@ -49,7 +50,101 @@ pub fn ServiceDirectory.update_server(
         host: host.clone(),
         control_port,
         services,
+        actions: Vec.new<ActionMeta>(),
     })
+}
+
+pub fn ServiceDirectory.update_actions(
+    mut d: ServiceDirectory,
+    robot_id: u64,
+    host: str,
+    control_port: u16,
+    move actions: Vec<ActionMeta>,
+) {
+    let i: u64 = 0u64
+    while i < d.entries.len() {
+        if d.entries[i].robot_id == robot_id {
+            d.entries[i].host = host.clone()
+            d.entries[i].control_port = control_port
+            d.entries[i].actions = actions
+            return
+        }
+        i += 1u64
+    }
+    d.entries.push(ServiceServerEntry {
+        robot_id,
+        host: host.clone(),
+        control_port,
+        services: Vec.new<ServiceMeta>(),
+        actions,
+    })
+}
+
+pub fn ServiceDirectory.find_matching_action(
+    d: view ServiceDirectory,
+    action_id: u32,
+    schema_id: u64,
+) -> Option<ServiceEndpoint> {
+    let best_idx: Option<u64> = .None
+    let best_id: u64 = 0u64
+    let ev = d.entries.view_of()
+    let ei: u64 = 0u64
+    while ei < ev.len() {
+        let acts = ev[ei].actions.view_of()
+        let ai: u64 = 0u64
+        while ai < acts.len() {
+            if acts[ai].action_id == action_id && acts[ai].schema_id == schema_id {
+                let rid = ev[ei].robot_id
+                match best_idx {
+                    .None => {
+                        best_idx = .Some(ei)
+                        best_id = rid
+                    },
+                    .Some(_) => {
+                        if rid < best_id {
+                            best_idx = .Some(ei)
+                            best_id = rid
+                        }
+                    },
+                }
+            }
+            ai += 1u64
+        }
+        ei += 1u64
+    }
+    match best_idx {
+        .Some(idx) => .Some(ServiceEndpoint {
+            robot_id: ev[idx].robot_id,
+            host: ev[idx].host.clone(),
+            control_port: ev[idx].control_port,
+        }),
+        .None => .None,
+    }
+}
+
+pub fn ServiceDirectory.action_server_matches(
+    d: view ServiceDirectory,
+    robot_id: u64,
+    action_id: u32,
+    schema_id: u64,
+) -> bool {
+    let ev = d.entries.view_of()
+    let ei: u64 = 0u64
+    while ei < ev.len() {
+        if ev[ei].robot_id == robot_id {
+            let acts = ev[ei].actions.view_of()
+            let ai: u64 = 0u64
+            while ai < acts.len() {
+                if acts[ai].action_id == action_id && acts[ai].schema_id == schema_id {
+                    return true
+                }
+                ai += 1u64
+            }
+            return false
+        }
+        ei += 1u64
+    }
+    false
 }
 
 pub fn ServiceDirectory.remove_server(mut d: ServiceDirectory, robot_id: u64) -> bool {
@@ -173,6 +268,7 @@ pub fn ServiceDirectory.mismatch_schema(
 }
 
 pub struct ServiceRawRequest {
+    pub tag: u8,
     pub client_id: u64,
     pub addr: std.sys.SocketAddr,
     pub request_id: u64,
@@ -327,7 +423,9 @@ pub fn service_worker_loop<
                             }
                             match decoded {
                                 .Some(request) => {
+                                    let t0 = monotonic_ns()
                                     let response = ServiceHandler.handle<H>(move request)
+                                    let dt = monotonic_ns() - t0
                                     let _ = activity.with_mutex(|mut t: ServiceActivityTable| -> bool {
                                         ServiceActivityTable.record(
                                             mut t,
@@ -335,6 +433,12 @@ pub fn service_worker_loop<
                                             schema_id,
                                             req.client_id,
                                             false,
+                                        )
+                                        ServiceActivityTable.record_latency(
+                                            mut t,
+                                            service_id,
+                                            schema_id,
+                                            dt,
                                         )
                                         true
                                     })
@@ -394,6 +498,7 @@ pub struct ServiceClient<Req, Resp> {
     pub self_id: u64,
     pub directory: Shared<std.sync.Mutex<ServiceDirectory>>,
     pub next_request_id: Shared<std.sync.Atomic<u64>>,
+    pub activity: Shared<std.sync.Mutex<ServiceActivityTable>>,
     priv _request: Option<Req>,
     priv _response: Option<Resp>,
 }
@@ -408,6 +513,7 @@ pub struct ServiceCall<Resp: std.Storable + std.Portable> {
 pub fn ServiceClient.release<Req, Resp>(move c: ServiceClient<Req, Resp>) {
     Shared.release_mutex(move c.directory)
     Shared.release_atomic(move c.next_request_id)
+    Shared.release_mutex(move c.activity)
 }
 
 pub fn ServiceClient.wait_for_service<Req, Resp>(
@@ -644,11 +750,22 @@ priv fn service_call_impl<Req: bind.Pack, Resp: bind.Pack>(
     }
 }
 
+priv fn service_call_outcome_tag(error: ServiceError) -> u8 {
+    match error {
+        ServiceError.Timeout => 1u8,
+        _ => 2u8,
+    }
+}
+
 pub fn ServiceClient.call<Req: bind.Pack + std.Storable + std.Portable, Resp: bind.Pack + std.Storable + std.Portable>(
     c: ServiceClient<Req, Resp>,
     move request: Req,
     timeout_ms: u64,
 ) -> Resp needs { std.sys.Net, std.sys.Clock } fails { ServiceError } {
+    let _ = c.activity.with_mutex(|mut t: ServiceActivityTable| -> bool {
+        ServiceActivityTable.client_begin(mut t, c.service_id, c.schema_id)
+        true
+    })
     let cancel = Shared.new_atomic<u32>(0u32)
     let outcome: ServiceCallResult<Resp> = try {
         .Ok { value: service_call_impl(
@@ -666,8 +783,21 @@ pub fn ServiceClient.call<Req: bind.Pack + std.Storable + std.Portable, Resp: bi
     }
     Shared.release_atomic(move cancel)
     match outcome {
-        .Ok { value } => value,
-        .Err { error } => fail error,
+        .Ok { value } => {
+            let _ = c.activity.with_mutex(|mut t: ServiceActivityTable| -> bool {
+                ServiceActivityTable.client_finish(mut t, c.service_id, c.schema_id, 0u8)
+                true
+            })
+            value
+        },
+        .Err { error } => {
+            let tag = service_call_outcome_tag(error)
+            let _ = c.activity.with_mutex(|mut t: ServiceActivityTable| -> bool {
+                ServiceActivityTable.client_finish(mut t, c.service_id, c.schema_id, tag)
+                true
+            })
+            fail error
+        },
     }
 }
 
@@ -680,6 +810,7 @@ priv struct ServiceCallWorkerArgs<Req: std.Storable + std.Portable, Resp: std.St
     request: Req,
     timeout_ms: u64,
     cancel: Shared<std.sync.Atomic<u32>>,
+    activity: Shared<std.sync.Mutex<ServiceActivityTable>>,
     result: std.sync.Sink<ServiceCallResult<Resp>>,
 }
 
@@ -695,6 +826,7 @@ priv fn service_call_worker<Req: bind.Pack + std.Storable + std.Portable, Resp: 
         request,
         timeout_ms,
         cancel,
+        activity,
         result,
     } = move args
     let outcome: ServiceCallResult<Resp> = try {
@@ -711,11 +843,20 @@ priv fn service_call_worker<Req: bind.Pack + std.Storable + std.Portable, Resp: 
     } catch {
         e => .Err { error: e },
     }
+    let tag: u8 = match outcome {
+        .Ok { .. } => 0u8,
+        .Err { error } => service_call_outcome_tag(error),
+    }
+    let _ = activity.with_mutex(|mut t: ServiceActivityTable| -> bool {
+        ServiceActivityTable.client_finish(mut t, service_id, schema_id, tag)
+        true
+    })
     let _ = std.sync.Sink.send(result, outcome)
     std.sync.Sink.release(move result)
     Shared.release_mutex(move directory)
     Shared.release_atomic(move next_request_id)
     Shared.release_atomic(move cancel)
+    Shared.release_mutex(move activity)
 }
 
 pub fn ServiceClient.call_async<Req: bind.Pack + std.Storable + std.Portable, Resp: bind.Pack + std.Storable + std.Portable>(
@@ -726,6 +867,10 @@ pub fn ServiceClient.call_async<Req: bind.Pack + std.Storable + std.Portable, Re
     let ch = std.sync.Channel.new<ServiceCallResult<Resp>>(1u64)
     let sink = std.sync.Channel.sink(ch)
     let cancel = Shared.new_atomic<u32>(0u32)
+    let _ = c.activity.with_mutex(|mut t: ServiceActivityTable| -> bool {
+        ServiceActivityTable.client_begin(mut t, c.service_id, c.schema_id)
+        true
+    })
     let args = ServiceCallWorkerArgs {
         service_id: c.service_id,
         schema_id: c.schema_id,
@@ -735,6 +880,7 @@ pub fn ServiceClient.call_async<Req: bind.Pack + std.Storable + std.Portable, Re
         request,
         timeout_ms,
         cancel: Shared.share(cancel),
+        activity: Shared.share(c.activity),
         result: sink,
     }
     match std.sys.Thread.spawn(move args, { move a => service_call_worker(move a) }) {
@@ -751,13 +897,21 @@ pub fn ServiceClient.call_async<Req: bind.Pack + std.Storable + std.Portable, Re
                 directory,
                 next_request_id,
                 cancel: worker_cancel,
+                activity: worker_activity,
+                service_id,
+                schema_id,
                 result,
                 ..
             } = move arg
+            let _ = worker_activity.with_mutex(|mut t: ServiceActivityTable| -> bool {
+                ServiceActivityTable.client_finish(mut t, service_id, schema_id, 2u8)
+                true
+            })
             std.sync.Sink.release(move result)
             Shared.release_mutex(move directory)
             Shared.release_atomic(move next_request_id)
             Shared.release_atomic(move worker_cancel)
+            Shared.release_mutex(move worker_activity)
             std.sync.Channel.release(move ch)
             Shared.release_atomic(move cancel)
             fail ServiceError.SendFailed

@@ -34,35 +34,43 @@ CPU, with 47/47 tests passing.
 
 Discovery keeps its original 18-byte beacon datagram (`FLBE`, version 1)
 with kind, robot id, control port and bulk port. Each node also sends a
-separate metadata datagram (`FLMD`, version 4) on the same discovery port and
+separate metadata datagram (`FLMD`, version 5) on the same discovery port and
 interval, multicast and unicast to learned beacon sources. It carries the
 node name, robot id, a list of declared topics (flags for published and/or
 subscribed, lane tag, topic id, schema id and topic name), declared node
 parameters (name, type tag and canonical value), advertised services
 (service id, combined schema id, service name and type name), advertised
-service clients (service id, schema id, service name and type name), and
-server activity per service (calls, deduplicated retries and last caller robot
-id). Parameter entries are bounded: at most 32 parameters per node, 64-byte
-names, 256-byte values, a 4096-byte parameter section; service entries are
-bounded to 32 services, 64-byte names, 128-byte type names and a 4096-byte
-service section; client entries are bounded to 32 clients, 64-byte names,
-128-byte type names and a 4096-byte client section; activity entries are
-bounded to 32; the total metadata packet is at most 8192 bytes. Getters and
-`Node.start` fail rather than truncating or splitting metadata. All discovery
-receive buffers are 8192 bytes.
+service clients (service id, schema id, service name and type name), server
+activity per service (calls, deduplicated retries, last caller robot id and
+last/max latency microseconds), advertised actions (action id, combined
+schema id, name and type name), action activity per action (goals, feedbacks,
+cancels and last caller id), and client-side service call counters (attempts,
+successes, failures, timeouts and in-flight calls). Parameter entries are
+bounded: at most 32 parameters per node, 64-byte names, 256-byte values, a
+4096-byte parameter section; service entries are bounded to 32 services,
+64-byte names, 128-byte type names and a 4096-byte service section; client
+entries are bounded to 32 clients, 64-byte names, 128-byte type names and a
+4096-byte client section; service activity, action activity and client
+activity entries are bounded to 32 each; actions are bounded to 32 entries,
+64-byte names, 128-byte type names and a 4096-byte action section; the total
+metadata packet is at most 8192 bytes. Getters and `Node.start` fail rather
+than truncating or splitting metadata. All discovery receive buffers are
+8192 bytes.
 
-Version 4 decoders accept version 1 metadata packets (empty parameters,
-services, clients and activity), version 2 packets (topics and parameters),
-and version 3 packets (services, empty clients/activity). Version 2 and
-version 3 decoders reject version 4 metadata as a bad version while the legacy
-beacon layout remains unchanged, so they still see peers; there is no dual
-emission.
+Version 5 decoders accept version 1 metadata packets (empty parameters,
+services, clients, activity and actions), version 2 packets (topics and
+parameters), version 3 packets (services, empty clients/activity/actions), and
+version 4 packets (36-byte activity entries, empty actions/client activity).
+Version 2, 3 and 4 decoders reject version 5 metadata as a bad version while
+the legacy beacon layout remains unchanged, so they still see peers; there is
+no dual emission.
 Malformed or unknown metadata is ignored. `BYE` beacons and expiry still
 remove a stopped node immediately, including its service directory entries.
 The `flesh` CLI consumes this live metadata for `node list/info`, `topic
-list/info`, `param get/list/dump`, `service list/type/info/call` and active
-completion candidates, including bulk/tensor topics, services, service clients,
-activity counters, parameters and nodes with custom `FLESH_ROBOT_ID` values.
+list/info`, `param get/set/watch/list/dump`, `service list/type/info/call`, `action
+list/info/call` and active completion candidates, including bulk/tensor
+topics, services, service clients and counters, actions and action activity,
+parameters and nodes with custom `FLESH_ROBOT_ID` values.
 
 ## Services transport
 
@@ -100,12 +108,32 @@ id (same hash as topic ids), combined service schema id, client request id
   `flesh/set_parameter` service of type `flesh.SetParameter`. It shares the
   service worker/cache/shutdown machinery, updates the shared runtime
   `ParamState` (canonicalized per declared type), and increments a version.
-  The discovery thread re-encodes `FLMD` v4 metadata immediately when that
+  The discovery thread re-encodes `FLMD` v5 metadata immediately when that
   version changes (as well as on its 1 s beacon cadence), so live parameter
-  values propagate to `param get/list/dump` without restarting the node.
-  Service workers update a shared activity table on each handled request and
-  cached retry, and discovery snapshots it into the metadata activity section
-  on every announcement.
+  values propagate to `param get/list/dump/watch` without restarting the node.
+  Service workers update server call/retry/latency counters and clients update
+  call/success/failure/timeout/in-flight counters in the shared activity
+  table; discovery snapshots it into the metadata activity and client-activity
+  sections on every announcement.
+
+## Actions transport
+
+Actions reuse the UDP control port and `FrameKind.Service`/`Lane.Service`
+frames with wrapper tags in the payload body: `1` goal request, `3` feedback,
+`4` result, `5` cancel. Goal requests carry the action's combined schema id
+and a non-zero request id; feedback frames carry the feedback message schema
+id and the same request id; result frames carry the action schema id and
+`status` byte (`1 Succeeded`, `2 Canceled`, `3 Aborted`, `4 Rejected`)
+followed by the packed result; cancel frames carry tag `5` and the request id.
+The platform handles each goal with a dedicated handler thread so multiple
+goals and cancels can be processed concurrently. Handlers are pure static
+`ActionHandler` implementations: `ctx.send_feedback(...)` queues packed
+feedback that the action worker transmits with the action activity counters,
+and `ctx.cancelled()` observes cancel frames. Action server metadata is
+advertised in `FLMD` v5 and selected by combined schema id; goal retries are
+deduplicated by `(client id, source address, request id)` and cached results
+are replayed. `ActionClient.call` collects feedback frames and returns the
+final `ActionResult` plus feedback values.
 
 ## Same-host shared memory (FFI, implemented)
 

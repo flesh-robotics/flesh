@@ -45,8 +45,8 @@ block the worker's cache/shutdown path.
 
 The discovery thread no longer sends one fixed metadata byte string. It
 holds the shared `ParamState` plus the node's immutable name, topics,
-services, clients and service activity table, and re-encodes `FLMD` metadata
-v4:
+services, clients, service activity table, actions and action activity table,
+and re-encodes `FLMD` metadata v5:
 
 - on the normal 1 s beacon cadence, and
 - immediately when `ParamState.version` changes (checked each 1 ms discovery
@@ -74,6 +74,21 @@ shared state reference; workers release theirs when joined.
 - `param get/list/dump` continue reading live discovery metadata and now show
   updated values; the active completion cache remains keyed by parameter
   names.
+
+## Parameter watch API and CLI
+
+`ParamState.version` also powers a blocking watch API:
+
+- `RunningNode.param_version()` returns the current revision.
+- `RunningNode.param_wait_change(since, timeout_ms)` polls the shared state
+  every few milliseconds until the revision differs from `since` or the
+  timeout expires, returning the latest revision. Multiple waiters can watch
+  the same state; a `param set` wakes all of them.
+- `flesh param watch <node> <param> [--count N] [--timeout-ms N]` observes
+  discovery metadata, prints the initial canonical value, then prints each
+  changed value until `--count` changes (default 1; 0 = until timeout/interrupt)
+  or the optional timeout expires. It uses the same node-name/id resolution as
+  other param commands and exits 1 on timeout or missing node/parameter.
 
 ## Testing
 

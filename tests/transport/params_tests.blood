@@ -194,8 +194,14 @@ test "builtin parameter service updates declared parameters" {
         assert run.param_str("label") == .Some("arm".clone())
         assert run.param_value("label") == .Some("arm".clone())
         assert run.param_u64("absent") == .None
+        let v0 = run.param_version()
+        assert run.param_wait_change(v0, 10u64) == v0
         let ok1 = client.call(SetParameterRequest { name: "rate_hz".clone(), value: "25".clone() }, 1000u64)?
         assert ok1.ok && ok1.value == "25" && ok1.error == ""
+        let v1 = run.param_version()
+        assert v1 > v0
+        assert run.param_wait_change(v0, 100u64) == v1
+        assert run.param_wait_change(v1, 10u64) == v1
         let ok2 = client.call(SetParameterRequest { name: "enabled".clone(), value: "false".clone() }, 1000u64)?
         assert ok2.ok && ok2.value == "false"
         let ok3 = client.call(SetParameterRequest { name: "offset".clone(), value: "-7".clone() }, 1000u64)?

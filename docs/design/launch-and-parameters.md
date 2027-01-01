@@ -1,6 +1,6 @@
 # Launch files and node parameters — design
 
-Status: implemented
+Status: implemented (with launch v2 refinements)
 Date: 2027-01-01
 Repositories: `flesh`, `flesh-tools`, `flesh-examples`
 
@@ -298,3 +298,24 @@ flesh param dump <node-name|id> [--timeout-ms N]
   completion for new commands/options.
 - Examples CI: `flesh launch list talker_listener`, run the launch example,
   and inspect `flesh param get/list/dump` against live nodes in the smoke test.
+
+
+## Launch v2 refinements
+
+Implemented after live parameters:
+
+- Node `enabled`: literal boolean or scalar/placeholder resolving to
+  `true`/`false`; disabled nodes are filtered before duplicate-label checks and
+  builds, and a launch file must enable at least one node.
+- Launch argument validation: duplicate argument names are rejected; an
+  argument with a `null` default is required and must be supplied with
+  `--arg`, otherwise validation fails before building.
+- Respawn policy: `respawn_max` limits restarts (0/absent = unlimited) and the
+  restart delay doubles per attempt from `respawn_delay_ms` up to
+  `respawn_max_delay_ms` (default 30000 ms; second-based aliases accepted).
+- Exit policy: `on_exit: default|ignore|shutdown`; default keeps the original
+  nonzero-stops-siblings behavior, `ignore` ignores exit codes, and `shutdown`
+  stops siblings on any exit (including 0) while preserving the exit status.
+- Parameter watch integrates with the same launch/parameter environment:
+  `flesh param set` changes are observable through `param watch` and
+  `RunningNode.param_wait_change`.

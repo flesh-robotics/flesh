@@ -58,14 +58,32 @@ pub struct ServiceActivity {
     pub calls: u64,
     pub retries: u64,
     pub last_client_id: u64,
+    pub last_latency_us: u64,
+    pub max_latency_us: u64,
+}
+
+/// Client-side call counters advertised by a node in discovery metadata.
+@derive(Copy, std.Eq, std.Show)
+pub struct ServiceClientActivity {
+    pub service_id: u32,
+    pub schema_id: u64,
+    pub attempts: u64,
+    pub successes: u64,
+    pub failures: u64,
+    pub timeouts: u64,
+    pub inflight: u64,
 }
 
 pub struct ServiceActivityTable {
     entries: Vec<ServiceActivity>,
+    clients: Vec<ServiceClientActivity>,
 }
 
 pub fn ServiceActivityTable.new() -> ServiceActivityTable {
-    ServiceActivityTable { entries: Vec.new<ServiceActivity>() }
+    ServiceActivityTable {
+        entries: Vec.new<ServiceActivity>(),
+        clients: Vec.new<ServiceClientActivity>(),
+    }
 }
 
 pub fn ServiceActivityTable.record(
@@ -95,6 +113,8 @@ pub fn ServiceActivityTable.record(
             calls: 0u64,
             retries: 1u64,
             last_client_id: 0u64,
+            last_latency_us: 0u64,
+            max_latency_us: 0u64,
         })
     } else {
         t.entries.push(ServiceActivity {
@@ -103,8 +123,39 @@ pub fn ServiceActivityTable.record(
             calls: 1u64,
             retries: 0u64,
             last_client_id: client_id,
+            last_latency_us: 0u64,
+            max_latency_us: 0u64,
         })
     }
+}
+
+pub fn ServiceActivityTable.record_latency(
+    mut t: ServiceActivityTable,
+    service_id: u32,
+    schema_id: u64,
+    latency_ns: u64,
+) {
+    let us = latency_ns / 1_000u64
+    let i: u64 = 0u64
+    while i < t.entries.len() {
+        if t.entries[i].service_id == service_id && t.entries[i].schema_id == schema_id {
+            t.entries[i].last_latency_us = us
+            if us > t.entries[i].max_latency_us {
+                t.entries[i].max_latency_us = us
+            }
+            return
+        }
+        i += 1u64
+    }
+    t.entries.push(ServiceActivity {
+        service_id,
+        schema_id,
+        calls: 0u64,
+        retries: 0u64,
+        last_client_id: 0u64,
+        last_latency_us: us,
+        max_latency_us: us,
+    })
 }
 
 pub fn ServiceActivityTable.snapshot(t: view ServiceActivityTable) -> Vec<ServiceActivity> {
@@ -126,6 +177,83 @@ pub fn ServiceActivityTable.lookup(
     while i < t.entries.len() {
         if t.entries[i].service_id == service_id && t.entries[i].schema_id == schema_id {
             return .Some(t.entries[i])
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn ServiceActivityTable.client_begin(
+    mut t: ServiceActivityTable,
+    service_id: u32,
+    schema_id: u64,
+) {
+    let i: u64 = 0u64
+    while i < t.clients.len() {
+        if t.clients[i].service_id == service_id && t.clients[i].schema_id == schema_id {
+            t.clients[i].attempts += 1u64
+            t.clients[i].inflight += 1u64
+            return
+        }
+        i += 1u64
+    }
+    t.clients.push(ServiceClientActivity {
+        service_id,
+        schema_id,
+        attempts: 1u64,
+        successes: 0u64,
+        failures: 0u64,
+        timeouts: 0u64,
+        inflight: 1u64,
+    })
+}
+
+/// outcome: 0 = success, 1 = timeout, 2 = other failure.
+pub fn ServiceActivityTable.client_finish(
+    mut t: ServiceActivityTable,
+    service_id: u32,
+    schema_id: u64,
+    outcome: u8,
+) {
+    let i: u64 = 0u64
+    while i < t.clients.len() {
+        if t.clients[i].service_id == service_id && t.clients[i].schema_id == schema_id {
+            if t.clients[i].inflight > 0u64 {
+                t.clients[i].inflight -= 1u64
+            }
+            if outcome == 0u8 {
+                t.clients[i].successes += 1u64
+            } else if outcome == 1u8 {
+                t.clients[i].failures += 1u64
+                t.clients[i].timeouts += 1u64
+            } else {
+                t.clients[i].failures += 1u64
+            }
+            return
+        }
+        i += 1u64
+    }
+}
+
+pub fn ServiceActivityTable.client_snapshot(t: view ServiceActivityTable) -> Vec<ServiceClientActivity> {
+    let out = Vec.with_capacity<ServiceClientActivity>(t.clients.len())
+    let i: u64 = 0u64
+    while i < t.clients.len() {
+        out.push(t.clients[i])
+        i += 1u64
+    }
+    out
+}
+
+pub fn ServiceActivityTable.client_lookup(
+    t: view ServiceActivityTable,
+    service_id: u32,
+    schema_id: u64,
+) -> Option<ServiceClientActivity> {
+    let i: u64 = 0u64
+    while i < t.clients.len() {
+        if t.clients[i].service_id == service_id && t.clients[i].schema_id == schema_id {
+            return .Some(t.clients[i])
         }
         i += 1u64
     }

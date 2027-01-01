@@ -22,6 +22,8 @@ test "metadata v4 carries services clients and activity and enforces service lim
         calls: 3u64,
         retries: 1u64,
         last_client_id: 77u64,
+        last_latency_us: 15u64,
+        max_latency_us: 40u64,
     })
     let meta = NodeMeta {
         name: "server",
@@ -31,9 +33,12 @@ test "metadata v4 carries services clients and activity and enforces service lim
         services,
         clients,
         activity,
+        actions: Vec.new<ActionMeta>(),
+        action_activity: Vec.new<ActionActivity>(),
+        client_activity: Vec.new<ServiceClientActivity>(),
     }
     let bytes = encode_metadata(meta)?
-    assert bytes[4] == 4u8
+    assert bytes[4] == 5u8
     let got = decode_metadata(bytes.view_of())?
     assert got.services.len() == 1u64
     let sv = got.services.view_of()
@@ -49,9 +54,10 @@ test "metadata v4 carries services clients and activity and enforces service lim
     let av = got.activity.view_of()
     assert av[0].service_id == 0x11223344u32 && av[0].schema_id == 0xABCDEF0123456789u64
     assert av[0].calls == 3u64 && av[0].retries == 1u64 && av[0].last_client_id == 77u64
+    assert av[0].last_latency_us == 15u64 && av[0].max_latency_us == 40u64
 
     // v3 metadata without clients/activity still decodes.
-    let v4_services = encode_metadata(NodeMeta {
+    let v5_empty = encode_metadata(NodeMeta {
         name: "server",
         robot_id: 42u64,
         topics: Vec.new<TopicMeta>(),
@@ -59,11 +65,14 @@ test "metadata v4 carries services clients and activity and enforces service lim
         services: Vec.new<ServiceMeta>(),
         clients: Vec.new<ServiceClientMeta>(),
         activity: Vec.new<ServiceActivity>(),
+        actions: Vec.new<ActionMeta>(),
+        action_activity: Vec.new<ActionActivity>(),
+        client_activity: Vec.new<ServiceClientActivity>(),
     })?
-    let v3 = Vec.with_capacity_u8(v4_services.len() - 4u64)
+    let v3 = Vec.with_capacity_u8(v5_empty.len() - 10u64)
     let vi: u64 = 0u64
-    while vi < v4_services.len() - 4u64 {
-        v3.push(v4_services[vi])
+    while vi < v5_empty.len() - 10u64 {
+        v3.push(v5_empty[vi])
         vi += 1u64
     }
     v3[4] = 3u8
@@ -90,6 +99,9 @@ test "metadata v4 carries services clients and activity and enforces service lim
             services: too_many,
             clients: Vec.new<ServiceClientMeta>(),
             activity: Vec.new<ServiceActivity>(),
+            actions: Vec.new<ActionMeta>(),
+            action_activity: Vec.new<ActionActivity>(),
+            client_activity: Vec.new<ServiceClientActivity>(),
         })?
         false
     } catch { MetadataError.TooLarge => true, _ => false })
@@ -110,6 +122,9 @@ test "metadata v4 carries services clients and activity and enforces service lim
             services: long_type,
             clients: Vec.new<ServiceClientMeta>(),
             activity: Vec.new<ServiceActivity>(),
+            actions: Vec.new<ActionMeta>(),
+            action_activity: Vec.new<ActionActivity>(),
+            client_activity: Vec.new<ServiceClientActivity>(),
         })?
         false
     } catch { MetadataError.TooLarge => true, _ => false })
@@ -161,6 +176,25 @@ impl ServiceHandler<AddReq, AddResp> for AddHandler {
     fn handle(move req: AddReq) -> AddResp {
         AddResp { sum: req.a + req.b }
     }
+}
+
+test "service activity records latency and client counters" {
+    let table = ServiceActivityTable.new()
+    ServiceActivityTable.record(mut table, 7u32, 8u64, 9u64, false)
+    ServiceActivityTable.record_latency(mut table, 7u32, 8u64, 12_500u64)
+    let got = ServiceActivityTable.lookup(table, 7u32, 8u64)
+    assert got is .Some(a0) && a0.last_latency_us == 12u64 && a0.max_latency_us == 12u64
+    ServiceActivityTable.record_latency(mut table, 7u32, 8u64, 5_000u64)
+    let got2 = ServiceActivityTable.lookup(table, 7u32, 8u64)
+    assert got2 is .Some(a1) && a1.last_latency_us == 5u64 && a1.max_latency_us == 12u64
+    ServiceActivityTable.client_begin(mut table, 7u32, 8u64)
+    ServiceActivityTable.client_begin(mut table, 7u32, 8u64)
+    let c0 = ServiceActivityTable.client_lookup(table, 7u32, 8u64)
+    assert c0 is .Some(ca0) && ca0.attempts == 2u64 && ca0.inflight == 2u64
+    ServiceActivityTable.client_finish(mut table, 7u32, 8u64, 0u8)
+    ServiceActivityTable.client_finish(mut table, 7u32, 8u64, 1u8)
+    let c1 = ServiceActivityTable.client_lookup(table, 7u32, 8u64)
+    assert c1 is .Some(ca1) && ca1.successes == 1u64 && ca1.failures == 1u64 && ca1.timeouts == 1u64 && ca1.inflight == 0u64
 }
 
 test "service call round-trips through a local server with discovery disabled" {
@@ -264,6 +298,13 @@ test "service activity tracks calls retries and caller" {
         match run.service_stats(sid, schema) {
             .Some(a) => {
                 assert a.calls == 2u64 && a.retries == 0u64 && a.last_client_id == 9015u64
+            },
+            .None => assert false,
+        }
+        match run.service_client_stats(sid, schema) {
+            .Some(c) => {
+                assert c.attempts == 2u64 && c.successes == 2u64 && c.failures == 0u64
+                assert c.timeouts == 0u64 && c.inflight == 0u64
             },
             .None => assert false,
         }
@@ -825,7 +866,7 @@ test "discovery metadata v3 updates live service directory and bye removes it" {
         let beacon = encode_beacon(Beacon { kind: BEACON_KIND, robot_id: 9101u64, control_port: 17828u16, bulk_port: 17829u16 })
         let metas = Vec.new<ServiceMeta>()
         metas.push(ServiceMeta { name: "remote_add", service_id: topic_id_of("remote_add"), schema_id: 0x2222u64, type_name: "test.Add" })
-        let meta = NodeMeta { name: "remote", robot_id: 9101u64, topics: Vec.new<TopicMeta>(), params: Vec.new<ParamMeta>(), services: metas, clients: Vec.new<ServiceClientMeta>(), activity: Vec.new<ServiceActivity>() }
+        let meta = NodeMeta { name: "remote", robot_id: 9101u64, topics: Vec.new<TopicMeta>(), params: Vec.new<ParamMeta>(), services: metas, clients: Vec.new<ServiceClientMeta>(), activity: Vec.new<ServiceActivity>(), actions: Vec.new<ActionMeta>(), action_activity: Vec.new<ActionActivity>(), client_activity: Vec.new<ServiceClientActivity>() }
         let mbytes = encode_metadata(meta)?
         let _ = std.sys.Net.send_to(tx, dest, beacon.view_of())?
         let _ = std.sys.Net.send_to(tx, dest, mbytes.view_of())?

@@ -83,10 +83,16 @@ from the separate `flesh-tools` repository; examples live in
 
 - `flesh.Node.open(name)` opens a node from deployment defaults (`FLESH_*`
   environment variables) and avoids hard-coded addresses/ports.
-- Typed startup parameters: `node.param_bool/u64/i64/f64/str(name, default)`,
+- Typed parameters: `node.param_bool/u64/i64/f64/str(name, default)`,
   overridden by `FLESH_PARAMS` JSON from `flesh run --param` or YAML launch
   files (`flesh launch`); declared values are visible through `flesh param
-  get/list/dump`.
+  get/list/dump`, mutable with `flesh param set`, and observable with the
+  started handle (`param_version`, `param_wait_change`, live getters) or
+  `flesh param watch`.
+- Request/reply services (`advertise_service` / `create_service_client`,
+  `.srv`) and streaming actions (`advertise_action` / `create_action_client`,
+  `.action` Goal/Result/Feedback with feedback and cancellation); live service
+  and action counts/clients/latency are advertised in discovery metadata v5.
 - Endpoints: `ns.advertise<M>(topic, lane)`, `ns.subscribe<M>(topic, lane)`,
   plus `advertise_tensor` / `subscribe_tensor` for Bulk data.
 - `Lane.Critical` and `Lane.BestEffort` use the UDP control plane (payload

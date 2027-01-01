@@ -1,6 +1,6 @@
 # Flesh services — design
 
-Status: implemented (with metadata v4 service client/activity visibility extension)
+Status: implemented (metadata v4 client/activity visibility; metadata v5 counters/latency extension)
 Date: 2027-01-01
 Repositories: `flesh`, `flesh-tools`, `flesh-examples`
 
@@ -323,6 +323,17 @@ repeat activity_count:
 - `RunningNode.service_stats(service_id, schema_id)` exposes the node's latest
   activity counters for tests and application introspection.
 
+### Metadata v5 counters/latency extension
+
+Metadata version 5 keeps the v4 sections and extends them: activity entries
+carry last/max latency in microseconds, and three new sections advertise
+client-side service call counters (attempts, successes, failures, timeouts,
+in-flight), actions, and action goal/feedback/cancel activity. Core service
+workers record request latency around handler execution; `ServiceClient.call`
+and `call_async` record client attempts/successes/timeouts/failures/in-flight
+in the shared activity table. Older v4 decoders still accept v1-v4 metadata
+and reject v5 as a bad version.
+
 ## CLI and completion
 
 New top-level command `flesh service`:
@@ -378,8 +389,8 @@ flesh service call <service> <Package.Service> <json> [--timeout-ms N]
 - `flesh-tools` gains service definition collection (for `call` and type
   completion) analogous to `collect_messages`.
 - Core adds `services.blood`, service wire/transport support, discovery
-  metadata v4 fields (services, clients, activity) and directory parsing, and
-  `Service` trait/error types.
+  metadata v5 fields (services, clients, activity, latency, client counters,
+  actions) and directory parsing, and `Service` trait/error types.
 - Examples add a small `examples/add_two_ints` package (`AddTwoInts.srv`,
   server node, client node) and CI smoke coverage; existing examples remain
   unchanged.
@@ -396,7 +407,7 @@ flesh service call <service> <Package.Service> <json> [--timeout-ms N]
   no-server timeout, server wait timeout, response timeout, schema mismatch,
   handler slow/pending, stop/release cleanup, async handle wait/release, and
   metadata v1/v2/v3/v4 compatibility and size limits.
-- Tools: metadata v4 parsing and `service list/type/info` output/errors,
+- Tools: metadata v5 parsing and `service list/type/info` output/errors,
   `service call` JSON encode/decode and timeout/no-server/schema errors
   against a synthetic UDP service responder, local `.srv` lookup, and
   completion candidates/cache.

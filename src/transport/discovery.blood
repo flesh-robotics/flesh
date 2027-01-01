@@ -7,7 +7,8 @@ pub const METADATA_MAGIC: [u8] = [0x46, 0x4C, 0x4D, 0x44]
 pub const METADATA_VERSION_V1: u8 = 1
 pub const METADATA_VERSION_V2: u8 = 2
 pub const METADATA_VERSION_V3: u8 = 3
-pub const METADATA_VERSION: u8 = 4
+pub const METADATA_VERSION_V4: u8 = 4
+pub const METADATA_VERSION: u8 = 5
 pub const BEACON_KIND: u8 = 1
 pub const BYE_KIND: u8 = 2
 pub const BEACON_INTERVAL_NS: u64 = 1_000_000_000
@@ -82,6 +83,9 @@ pub struct NodeMeta {
     pub services: Vec<ServiceMeta>,
     pub clients: Vec<ServiceClientMeta>,
     pub activity: Vec<ServiceActivity>,
+    pub actions: Vec<ActionMeta>,
+    pub action_activity: Vec<ActionActivity>,
+    pub client_activity: Vec<ServiceClientActivity>,
 }
 
 @derive(Copy, std.Eq, std.Show)
@@ -256,7 +260,74 @@ pub fn encode_metadata(m: view NodeMeta) -> Vec<u8> fails { MetadataError } {
         out.push_u64_le(a.calls)
         out.push_u64_le(a.retries)
         out.push_u64_le(a.last_client_id)
+        out.push_u64_le(a.last_latency_us)
+        out.push_u64_le(a.max_latency_us)
         act += 1u64
+    }
+    let actions = m.actions.view_of()
+    if actions.len() > MAX_ACTION_COUNT {
+        fail MetadataError.TooLarge
+    }
+    out.push_u16_le(actions.len().to_u16())
+    let mut_action_section: u64 = 2u64
+    let ai: u64 = 0u64
+    while ai < actions.len() {
+        let am = actions[ai]
+        let anb = std.bytes.of_str(am.name)
+        let an = anb.view_of()
+        if an.len() == 0u64 || an.len() > MAX_SERVICE_NAME {
+            fail MetadataError.TooLarge
+        }
+        let atb = std.bytes.of_str(am.type_name)
+        let at = atb.view_of()
+        if at.len() == 0u64 || at.len() > MAX_SERVICE_TYPE {
+            fail MetadataError.TooLarge
+        }
+        let entry_len = 16u64 + an.len() + at.len()
+        mut_action_section += entry_len
+        if mut_action_section > MAX_ACTION_SECTION {
+            fail MetadataError.TooLarge
+        }
+        out.push_u32_le(am.action_id)
+        out.push_u64_le(am.schema_id)
+        out.push_u16_le(an.len().to_u16())
+        out.push_u16_le(at.len().to_u16())
+        out.push_bytes(an)
+        out.push_bytes(at)
+        ai += 1u64
+    }
+    let action_activity = m.action_activity.view_of()
+    if action_activity.len() > MAX_ACTION_ACTIVITY {
+        fail MetadataError.TooLarge
+    }
+    out.push_u16_le(action_activity.len().to_u16())
+    let aa: u64 = 0u64
+    while aa < action_activity.len() {
+        let a = action_activity[aa]
+        out.push_u32_le(a.action_id)
+        out.push_u64_le(a.schema_id)
+        out.push_u64_le(a.goals)
+        out.push_u64_le(a.feedbacks)
+        out.push_u64_le(a.cancels)
+        out.push_u64_le(a.last_client_id)
+        aa += 1u64
+    }
+    let client_activity = m.client_activity.view_of()
+    if client_activity.len() > MAX_SERVICE_ACTIVITY {
+        fail MetadataError.TooLarge
+    }
+    out.push_u16_le(client_activity.len().to_u16())
+    let ca: u64 = 0u64
+    while ca < client_activity.len() {
+        let a = client_activity[ca]
+        out.push_u32_le(a.service_id)
+        out.push_u64_le(a.schema_id)
+        out.push_u64_le(a.attempts)
+        out.push_u64_le(a.successes)
+        out.push_u64_le(a.failures)
+        out.push_u64_le(a.timeouts)
+        out.push_u64_le(a.inflight)
+        ca += 1u64
     }
     if out.len() > MAX_METADATA_PACKET {
         fail MetadataError.TooLarge
@@ -278,7 +349,8 @@ pub fn decode_metadata(bytes: [u8]) -> NodeMeta fails { MetadataError } {
     }
     let version = bytes[4]
     if version != METADATA_VERSION_V1 && version != METADATA_VERSION_V2
-        && version != METADATA_VERSION_V3 && version != METADATA_VERSION
+        && version != METADATA_VERSION_V3 && version != METADATA_VERSION_V4
+        && version != METADATA_VERSION
     {
         fail MetadataError.BadVersion
     }
@@ -325,7 +397,7 @@ pub fn decode_metadata(bytes: [u8]) -> NodeMeta fails { MetadataError } {
     }
     let params = Vec.new<ParamMeta>()
     if version == METADATA_VERSION_V2 || version == METADATA_VERSION_V3
-        || version == METADATA_VERSION
+        || version == METADATA_VERSION_V4 || version == METADATA_VERSION
     {
         if mut_pos + 2u64 > bytes.len() {
             fail MetadataError.TooShort
@@ -375,7 +447,9 @@ pub fn decode_metadata(bytes: [u8]) -> NodeMeta fails { MetadataError } {
         }
     }
     let services = Vec.new<ServiceMeta>()
-    if version == METADATA_VERSION_V3 || version == METADATA_VERSION {
+    if version == METADATA_VERSION_V3 || version == METADATA_VERSION_V4
+        || version == METADATA_VERSION
+    {
         if mut_pos + 2u64 > bytes.len() {
             fail MetadataError.TooShort
         }
@@ -429,7 +503,7 @@ pub fn decode_metadata(bytes: [u8]) -> NodeMeta fails { MetadataError } {
     }
     let clients = Vec.new<ServiceClientMeta>()
     let activity = Vec.new<ServiceActivity>()
-    if version == METADATA_VERSION {
+    if version == METADATA_VERSION_V4 || version == METADATA_VERSION {
         if mut_pos + 2u64 > bytes.len() {
             fail MetadataError.TooShort
         }
@@ -481,9 +555,11 @@ pub fn decode_metadata(bytes: [u8]) -> NodeMeta fails { MetadataError } {
         if acount > MAX_SERVICE_ACTIVITY {
             fail MetadataError.TooLarge
         }
+        let has_latency = version == METADATA_VERSION
+        let entry_bytes = if has_latency { 52u64 } else { 36u64 }
         let act: u64 = 0u64
         while act < acount {
-            if mut_pos + 36u64 > bytes.len() {
+            if mut_pos + entry_bytes > bytes.len() {
                 fail MetadataError.TooShort
             }
             let service_id = std.bytes.load_u32_le(bytes, mut_pos)
@@ -491,21 +567,156 @@ pub fn decode_metadata(bytes: [u8]) -> NodeMeta fails { MetadataError } {
             let calls = std.bytes.load_u64_le(bytes, mut_pos + 12u64)
             let retries = std.bytes.load_u64_le(bytes, mut_pos + 20u64)
             let last_client_id = std.bytes.load_u64_le(bytes, mut_pos + 28u64)
-            mut_pos += 36u64
+            let last_latency_us = if has_latency {
+                std.bytes.load_u64_le(bytes, mut_pos + 36u64)
+            } else {
+                0u64
+            }
+            let max_latency_us = if has_latency {
+                std.bytes.load_u64_le(bytes, mut_pos + 44u64)
+            } else {
+                0u64
+            }
+            mut_pos += entry_bytes
             activity.push(ServiceActivity {
                 service_id,
                 schema_id,
                 calls,
                 retries,
                 last_client_id,
+                last_latency_us,
+                max_latency_us,
             })
             act += 1u64
+        }
+    }
+    let actions = Vec.new<ActionMeta>()
+    let action_activity = Vec.new<ActionActivity>()
+    let client_activity = Vec.new<ServiceClientActivity>()
+    if version == METADATA_VERSION {
+        if mut_pos + 2u64 > bytes.len() {
+            fail MetadataError.TooShort
+        }
+        let acount = std.bytes.load_u16_le(bytes, mut_pos).to_u64()
+        mut_pos += 2u64
+        if acount > MAX_ACTION_COUNT {
+            fail MetadataError.TooLarge
+        }
+        let mut_action_section: u64 = 2u64
+        let ai: u64 = 0u64
+        while ai < acount {
+            if mut_pos + 16u64 > bytes.len() {
+                fail MetadataError.TooShort
+            }
+            let action_id = std.bytes.load_u32_le(bytes, mut_pos)
+            let schema_id = std.bytes.load_u64_le(bytes, mut_pos + 4u64)
+            let nlen = std.bytes.load_u16_le(bytes, mut_pos + 12u64).to_u64()
+            let tlen = std.bytes.load_u16_le(bytes, mut_pos + 14u64).to_u64()
+            mut_pos += 16u64
+            if nlen == 0u64 || nlen > MAX_SERVICE_NAME || tlen == 0u64
+                || tlen > MAX_SERVICE_TYPE
+            {
+                fail MetadataError.TooLarge
+            }
+            if mut_pos + nlen + tlen > bytes.len() {
+                fail MetadataError.TooShort
+            }
+            let aname = meta_str(bytes[mut_pos..mut_pos + nlen])?
+            mut_pos += nlen
+            let atype = meta_str(bytes[mut_pos..mut_pos + tlen])?
+            mut_pos += tlen
+            mut_action_section += 16u64 + nlen + tlen
+            if mut_action_section > MAX_ACTION_SECTION {
+                fail MetadataError.TooLarge
+            }
+            let q: u64 = 0u64
+            while q < actions.len() {
+                if actions[q].name == aname {
+                    fail MetadataError.Malformed
+                }
+                q += 1u64
+            }
+            actions.push(ActionMeta { name: aname, action_id, schema_id, type_name: atype })
+            ai += 1u64
+        }
+        if mut_pos + 2u64 > bytes.len() {
+            fail MetadataError.TooShort
+        }
+        let aacount = std.bytes.load_u16_le(bytes, mut_pos).to_u64()
+        mut_pos += 2u64
+        if aacount > MAX_ACTION_ACTIVITY {
+            fail MetadataError.TooLarge
+        }
+        let aa: u64 = 0u64
+        while aa < aacount {
+            if mut_pos + 44u64 > bytes.len() {
+                fail MetadataError.TooShort
+            }
+            let action_id = std.bytes.load_u32_le(bytes, mut_pos)
+            let schema_id = std.bytes.load_u64_le(bytes, mut_pos + 4u64)
+            let goals = std.bytes.load_u64_le(bytes, mut_pos + 12u64)
+            let feedbacks = std.bytes.load_u64_le(bytes, mut_pos + 20u64)
+            let cancels = std.bytes.load_u64_le(bytes, mut_pos + 28u64)
+            let last_client_id = std.bytes.load_u64_le(bytes, mut_pos + 36u64)
+            mut_pos += 44u64
+            action_activity.push(ActionActivity {
+                action_id,
+                schema_id,
+                goals,
+                feedbacks,
+                cancels,
+                last_client_id,
+            })
+            aa += 1u64
+        }
+        if mut_pos + 2u64 > bytes.len() {
+            fail MetadataError.TooShort
+        }
+        let cacount = std.bytes.load_u16_le(bytes, mut_pos).to_u64()
+        mut_pos += 2u64
+        if cacount > MAX_SERVICE_ACTIVITY {
+            fail MetadataError.TooLarge
+        }
+        let ca: u64 = 0u64
+        while ca < cacount {
+            if mut_pos + 52u64 > bytes.len() {
+                fail MetadataError.TooShort
+            }
+            let service_id = std.bytes.load_u32_le(bytes, mut_pos)
+            let schema_id = std.bytes.load_u64_le(bytes, mut_pos + 4u64)
+            let attempts = std.bytes.load_u64_le(bytes, mut_pos + 12u64)
+            let successes = std.bytes.load_u64_le(bytes, mut_pos + 20u64)
+            let failures = std.bytes.load_u64_le(bytes, mut_pos + 28u64)
+            let timeouts = std.bytes.load_u64_le(bytes, mut_pos + 36u64)
+            let inflight = std.bytes.load_u64_le(bytes, mut_pos + 44u64)
+            mut_pos += 52u64
+            client_activity.push(ServiceClientActivity {
+                service_id,
+                schema_id,
+                attempts,
+                successes,
+                failures,
+                timeouts,
+                inflight,
+            })
+            ca += 1u64
         }
     }
     if mut_pos != bytes.len() {
         fail MetadataError.TooLarge
     }
-    NodeMeta { name, robot_id, topics, params, services, clients, activity }
+    NodeMeta {
+        name,
+        robot_id,
+        topics,
+        params,
+        services,
+        clients,
+        activity,
+        actions,
+        action_activity,
+        client_activity,
+    }
 }
 
 @derive(std.Eq, std.Show)
@@ -784,6 +995,8 @@ pub struct DiscoveryArgs {
     pub advertised_services: Vec<ServiceMeta>,
     pub advertised_clients: Vec<ServiceClientMeta>,
     pub activity: Shared<std.sync.Mutex<ServiceActivityTable>>,
+    pub advertised_actions: Vec<ActionMeta>,
+    pub action_activity: Shared<std.sync.Mutex<ActionActivityTable>>,
     pub params: Shared<std.sync.Mutex<ParamState>>,
     pub own_port: u16,
     pub own_raw: i32,
@@ -804,6 +1017,7 @@ pub fn cleanup_discovery_args(move args: DiscoveryArgs) needs { std.sys.Net } {
         gen,
         services,
         activity,
+        action_activity,
         params,
         stop,
         ..
@@ -818,6 +1032,7 @@ pub fn cleanup_discovery_args(move args: DiscoveryArgs) needs { std.sys.Net } {
     Shared.release_atomic(move gen)
     std.sync.Shared.release_mutex(move services)
     Shared.release_mutex(move activity)
+    Shared.release_mutex(move action_activity)
     Shared.release_mutex(move params)
     Shared.release(move stop)
 }
@@ -932,7 +1147,7 @@ priv fn drain_discovery(
                                         })
                                         match peer_opt {
                                             .Some(p) => {
-                                                if meta.services.len() > 0u64 {
+                                                if meta.services.len() > 0u64 || meta.actions.len() > 0u64 {
                                                     let _ = services.with_mutex(|mut d: ServiceDirectory| -> bool {
                                                         ServiceDirectory.update_server(
                                                             mut d,
@@ -940,6 +1155,13 @@ priv fn drain_discovery(
                                                             p.host.clone(),
                                                             p.control_port,
                                                             meta.services.clone(),
+                                                        )
+                                                        ServiceDirectory.update_actions(
+                                                            mut d,
+                                                            meta.robot_id,
+                                                            p.host.clone(),
+                                                            p.control_port,
+                                                            meta.actions.clone(),
                                                         )
                                                         true
                                                     })
@@ -977,6 +1199,8 @@ pub fn discovery_loop(move args: DiscoveryArgs) needs { std.sys.Net, std.sys.Clo
         advertised_services,
         advertised_clients,
         activity,
+        advertised_actions,
+        action_activity,
         params,
         own_port,
         own_raw,
@@ -1012,6 +1236,12 @@ pub fn discovery_loop(move args: DiscoveryArgs) needs { std.sys.Net, std.sys.Clo
                 let activity_snapshot = activity.with_mutex(|mut t: ServiceActivityTable| -> Vec<ServiceActivity> {
                     ServiceActivityTable.snapshot(t)
                 })
+                let client_activity_snapshot = activity.with_mutex(|mut t: ServiceActivityTable| -> Vec<ServiceClientActivity> {
+                    ServiceActivityTable.client_snapshot(t)
+                })
+                let action_activity_snapshot = action_activity.with_mutex(|mut t: ActionActivityTable| -> Vec<ActionActivity> {
+                    ActionActivityTable.snapshot(t)
+                })
                 let meta_opt: Option<Vec<u8>> = try {
                     .Some(encode_metadata(NodeMeta {
                         name: name.clone(),
@@ -1021,6 +1251,9 @@ pub fn discovery_loop(move args: DiscoveryArgs) needs { std.sys.Net, std.sys.Clo
                         services: advertised_services.clone(),
                         clients: advertised_clients.clone(),
                         activity: activity_snapshot,
+                        actions: advertised_actions.clone(),
+                        action_activity: action_activity_snapshot,
+                        client_activity: client_activity_snapshot,
                     })?)
                 } catch {
                     _ => .None,
@@ -1090,6 +1323,8 @@ pub fn discovery_loop(move args: DiscoveryArgs) needs { std.sys.Net, std.sys.Clo
         advertised_services,
         advertised_clients,
         activity,
+        advertised_actions,
+        action_activity,
         params,
         own_port,
         own_raw,

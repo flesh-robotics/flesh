@@ -25,6 +25,7 @@ src/
     schema.blood         deterministic FNV-1a schema/topic ids
     message.blood        flesh.Message trait
     service.blood        Service trait, ServiceHandler trait, errors and limits
+    action.blood         Action trait, ActionHandler, statuses, activity and context
     param_service.blood  built-in SetParameter service request/response types
     remap.blood          launch namespace and remapping name resolution
     topic.blood          topic-name validation
@@ -42,6 +43,7 @@ src/
     node.blood           Node, NodeConfig, Publisher/Subscriber, services, startup, params, namespace/remap wiring
     params.blood         typed parameter metadata, coercion and limits
     service.blood        service directory, client calls and server worker loop
+    action.blood         action worker/client, feedback queue, cancellation and results
     param_service.blood  built-in parameter setter service worker
     control.blood        UDP control receive loop and routing
     bulk.blood           TCP tensor listener/writer and shared-memory slots
@@ -99,13 +101,17 @@ name, type tag (`bool`, `u64`, `i64`, `f64`, `str`) and canonical value.
 Metadata version 3 appends advertised services (service id, combined schema
 id, service name and type name). Version 4 appends advertised service clients
 (service name, service id, schema id and type name) and server-side activity
-counters per service (calls, deduplicated retries and last caller robot id);
-v4 decoders accept v1/v2/v3/v4 while v2/v3 decoders reject v4 without dual
-emission. Metadata is bounded to 8192 bytes (at most 32 parameters, 64-byte
-names, 256-byte values, a 4096-byte parameter section, 32 services, 64-byte
-service names, 128-byte type names, a 4096-byte service section, 32 service
-clients in a separate 4096-byte section and 32 activity entries); oversized
-metadata fails `Node.start` instead of truncating. Peers expire after 3
+counters per service (calls, deduplicated retries and last caller robot id).
+Version 5 extends activity with last/max latency in microseconds, adds
+client-side call counters (attempts, successes, failures, timeouts, in-flight)
+and adds advertised actions plus action goal/feedback/cancel activity.
+v5 decoders accept v1-v5 while older decoders reject v5 without dual emission.
+Metadata is bounded to 8192 bytes (at most 32 parameters, 64-byte names,
+256-byte values, a 4096-byte parameter section, 32 services, 64-byte service
+names, 128-byte type names, a 4096-byte service section, 32 service clients
+in a separate 4096-byte section, 32 service activity entries, 32 actions in a
+4096-byte section, 32 action activity entries and 32 client activity entries);
+oversized metadata fails `Node.start` instead of truncating. Peers expire after 3
 seconds without beacons; `BYE` removes them immediately, including service
 directory entries. Static peers from `FLESH_PEERS` remain valid without
 discovery for topics, which also supports networks where multicast is blocked;
@@ -116,12 +122,13 @@ overridden at startup by `FLESH_PARAMS` JSON (set by `flesh run --param` or a
 YAML launch file), and recorded by the node for metadata announcements.
 
 The `flesh` CLI consumes this live metadata for `node list/info`, `topic
-list/info`, `param get/set/list/dump`, `service list/type/info/call`, and
-active completion candidates. Metadata is re-encoded and re-announced
-immediately when a node's live parameter state changes. Generated `.srv` code
-comes from `msgc`; the core implements the `Service`/`ServiceHandler`
-traits, typed clients, service transport and the built-in
-`flesh.SetParameter` live-parameter service.
+list/info`, `param get/set/watch/list/dump`, `service list/type/info/call`,
+`action list/info/call`, and active completion candidates. Metadata is
+re-encoded and re-announced immediately when a node's live parameter state
+changes. Generated `.srv` and `.action` code comes from `msgc`; the core
+implements the `Service`/`ServiceHandler` and `Action`/`ActionHandler`
+traits, typed clients, service/action transport, live parameter watching and
+the built-in `flesh.SetParameter` live-parameter service.
 
 ## Workspace builds
 
@@ -133,7 +140,9 @@ loaded underlay workspaces in a temporary workspace, leaving the original
 checkouts untouched. `flesh launch` always stages its build workspace so all
 node entries can be built once, then starts the child processes with prefixed
 logs and coordinated shutdown. Launch v2 adds namespaces, topic/service
-remappings, recursive includes and respawn policies; launch passes
+remappings, recursive includes, conditional `enabled` nodes, respawn limits
+and bounded exponential backoff, exit policies and required launch arguments;
+launch passes
 `FLESH_NAMESPACE`/`FLESH_REMAPPINGS` to children and core resolves names via
 `core/remap.blood`. Launch files are validated by the YAML subset parser in
 `flesh-tools`; node working directories are the launch-owner package source

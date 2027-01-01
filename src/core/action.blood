@@ -1,0 +1,255 @@
+/// Action metadata, statuses and the static action handler contract.
+namespace flesh
+
+pub const MAX_ACTION_COUNT: u64 = 32u64
+pub const MAX_ACTION_ACTIVITY: u64 = 32u64
+pub const MAX_ACTION_SECTION: u64 = 4096u64
+pub const ACTION_FEEDBACK_TAG: u8 = 3u8
+pub const ACTION_RESULT_TAG: u8 = 4u8
+pub const ACTION_CANCEL_TAG: u8 = 5u8
+
+/// Implemented by a generated action Goal type to describe its action.
+pub trait Action {
+    fn action_type_name() -> str;
+    fn action_schema_id() -> u64;
+    fn result_schema_id() -> u64;
+    fn feedback_schema_id() -> u64;
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ActionStatus {
+    Succeeded,
+    Canceled,
+    Aborted,
+    Rejected,
+}
+
+pub fn ActionStatus.wire_tag(s: ActionStatus) -> u8 {
+    match s {
+        .Succeeded => 1u8,
+        .Canceled => 2u8,
+        .Aborted => 3u8,
+        .Rejected => 4u8,
+    }
+}
+
+pub fn ActionStatus.from_wire_tag(tag: u8) -> Option<ActionStatus> {
+    match tag {
+        1u8 => .Some(ActionStatus.Succeeded),
+        2u8 => .Some(ActionStatus.Canceled),
+        3u8 => .Some(ActionStatus.Aborted),
+        4u8 => .Some(ActionStatus.Rejected),
+        _ => .None,
+    }
+}
+
+pub struct ActionResult<Result> {
+    pub status: ActionStatus,
+    pub result: Result,
+}
+
+pub struct ActionMeta {
+    pub name: str,
+    pub action_id: u32,
+    pub schema_id: u64,
+    pub type_name: str,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct ActionActivity {
+    pub action_id: u32,
+    pub schema_id: u64,
+    pub goals: u64,
+    pub feedbacks: u64,
+    pub cancels: u64,
+    pub last_client_id: u64,
+}
+
+pub struct ActionActivityTable {
+    entries: Vec<ActionActivity>,
+}
+
+pub fn ActionActivityTable.new() -> ActionActivityTable {
+    ActionActivityTable { entries: Vec.new<ActionActivity>() }
+}
+
+priv fn action_activity_find(t: view ActionActivityTable, action_id: u32, schema_id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < t.entries.len() {
+        if t.entries[i].action_id == action_id && t.entries[i].schema_id == schema_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn ActionActivityTable.record_goal(
+    mut t: ActionActivityTable,
+    action_id: u32,
+    schema_id: u64,
+    client_id: u64,
+) {
+    match action_activity_find(t, action_id, schema_id) {
+        .Some(i) => {
+            t.entries[i].goals += 1u64
+            t.entries[i].last_client_id = client_id
+        },
+        .None => t.entries.push(ActionActivity {
+            action_id,
+            schema_id,
+            goals: 1u64,
+            feedbacks: 0u64,
+            cancels: 0u64,
+            last_client_id: client_id,
+        }),
+    }
+}
+
+pub fn ActionActivityTable.record_feedback(mut t: ActionActivityTable, action_id: u32, schema_id: u64) {
+    match action_activity_find(t, action_id, schema_id) {
+        .Some(i) => {
+            t.entries[i].feedbacks += 1u64
+        },
+        .None => t.entries.push(ActionActivity {
+            action_id,
+            schema_id,
+            goals: 0u64,
+            feedbacks: 1u64,
+            cancels: 0u64,
+            last_client_id: 0u64,
+        }),
+    }
+}
+
+pub fn ActionActivityTable.record_cancel(mut t: ActionActivityTable, action_id: u32, schema_id: u64) {
+    match action_activity_find(t, action_id, schema_id) {
+        .Some(i) => {
+            t.entries[i].cancels += 1u64
+        },
+        .None => t.entries.push(ActionActivity {
+            action_id,
+            schema_id,
+            goals: 0u64,
+            feedbacks: 0u64,
+            cancels: 1u64,
+            last_client_id: 0u64,
+        }),
+    }
+}
+
+pub fn ActionActivityTable.snapshot(t: view ActionActivityTable) -> Vec<ActionActivity> {
+    let out = Vec.with_capacity<ActionActivity>(t.entries.len())
+    let i: u64 = 0u64
+    while i < t.entries.len() {
+        out.push(t.entries[i])
+        i += 1u64
+    }
+    out
+}
+
+pub fn ActionActivityTable.lookup(
+    t: view ActionActivityTable,
+    action_id: u32,
+    schema_id: u64,
+) -> Option<ActionActivity> {
+    match action_activity_find(t, action_id, schema_id) {
+        .Some(i) => .Some(t.entries[i]),
+        .None => .None,
+    }
+}
+
+pub struct ActionCancelFlags {
+    pub flags: Vec<u8>,
+}
+
+pub fn ActionCancelFlags.new(count: u64) -> ActionCancelFlags {
+    ActionCancelFlags { flags: Vec.filled<u8>(count, 0u8) }
+}
+
+pub fn ActionCancelFlags.reset(mut f: ActionCancelFlags, slot: u64) {
+    if slot < f.flags.len() {
+        f.flags[slot] = 0u8
+    }
+}
+
+pub fn ActionCancelFlags.cancel(mut f: ActionCancelFlags, slot: u64) {
+    if slot < f.flags.len() {
+        f.flags[slot] = 1u8
+    }
+}
+
+pub fn ActionCancelFlags.is_cancelled(f: view ActionCancelFlags, slot: u64) -> bool {
+    slot < f.flags.len() && f.flags[slot] != 0u8
+}
+
+/// One packed feedback value waiting for the action worker to transmit.
+pub struct ActionQueuedFeedback {
+    pub slot: u64,
+    pub payload: Vec<u8>,
+}
+
+pub struct ActionFeedbackQueue {
+    pub entries: Vec<ActionQueuedFeedback>,
+}
+
+pub fn ActionFeedbackQueue.new() -> ActionFeedbackQueue {
+    ActionFeedbackQueue { entries: Vec.new<ActionQueuedFeedback>() }
+}
+
+pub fn ActionFeedbackQueue.take_all(mut q: ActionFeedbackQueue) -> Vec<ActionQueuedFeedback> {
+    let out = Vec.with_capacity<ActionQueuedFeedback>(q.entries.len())
+    let i: u64 = 0u64
+    while i < q.entries.len() {
+        out.push(ActionQueuedFeedback {
+            slot: q.entries[i].slot,
+            payload: q.entries[i].payload.clone(),
+        })
+        i += 1u64
+    }
+    q.entries.clear()
+    out
+}
+
+/// Context passed to an action handler; queues feedback frames and observes cancellation.
+pub struct ActionContext<Feedback> {
+    priv cancel: Shared<std.sync.Mutex<ActionCancelFlags>>,
+    priv feedback: Shared<std.sync.Mutex<ActionFeedbackQueue>>,
+    priv slot: u64,
+    priv _phantom: Option<Feedback>,
+}
+
+/// Static handler for one action Goal/Result/Feedback trio.
+pub trait ActionHandler<Goal, Result, Feedback> {
+    fn handle(move goal: Goal, ctx: ActionContext<Feedback>) -> ActionResult<Result>;
+}
+
+pub fn ActionContext.cancelled<Feedback>(ctx: ActionContext<Feedback>) -> bool {
+    let slot = ctx.slot
+    ctx.cancel.with_mutex(|mut f: ActionCancelFlags| -> bool {
+        ActionCancelFlags.is_cancelled(f, slot)
+    })
+}
+
+pub fn ActionContext.send_feedback<Feedback: bind.Pack>(
+    ctx: ActionContext<Feedback>,
+    move feedback: Feedback,
+) {
+    let packed = encode_packed(move feedback)
+    if packed.len() + 1u64 > MAX_SERVICE_PAYLOAD {
+        return
+    }
+    let slot = ctx.slot
+    let _ = ctx.feedback.with_mutex(|mut q: ActionFeedbackQueue| -> bool {
+        if q.entries.len() < 64u64 {
+            q.entries.push(ActionQueuedFeedback { slot, payload: packed })
+        }
+        true
+    })
+}
+
+pub fn ActionContext.release<Feedback>(move ctx: ActionContext<Feedback>) {
+    let ActionContext { cancel, feedback, .. } = move ctx
+    Shared.release_mutex(move cancel)
+    Shared.release_mutex(move feedback)
+}
