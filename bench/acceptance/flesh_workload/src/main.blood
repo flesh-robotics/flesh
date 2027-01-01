@@ -267,7 +267,7 @@ priv fn burn_inference(t: flesh.Tensor) needs { std.sys.Clock } {
     let _ = acc
 }
 
-priv fn sender_thread(move args: SenderArgs) -> SenderResult needs { std.sys.Net, std.sys.Threads, std.sys.Clock, std.sys.Poll } {
+priv fn sender_thread(move args: SenderArgs) -> SenderResult needs { std.sys.Net, std.sys.Threads, std.sys.Clock, std.sys.Poll, std.sys.Fs, flesh.FleshShm } {
     let SenderArgs { control_port, bulk_port, seconds, peers } = move args
     let fail_result = SenderResult { ok: false, sent_cmd: 0u64, sent_tensor: 0u64, dropped: 0u64, bytes: 0u64 }
     let node_cfg = flesh.NodeConfig {
@@ -519,7 +519,7 @@ priv fn spawn_hogs(seconds: u64, n: u64) -> Vec<std.sys.Thread<()>> needs { std.
     hs
 }
 
-priv fn run_sender(cfg: BenchCli, path: str) -> u8 needs { std.sys.Net, std.sys.Threads, std.sys.Clock, std.sys.Poll, std.sys.Fs } {
+priv fn run_sender(cfg: BenchCli, path: str) -> u8 needs { std.sys.Net, std.sys.Threads, std.sys.Clock, std.sys.Poll, std.sys.Fs, flesh.FleshShm } {
     let peers = make_peers(cfg)
     let args = SenderArgs {
         control_port: cfg.control_port,
@@ -557,7 +557,7 @@ priv fn run_sender(cfg: BenchCli, path: str) -> u8 needs { std.sys.Net, std.sys.
     0u8
 }
 
-priv fn run_receiver(cfg: BenchCli, path: str) -> u8 needs { std.sys.Net, std.sys.Threads, std.sys.Clock, std.sys.Poll, std.sys.Fs } {
+priv fn run_receiver(cfg: BenchCli, path: str) -> u8 needs { std.sys.Net, std.sys.Threads, std.sys.Clock, std.sys.Poll, std.sys.Fs, flesh.FleshShm } {
     let peers = make_peers(cfg)
     let node_cfg = flesh.NodeConfig {
         robot_id: 2u64,
@@ -663,6 +663,7 @@ priv fn run_receiver(cfg: BenchCli, path: str) -> u8 needs { std.sys.Net, std.sy
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Threads, std.sys.Clock, std.sys.Poll, std.sys.Fs } {
+    provide { flesh.FleshShm } {
     let argv = std.os.args()
     match parse_cli(argv) {
         .None => {
@@ -676,5 +677,6 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Thr
                 BenchRole.Receiver => run_receiver(cfg, path),
             }
         }
+    }
     }
 }

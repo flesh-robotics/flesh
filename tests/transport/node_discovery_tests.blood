@@ -4,7 +4,7 @@ namespace flesh
 pub struct DiscCmd { pub seq: u64 }
 
 test "two nodes discover each other over loopback multicast and exchange a message" {
-    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live } {
+    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.SystemFs, FleshShm } {
         let no_peers: Vec<PeerConfig> = []
         let b_cfg = NodeConfig { robot_id: 2, control_port: 17451, bulk_port: 17452, discovery_port: 17440, peers: no_peers }
         let b = Node.new(b_cfg)?
@@ -51,7 +51,7 @@ priv fn hot_publish(mut p: Publisher<DiscCmd>) -> bool needs { std.sys.Net, std.
 }
 
 test "steady-state publish with a live peer allocates nothing" {
-    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live } {
+    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.SystemFs, FleshShm } {
         let tx = std.sys.bind_udp(std.sys.SocketAddr.unspecified(0u16))?
         defer std.sys.Net.close_quiet(move tx)
         let no_peers: Vec<PeerConfig> = []
@@ -96,7 +96,7 @@ priv fn publish_refused_no_peers(mut p: Publisher<DiscCmd>) -> bool needs { std.
 }
 
 test "bye beacon removes a stopped peer" {
-    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live } {
+    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.SystemFs, FleshShm } {
         let tx = std.sys.bind_udp(std.sys.SocketAddr.unspecified(0u16))?
         defer std.sys.Net.close_quiet(move tx)
         let no_peers: Vec<PeerConfig> = []

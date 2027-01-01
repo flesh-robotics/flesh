@@ -30,9 +30,11 @@ src/
   runtime/     in-process primitives: latest-value mailbox, drop-oldest
                staging queue, deadline tracker, periodic clock, topic stats
     latest.blood, staging.blood, deadline.blood, periodic.blood, stats.blood
-  transport/   UDP control plane, TCP bulk tensor plane, discovery beacons
-               and peer table, Node and typed endpoints
-    control.blood, bulk.blood, discovery.blood, node.blood
+  transport/   UDP control plane, TCP bulk tensor plane, FFI same-host
+               shared-memory slots, discovery beacons and peer table, Node
+               and typed endpoints
+    control.blood, bulk.blood, discovery.blood, node.blood,
+    shm.blood, shm_ffi.c
 tests/         all `flesh` tests, mirroring src/ subdirectories
   core/        version_tests, tensor_tests, message_tests
   wire/        wire_tests
@@ -174,8 +176,12 @@ linear (`Publisher`, `Subscriber`, `TensorPublisher`, `TensorSubscriber`,
   estimate.
 - No security: frames are checksummed for corruption, not authenticated or
   encrypted.
-- No shared memory: transport is UDP/TCP over the network stack, including
-  on loopback.
+- Same-host tensor topics use an FFI-backed `/dev/shm` slot transport
+  (`/dev/shm/flesh-<bulk_port>-<topic_id>.shm`), with TCP fallback for remote
+  peers, stale files, or frames larger than 2 MiB. Control messages stay on
+  UDP. Program code calling `Node.start` must `provide { flesh.FleshShm }`
+  around it and depend on `flesh` with `allow_ffi: true` (the examples and
+  benchmark workload show this).
 - Linux only (x86-64/arm64).
 - No receive-buffer pooling, subscription manifests, or 64-byte tensor
   alignment in V1.

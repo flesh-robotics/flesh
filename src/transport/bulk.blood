@@ -509,6 +509,7 @@ pub struct BulkListenArgs {
     pub listener: std.os.Fd,
     pub routes: Vec<TensorRoute>,
     pub stop: Shared<std.sync.Atomic<u32>>,
+    pub bulk_port: u16,
 }
 
 pub fn cleanup_bulk_listen_args(move args: BulkListenArgs) needs { std.sys.Net } {
@@ -608,8 +609,172 @@ priv fn advance_ready_conn(raw: i32, mut conns: Vec<ConnState>, mut p: std.sys.P
     }
 }
 
-pub fn bulk_listener_loop(move args: BulkListenArgs) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
-    let BulkListenArgs { listener, routes, stop } = move args
+priv fn drain_doorbell(raw: i32) needs { std.sys.Net } {
+    if raw < 0 {
+        return
+    }
+    let f = std.os.from_raw(raw)
+    let buf = std.bytes.Bytes.with_capacity(64u64)
+    let draining: bool = true
+    while draining {
+        buf.clear()
+        let n: u64 = try {
+            let info = std.sys.Net.recv_from(f, mut buf, 64u64)?
+            info.len
+        } catch {
+            _ => 0u64
+        }
+        if n == 0u64 {
+            draining = false
+        }
+    }
+    let _ = std.os.into_raw(move f)
+}
+
+priv fn process_shm_slot(addr: u64, i: u64, ver: u64, mut r: ShmRxRegion, routes: Vec<TensorRoute>) needs { std.sys.Clock, FleshShm } {
+    let meta = shm_slot_meta_off(i)
+    let flen = FleshShm.load_u64(addr, meta + SHM_OFF_SLOT_LEN)
+    if flen < 60u64 || flen > SHM_SLOT_CAP {
+        reject_all(routes)
+        r.seen[i] = ver
+        return
+    }
+    let slot_off = shm_slot_data_off(i)
+    let hbuf = std.bytes.Bytes.zeroed(52u64)
+    FleshShm.read(addr, slot_off, mut hbuf.slice_mut(0u64, 52u64))
+    let parsed: Option<FrameHeader> = try {
+        .Some(parse_header(hbuf.view_of())?)
+    } catch {
+        _ => .None
+    }
+    match parsed {
+        .None => {
+            reject_all(routes)
+            r.seen[i] = ver
+            return
+        }
+        .Some(h) => {
+            let plen = h.payload_len.to_u64()
+            if h.kind != FrameKind.Bulk || h.lane != Lane.Bulk || h.schema_id != r.schema_id || h.topic_id != r.topic_id || h.schema_id != tensor_schema_id() || plen < 4u64 || flen != HEADER_BYTES + plen {
+                reject_all(routes)
+                r.seen[i] = ver
+                return
+            }
+            let mbuf = std.bytes.Bytes.zeroed(4u64)
+            FleshShm.read(addr, slot_off + 52u64, mut mbuf.slice_mut(0u64, 4u64))
+            let mlen = std.bytes.load_u32_le(mbuf.view_of(), 0u64).to_u64()
+            if mlen > TENSOR_META_CAP || mlen + 4u64 > plen {
+                reject_all(routes)
+                r.seen[i] = ver
+                return
+            }
+            let prefix = std.bytes.Bytes.zeroed(4u64 + mlen)
+            FleshShm.read(addr, slot_off + 52u64, mut prefix.slice_mut(0u64, 4u64 + mlen))
+            let decoded: Option<(DType, Vec<u64>)> = try {
+                let g = decode_tensor_meta(prefix.view_of()[4u64..])?
+                .Some(g)
+            } catch {
+                _ => .None
+            }
+            match decoded {
+                .None => {
+                    reject_all(routes)
+                    r.seen[i] = ver
+                    return
+                }
+                .Some((dtype, shape)) => {
+                    let data_len = plen - 4u64 - mlen
+                    let want = expected_data_len(dtype, shape)
+                    let want_len: u64 = match want {
+                        .Some(w) => w,
+                        .None => {
+                            reject_all(routes)
+                            r.seen[i] = ver
+                            return
+                        },
+                    }
+                    if want_len != data_len {
+                        reject_all(routes)
+                        r.seen[i] = ver
+                        return
+                    }
+                    let tb = TensorBuf.alloc(data_len)
+                    let data = TensorBuf.into_bytes(move tb)
+                    if data_len > 0u64 {
+                        FleshShm.read(addr, slot_off + 56u64 + mlen, mut data.slice_mut(0u64, data_len))
+                    }
+                    let a0 = checksum32_update(checksum32_start(), hbuf.view_of()[5u64..48u64])
+                    let a1 = checksum32_update(a0, prefix.view_of())
+                    let a2 = checksum32_update(a1, data.view_of())
+                    if checksum32_finish(a2) != h.checksum {
+                        reject_all(routes)
+                        r.seen[i] = ver
+                        return
+                    }
+                    if FleshShm.load_u64(addr, meta) != ver {
+                        // Slot overwritten while copying; leave seen unchanged.
+                        return
+                    }
+                    let built: Option<Tensor> = try {
+                        let tb2 = TensorBuf.from_bytes(move data)
+                        .Some(Tensor.with_buf(dtype, shape, move tb2)?)
+                    } catch {
+                        _ => .None
+                    }
+                    match built {
+                        .None => {
+                            reject_all(routes)
+                            r.seen[i] = ver
+                            return
+                        }
+                        .Some(tensor) => {
+                            let delivered = route_tensor(routes, h.topic_id, h.schema_id, move tensor, h.seq, h.send_ts_ns, std.time.wall_ns().to_u64())
+                            if !delivered {
+                                reject_all(routes)
+                            }
+                            r.seen[i] = ver
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn process_shm_region(mut r: ShmRxRegion, routes: Vec<TensorRoute>) needs { std.sys.Clock, FleshShm } {
+    if r.addr == 0u64 {
+        return
+    }
+    let addr = r.addr
+    let last_ver = 0u64
+    let more: bool = true
+    while more {
+        let best_i = 0u64
+        let best_ver = 0u64
+        let found: bool = false
+        let i: u64 = 0
+        while i < SHM_SLOT_COUNT {
+            let v = FleshShm.load_u64(addr, shm_slot_meta_off(i))
+            if v != 0u64 && v != r.seen[i] && v > last_ver {
+                if !found || v < best_ver {
+                    best_i = i
+                    best_ver = v
+                    found = true
+                }
+            }
+            i += 1u64
+        }
+        if !found {
+            more = false
+        } else {
+            process_shm_slot(addr, best_i, best_ver, mut r, routes)
+            last_ver = best_ver
+        }
+    }
+}
+
+pub fn bulk_listener_loop(move args: BulkListenArgs) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Fs, FleshShm } {
+    let BulkListenArgs { listener, routes, stop, bulk_port } = move args
     let poller: Option<std.sys.Poller> = try {
         .Some(std.sys.Poll.open()?)
     } catch {
@@ -617,7 +782,7 @@ pub fn bulk_listener_loop(move args: BulkListenArgs) needs { std.sys.Net, std.sy
     }
     match poller {
         .None => {
-            cleanup_bulk_listen_args(BulkListenArgs { listener, routes, stop })
+            cleanup_bulk_listen_args(BulkListenArgs { listener, routes, stop, bulk_port })
         }
         .Some(p) => {
             let lraw = std.os.into_raw(move listener)
@@ -630,9 +795,64 @@ pub fn bulk_listener_loop(move args: BulkListenArgs) needs { std.sys.Net, std.sy
                 _ => false
             }
             if !registered {
-                try { std.sys.Poll.close(mut p)?; true } catch { _ => false }
-                cleanup_bulk_listen_args(BulkListenArgs { listener: lfd, routes, stop })
+                let _ = try { std.sys.Poll.close(mut p)?; true } catch { _ => false }
+                cleanup_bulk_listen_args(BulkListenArgs { listener: lfd, routes, stop, bulk_port })
                 return
+            }
+            let regions = Vec.new<ShmRxRegion>()
+            if bulk_port != 0u16 {
+                let rview = routes.view_of()
+                let ri: u64 = 0
+                while ri < rview.len() {
+                    regions.push(shm_region_open(bulk_port, rview[ri].topic_id, rview[ri].schema_id))
+                    ri += 1u64
+                }
+            }
+            let any_shm: bool = false
+            let rv0 = regions.view_of()
+            let rk: u64 = 0
+            while rk < rv0.len() {
+                if rv0[rk].addr != 0u64 {
+                    any_shm = true
+                }
+                rk += 1u64
+            }
+            let doorbell_raw: i32 = -1i32
+            if any_shm && bulk_port != 0u16 {
+                let sock: Option<std.os.Fd> = try {
+                    .Some(std.sys.bind_udp(std.sys.SocketAddr.unspecified(bulk_port))?)
+                } catch {
+                    _ => .None
+                }
+                match sock {
+                    .None => {}
+                    .Some(d) => {
+                        let nb: bool = try {
+                            std.sys.Net.set_nonblocking(d, true)?
+                            true
+                        } catch {
+                            _ => false
+                        }
+                        if nb {
+                            let draw = std.os.into_raw(move d)
+                            let reg: bool = try {
+                                let tok = std.sys.Token { raw: SHM_DOORBELL_TOKEN }
+                                std.sys.Poll.register(mut p, draw, tok, std.sys.Interest.of(.Readable))?
+                                true
+                            } catch {
+                                _ => false
+                            }
+                            if reg {
+                                doorbell_raw = draw
+                            } else {
+                                let f = std.os.from_raw(draw)
+                                std.sys.Net.close_quiet(move f)
+                            }
+                        } else {
+                            std.sys.Net.close_quiet(move d)
+                        }
+                    }
+                }
             }
             let conns = Vec.new<ConnState>()
             let ready = Vec.with_capacity<std.sys.PollEvent>(std.sys.POLL_BATCH)
@@ -657,6 +877,8 @@ pub fn bulk_listener_loop(move args: BulkListenArgs) needs { std.sys.Net, std.sy
                             let ev = ready[ei]
                             if ev.token.raw == 0u64 {
                                 accept_pending(lraw, mut conns, mut p)
+                            } else if ev.token.raw == SHM_DOORBELL_TOKEN {
+                                drain_doorbell(doorbell_raw)
                             } else {
                                 let fd_raw = (ev.token.raw - 1u64).to_i32()
                                 advance_ready_conn(fd_raw, mut conns, mut p, routes)
@@ -664,13 +886,29 @@ pub fn bulk_listener_loop(move args: BulkListenArgs) needs { std.sys.Net, std.sy
                             ei += 1u64
                         }
                     }
+                    if regions.len() > 0u64 {
+                        let now = monotonic_ns()
+                        let rj: u64 = 0
+                        while rj < regions.len() {
+                            shm_region_heartbeat(mut regions[rj], now)
+                            process_shm_region(mut regions[rj], routes)
+                            rj += 1u64
+                        }
+                    }
                 }
+            }
+            if doorbell_raw >= 0 {
+                let df = std.os.from_raw(doorbell_raw)
+                std.sys.Net.close_quiet(move df)
             }
             Vec.drain_with<ConnState>(move conns, |move c: ConnState| {
                 close_conn_state(move c)
             })
-            try { std.sys.Poll.close(mut p)?; true } catch { _ => false }
-            cleanup_bulk_listen_args(BulkListenArgs { listener: lfd, routes, stop })
+            Vec.drain_with<ShmRxRegion>(move regions, |move r: ShmRxRegion| {
+                shm_region_close(r)
+            })
+            let _ = try { std.sys.Poll.close(mut p)?; true } catch { _ => false }
+            cleanup_bulk_listen_args(BulkListenArgs { listener: lfd, routes, stop, bulk_port })
         }
     }
 }
@@ -707,10 +945,18 @@ priv struct OutConn {
     raw: i32,
 }
 
-/// Writer-thread state: persistent connections plus the cached live peer
+/// Per-writer outbound resources: TCP connections, shared-memory mappings,
+/// and one lazy UDP socket for shared-memory doorbells.
+priv struct TxState {
+    conns: Vec<OutConn>,
+    shms: Vec<ShmTx>,
+    notify_raw: i32,
+}
+
+/// Writer-thread state: outbound resources plus the cached live peer
 /// destinations from the last PeerTable generation seen.
 priv struct WriterState {
-    conns: Vec<OutConn>,
+    tx: TxState,
     gen_seen: u64,
     live_dests: Vec<std.sys.SocketAddr>,
 }
@@ -723,11 +969,22 @@ priv fn close_out_conn(mut c: OutConn) needs { std.sys.Net } {
     }
 }
 
-priv fn close_all_conns(mut conns: Vec<OutConn>) needs { std.sys.Net } {
+priv fn close_all_tx(mut tx: TxState) needs { std.sys.Net, FleshShm } {
     let i: u64 = 0
-    while i < conns.len() {
-        close_out_conn(mut conns[i])
+    while i < tx.conns.len() {
+        close_out_conn(mut tx.conns[i])
         i += 1u64
+    }
+    let k: u64 = 0
+    while k < tx.shms.len() {
+        shm_tx_close(tx.shms[k])
+        tx.shms[k].addr = 0u64
+        k += 1u64
+    }
+    if tx.notify_raw >= 0 {
+        let f = std.os.from_raw(tx.notify_raw)
+        std.sys.Net.close_quiet(move f)
+        tx.notify_raw = -1i32
     }
 }
 
@@ -769,6 +1026,18 @@ priv fn conn_index_for(mut conns: Vec<OutConn>, dest: std.sys.SocketAddr) -> u64
     conns.len() - 1u64
 }
 
+priv fn shm_index_for(mut shms: Vec<ShmTx>, dest: std.sys.SocketAddr) -> u64 {
+    let i: u64 = 0
+    while i < shms.len() {
+        if shms[i].dest == dest {
+            return i
+        }
+        i += 1u64
+    }
+    shms.push(ShmTx { dest, addr: 0u64, next_version: 0u64 })
+    shms.len() - 1u64
+}
+
 priv fn addr_in(dests: [std.sys.SocketAddr], a: std.sys.SocketAddr) -> bool {
     let i: u64 = 0
     while i < dests.len() {
@@ -780,17 +1049,34 @@ priv fn addr_in(dests: [std.sys.SocketAddr], a: std.sys.SocketAddr) -> bool {
     false
 }
 
-priv fn prune_conns(mut conns: Vec<OutConn>, route: view BulkSendRoute, live: [std.sys.SocketAddr]) needs { std.sys.Net } {
+priv fn prune_tx(mut tx: TxState, route: view BulkSendRoute, live: [std.sys.SocketAddr]) needs { std.sys.Net, FleshShm } {
     let i: u64 = 0
-    while i < conns.len() {
-        let dest = conns[i].dest
+    while i < tx.conns.len() {
+        let dest = tx.conns[i].dest
         let keep = addr_in(route.static_dests.view_of(), dest) || addr_in(live, dest)
         if keep {
             i += 1u64
         } else {
-            close_out_conn(mut conns[i])
+            close_out_conn(mut tx.conns[i])
             let removed: bool = try {
-                Vec.remove<OutConn>(mut conns, i)?
+                Vec.remove<OutConn>(mut tx.conns, i)?
+                true
+            } catch {
+                _ => false
+            }
+            let _ = removed
+        }
+    }
+    let k: u64 = 0
+    while k < tx.shms.len() {
+        let dest = tx.shms[k].dest
+        let keep = addr_in(route.static_dests.view_of(), dest) || addr_in(live, dest)
+        if keep {
+            k += 1u64
+        } else {
+            shm_tx_close(tx.shms[k])
+            let removed: bool = try {
+                Vec.remove<ShmTx>(mut tx.shms, k)?
                 true
             } catch {
                 _ => false
@@ -841,27 +1127,85 @@ priv fn send_peer_frame(
     dest: std.sys.SocketAddr,
     small: std.bytes.Bytes,
     data: std.bytes.Bytes,
-    mut conns: Vec<OutConn>,
+    mut tx: TxState,
 ) -> bool needs { std.sys.Net, std.sys.Clock } {
-    let idx = conn_index_for(mut conns, dest)
-    if conns[idx].raw < 0 {
-        conns[idx].raw = open_out_conn(dest)
+    let idx = conn_index_for(mut tx.conns, dest)
+    if tx.conns[idx].raw < 0 {
+        tx.conns[idx].raw = open_out_conn(dest)
     }
-    if conns[idx].raw < 0 {
+    if tx.conns[idx].raw < 0 {
         return false
     }
-    let fd = std.os.from_raw(conns[idx].raw)
+    let fd = std.os.from_raw(tx.conns[idx].raw)
     let deadline = std.u64.saturating_add(monotonic_ns(), BULK_WRITE_TIMEOUT_NS)
     let ok = send_bytes_by(fd, small, deadline) && send_bytes_by(fd, data, deadline)
     if ok {
-        conns[idx].raw = std.os.into_raw(move fd)
+        tx.conns[idx].raw = std.os.into_raw(move fd)
         let _ = route.stats.with(|s: TopicStats| -> u64 { s.add_sent(); 0u64 })
         true
     } else {
         std.sys.Net.close_quiet(move fd)
-        conns[idx].raw = -1i32
+        tx.conns[idx].raw = -1i32
         false
     }
+}
+
+/// Sends one frame to one peer: tries the same-host FFI shared-memory slot
+/// path first and falls back to TCP when shm is unavailable, stale, or the
+/// frame does not fit a slot.
+priv fn send_peer_bulk(
+    route: view BulkSendRoute,
+    dest: std.sys.SocketAddr,
+    small: std.bytes.Bytes,
+    data: std.bytes.Bytes,
+    seq: u64,
+    mut tx: TxState,
+) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Fs, FleshShm } {
+    if small.len() + data.len() <= SHM_SLOT_CAP {
+        let si = shm_index_for(mut tx.shms, dest)
+        if tx.shms[si].addr == 0u64 {
+            let opened = shm_tx_open(dest, route.topic_id)
+            tx.shms[si].addr = opened.addr
+            tx.shms[si].next_version = opened.next_version
+        }
+        if tx.shms[si].addr != 0u64 && shm_tx_alive(tx.shms[si]) {
+            tx.shms[si].next_version += 1u64
+            let slot = (seq + route.topic_id.to_u64()) % SHM_SLOT_COUNT
+            let wrote = shm_tx_write(tx.shms[si], slot, small, data, tx.shms[si].next_version)
+            if wrote {
+                if tx.notify_raw < 0 {
+                    let sock: Option<std.os.Fd> = try {
+                        .Some(std.sys.bind_udp(std.sys.SocketAddr.unspecified(0u16))?)
+                    } catch {
+                        _ => .None,
+                    }
+                    match sock {
+                        .Some(d) => {
+                            tx.notify_raw = std.os.into_raw(move d)
+                        }
+                        .None => {}
+                    }
+                }
+                if tx.notify_raw >= 0 {
+                    let nf = std.os.from_raw(tx.notify_raw)
+                    let bell: Vec<u8> = [1u8]
+                    let _ = try {
+                        let _ = std.sys.Net.send_to(nf, dest, bell.view_of())?
+                        true
+                    } catch {
+                        _ => false
+                    }
+                    let _ = std.os.into_raw(move nf)
+                }
+                let _ = route.stats.with(|s: TopicStats| -> u64 { s.add_sent(); 0u64 })
+                return true
+            }
+            shm_tx_close(tx.shms[si])
+            tx.shms[si].addr = 0u64
+            tx.shms[si].next_version = 0u64
+        }
+    }
+    send_peer_frame(route, dest, small, data, mut tx)
 }
 
 priv fn send_tensor_frame(
@@ -869,8 +1213,8 @@ priv fn send_tensor_frame(
     move t: Tensor,
     seq: u64,
     live: [std.sys.SocketAddr],
-    mut conns: Vec<OutConn>,
-) -> bool needs { std.sys.Net, std.sys.Clock } {
+    mut tx: TxState,
+) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Fs, FleshShm } {
     let meta = encode_tensor_meta(t)
     let meta_len = meta.len()
     let payload_len = 4u64 + meta_len + t.byte_len()
@@ -906,7 +1250,7 @@ priv fn send_tensor_frame(
     let sv = route.static_dests.view_of()
     let j: u64 = 0
     while j < sv.len() {
-        if send_peer_frame(route, sv[j], small, data, mut conns) {
+        if send_peer_bulk(route, sv[j], small, data, seq, mut tx) {
             wrote = true
         }
         j += 1u64
@@ -914,13 +1258,13 @@ priv fn send_tensor_frame(
     let k: u64 = 0
     while k < live.len() {
         if !route.static_dests.contains(live[k]) {
-            if send_peer_frame(route, live[k], small, data, mut conns) {
+            if send_peer_bulk(route, live[k], small, data, seq, mut tx) {
                 wrote = true
             }
         }
         k += 1u64
     }
-    prune_conns(mut conns, route, live)
+    prune_tx(mut tx, route, live)
     wrote
 }
 
@@ -940,12 +1284,12 @@ priv fn maybe_refresh_dests(
     }
 }
 
-pub fn bulk_writer_loop(move args: BulkWriterArgs) needs { std.sys.Net, std.sys.Clock } {
+pub fn bulk_writer_loop(move args: BulkWriterArgs) needs { std.sys.Net, std.sys.Clock, std.sys.Fs, FleshShm } {
     let BulkWriterArgs { outbox, peers, gen, sender_id, stop } = move args
     let BulkOutbox { route, wake_chan, wake_rx } = move outbox
     let seqs: u64 = 0u64
     let state = WriterState {
-        conns: Vec.new<OutConn>(),
+        tx: TxState { conns: Vec.new<OutConn>(), shms: Vec.new<ShmTx>(), notify_raw: -1i32 },
         gen_seen: std.u64.MAX,
         live_dests: Vec.new<std.sys.SocketAddr>(),
     }
@@ -966,12 +1310,12 @@ pub fn bulk_writer_loop(move args: BulkWriterArgs) needs { std.sys.Net, std.sys.
                 }
                 .Some(t) => {
                     seqs += 1u64
-                    let _ = send_tensor_frame(route, move t, seqs, state.live_dests.view_of(), mut state.conns)
+                    let _ = send_tensor_frame(route, move t, seqs, state.live_dests.view_of(), mut state.tx)
                 }
             }
         }
     }
-    close_all_conns(mut state.conns)
+    close_all_tx(mut state.tx)
     cleanup_bulk_writer_args(BulkWriterArgs {
         outbox: BulkOutbox { route, wake_chan, wake_rx },
         peers,
@@ -981,7 +1325,7 @@ pub fn bulk_writer_loop(move args: BulkWriterArgs) needs { std.sys.Net, std.sys.
     })
 }
 
-pub fn spawn_bulk_listener(move args: BulkListenArgs) -> std.sys.Thread<()> needs { std.sys.Threads, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError } {
+pub fn spawn_bulk_listener(move args: BulkListenArgs) -> std.sys.Thread<()> needs { std.sys.Threads, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Fs, FleshShm } fails { std.sys.IoError } {
     match std.sys.Thread.spawn(move args, { move a => bulk_listener_loop(move a) }) {
         Result.Ok(t) => t,
         Result.Err(err) => {
@@ -992,7 +1336,7 @@ pub fn spawn_bulk_listener(move args: BulkListenArgs) -> std.sys.Thread<()> need
     }
 }
 
-pub fn spawn_bulk_writer(move args: BulkWriterArgs) -> std.sys.Thread<()> needs { std.sys.Threads, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+pub fn spawn_bulk_writer(move args: BulkWriterArgs) -> std.sys.Thread<()> needs { std.sys.Threads, std.sys.Net, std.sys.Clock, std.sys.Fs, FleshShm } fails { std.sys.IoError } {
     match std.sys.Thread.spawn(move args, { move a => bulk_writer_loop(move a) }) {
         Result.Ok(t) => t,
         Result.Err(err) => {

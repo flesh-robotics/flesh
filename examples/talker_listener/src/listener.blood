@@ -51,7 +51,8 @@ priv fn parse_cli(args: Vec<str>) -> Option<ListenerArgs> {
     .Some(ListenerArgs { count })
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Threads, std.sys.Clock, std.sys.Poll } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Threads, std.sys.Clock, std.sys.Poll, std.sys.Fs } {
+    provide { flesh.FleshShm } {
     let argv = std.os.args()
     let cfg: ListenerArgs = match parse_cli(argv) {
         .Some(c) => c,
@@ -118,4 +119,5 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Thr
     }
     print_line("listener: received $received message(s)\n")
     0u8
+    }
 }

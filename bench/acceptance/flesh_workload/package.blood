@@ -3,5 +3,5 @@ Package {
     // Package root is this directory so tests live in tests/ beside src/.
     src: "."
     entry: "bench_flesh.main"
-    deps: [Dep { name: "flesh", caps: [.Clock, .Net, .Scheduler] }]
+    deps: [Dep { name: "flesh", caps: [.Clock, .Fs, .Net, .Scheduler], allow_ffi: true }]
 }

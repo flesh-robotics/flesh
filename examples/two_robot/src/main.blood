@@ -177,7 +177,7 @@ priv fn make_peers(cfg: CliArgs) -> Vec<flesh.PeerConfig> {
     out
 }
 
-priv fn robot_a_thread(move args: APubArgs) -> u8 needs { std.sys.Net, std.sys.Threads, std.sys.Clock, std.sys.Stdio, std.sys.Poll } {
+priv fn robot_a_thread(move args: APubArgs) -> u8 needs { std.sys.Net, std.sys.Threads, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs, flesh.FleshShm } {
     let APubArgs { control_port, bulk_port, discovery_port, peers, seconds } = move args
     let node_cfg = flesh.NodeConfig {
         robot_id: 1u64,
@@ -369,7 +369,7 @@ priv fn spawn_b_infer(move args: BInferArgs) -> std.sys.Thread<()> needs { std.s
     }
 }
 
-priv fn run_a_main(cfg: CliArgs) -> u8 needs { std.sys.Net, std.sys.Threads, std.sys.Clock, std.sys.Stdio, std.sys.Poll } {
+priv fn run_a_main(cfg: CliArgs) -> u8 needs { std.sys.Net, std.sys.Threads, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs, flesh.FleshShm } {
     let peers = make_peers(cfg)
     let args = APubArgs {
         control_port: cfg.control_port,
@@ -389,7 +389,7 @@ priv fn run_a_main(cfg: CliArgs) -> u8 needs { std.sys.Net, std.sys.Threads, std
     }
 }
 
-priv fn run_b_main(cfg: CliArgs) -> u8 needs { std.sys.Net, std.sys.Threads, std.sys.Clock, std.sys.Stdio, std.sys.Poll } {
+priv fn run_b_main(cfg: CliArgs) -> u8 needs { std.sys.Net, std.sys.Threads, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Fs, flesh.FleshShm } {
     let peers = make_peers(cfg)
     let node_cfg = flesh.NodeConfig {
         robot_id: 2u64,
@@ -453,7 +453,8 @@ priv fn run_b_main(cfg: CliArgs) -> u8 needs { std.sys.Net, std.sys.Threads, std
     0u8
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Threads, std.sys.Clock, std.sys.Poll } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Threads, std.sys.Clock, std.sys.Poll, std.sys.Fs } {
+    provide { flesh.FleshShm } {
     let argv = std.os.args()
     match parse_cli(argv) {
         .None => {
@@ -464,5 +465,6 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Thr
             Role.A => run_a_main(cfg),
             Role.B => run_b_main(cfg),
         },
+    }
     }
 }

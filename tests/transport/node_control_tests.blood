@@ -14,7 +14,7 @@ test "sequence gap and age arithmetic" {
 }
 
 test "critical messages cross loopback and newest wins" {
-    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live } {
+    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.SystemFs, FleshShm } {
         let peers_b: Vec<PeerConfig> = []
         let b_cfg = NodeConfig { robot_id: 2, control_port: 17411, bulk_port: 17412, discovery_port: 0, peers: peers_b }
         let b = Node.new(b_cfg)?
@@ -52,7 +52,7 @@ test "critical messages cross loopback and newest wins" {
 }
 
 test "schema mismatch is rejected and counted" {
-    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live } {
+    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.SystemFs, FleshShm } {
         let peers_b: Vec<PeerConfig> = []
         let b_cfg = NodeConfig { robot_id: 2, control_port: 17401, bulk_port: 17402, discovery_port: 0, peers: peers_b }
         let b = Node.new(b_cfg)?
@@ -86,7 +86,7 @@ test "schema mismatch is rejected and counted" {
 }
 
 test "lane mismatch is rejected and counted" {
-    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live } {
+    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.SystemFs, FleshShm } {
         let peers_b: Vec<PeerConfig> = []
         let b_cfg = NodeConfig { robot_id: 2, control_port: 17405, bulk_port: 17406, discovery_port: 0, peers: peers_b }
         let b = Node.new(b_cfg)?
@@ -119,7 +119,7 @@ test "lane mismatch is rejected and counted" {
 }
 
 test "malformed datagrams are rejected" {
-    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live } {
+    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.SystemFs, FleshShm } {
         let peers_b: Vec<PeerConfig> = []
         let b_cfg = NodeConfig { robot_id: 2, control_port: 17408, bulk_port: 17409, discovery_port: 0, peers: peers_b }
         let b = Node.new(b_cfg)?

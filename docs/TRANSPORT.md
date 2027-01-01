@@ -28,36 +28,47 @@ These changes cut the Flesh acceptance medians from 3-5 critical misses,
 (20/30 trials clean), 1.14 ms jitter, 16.2 ms tensor p99 and 110 ms sender
 CPU, with 47/47 tests passing.
 
-## Same-host shared memory: evaluated and deferred
+## Same-host shared memory (FFI, implemented)
 
-A shared-memory bulk fast path was implemented and tested (48/48 tests,
-including an explicit slot-file check):
+The same-host bulk fast path is implemented with a tiny C shim
+(`src/transport/shm_ffi.c`, exported as `flesh.FleshShm`): `mmap`/`munmap`,
+`memcpy` helpers for mapped memory, and acquire/release atomic 64-bit loads
+and stores for slot publication. It uses FFI because Blood 0.0.28's safe
+shared-memory API has no bulk writable view and its `copy_out` path measured
+4.9-6.3 ms per 1.2 MB, slower than loopback TCP.
 
-- receiver-owned file `/dev/shm/flesh-<bulk_port>.shm` with a 40-byte header,
-  four 2 MiB frame slots, a receiver heartbeat for staleness detection, and a
-  read-only `SharedReadMap` in the bulk listener;
-- sender-side `pwrite` of the complete FLSH bulk frame into a slot, then the
-  slot version word published last; a 1-byte UDP doorbell on the peer's bulk
-  port wakes the receiver, with a 50 ms poll-timeout scan as fallback;
-- automatic TCP fallback when the file is missing/stale, the peer is remote,
-  or the frame exceeds a slot.
+Design:
 
-It was not kept because it is slower than loopback TCP on Blood 0.0.28:
+- Every subscribed tensor topic gets its own receiver-owned tmpfs file
+  `/dev/shm/flesh-<bulk_port>-<topic_id>.shm` (one file per topic keeps each
+  per-topic writer a single producer, so no cross-writer atomics are needed).
+- Layout: 40-byte header (magic, version, slot count, slot capacity,
+  receiver heartbeat), 64-byte metadata per slot (version word, frame
+  length), then four 2 MiB frame slots. A slot holds one complete FLSH bulk
+  frame (52-byte header | meta_len | meta | raw tensor bytes).
+- Sender writer: maps the file writable, copies the frame into a slot with
+  `memcpy`, publishes the frame length and then the version word with a
+  release store, and sends a 1-byte UDP doorbell to the peer's bulk port.
+  Frames larger than a slot, remote peers, or stale/missing files fall back
+  to TCP.
+- Receiver bulk listener: maps each topic's file writable, registers the
+  doorbell UDP socket in the same `Poll` loop as the TCP listener, copies
+  ready slots out in ascending version order with `memcpy` into a
+  `TensorBuf`, verifies the version word again (torn-read guard) and the
+  CRC32, routes them as usual, and refreshes a 100 ms heartbeat. A poll
+  timeout scan covers lost doorbells. Files are removed on clean stop.
 
-- the only safe bulk read from shared memory, `SharedReadMap.copy_out`, took
-  4.9-6.3 ms per 1.2 MB tensor (and `Fs.write_at` on the tmpfs file ~1.5 ms),
-  while the whole loopback TCP tensor path measured 0.5-1.3 ms p50;
-- Blood 0.0.28 offers no zero-copy slice of a shared mapping and no byte
-  write into a writable mapping (only scalar `SharedRwPin` stores), so a
-  true zero-copy tensor handoff is not expressible without FFI;
-- with the benchmark's 31 spinner workers, the extra receiver-side copy
-  increased tensor p99 and critical misses instead of reducing them.
+Programs that call `Node.start` must wrap the call in
+`provide { flesh.FleshShm } { ... }` and depend on `flesh` with
+`allow_ffi: true` (the examples and benchmark workload already do).
 
-Revisit shared memory if Blood exposes a fast writable mapping view or a
-zero-copy shared slice, or if an FFI-backed mapping is acceptable. Receive
-buffer pooling is deferred for the same reason: `Tensor` owns its buffer and
-there is no drop hook to return buffers to a pool.
+Measured on this workstation: the FFI path cut the 1.2 MB tensor p50 from
+~7-11 ms (the earlier `SharedReadMap.copy_out` prototype) to ~2-5 ms under
+background load; a quiet host is still needed for a clean comparison against
+the TCP path (quiet-host TCP was p50 0.5-1.3 ms). Receive-buffer pooling
+remains deferred: `Tensor` owns its buffer and there is no drop hook to
+return buffers to a pool.
 
 Note: later benchmark attempts on this workstation ran while unrelated
-desktop jobs (Blender, Godot) were consuming most CPUs; use a quiet host for
-new comparative measurements.
+desktop jobs (Blender, Godot, RustDesk, browsers) were consuming CPUs; use a
+quiet host for new comparative measurements.

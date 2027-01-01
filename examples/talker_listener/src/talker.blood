@@ -57,7 +57,8 @@ priv fn parse_cli(args: Vec<str>) -> Option<TalkerArgs> {
     .Some(TalkerArgs { count, peer_host })
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Threads, std.sys.Clock, std.sys.Poll } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Threads, std.sys.Clock, std.sys.Poll, std.sys.Fs } {
+    provide { flesh.FleshShm } {
     let argv = std.os.args()
     let cfg: TalkerArgs = match parse_cli(argv) {
         .Some(c) => c,
@@ -136,4 +137,5 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Thr
         }
     }
     0u8
+    }
 }

@@ -314,7 +314,7 @@ priv fn spawn_recv(move args: RecvArgs) -> std.sys.Thread<()> needs { std.sys.Th
     }
 }
 
-pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Threads, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError } {
+pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Threads, std.sys.Clock, std.sys.Poll, std.sys.Fs, FleshShm } fails { std.sys.IoError } {
     let Node { config, fd, tcp, peers, peer_gen, routes, tensor_routes, tensor_sends, .. } = move n
     let robot_id = config.robot_id
     let control_port = config.control_port
@@ -322,7 +322,7 @@ pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Thre
     let discovery_port = config.discovery_port
     let stop = std.sync.Shared.new_atomic<u32>(0u32)
     let udp_args = RecvArgs { fd, routes, stop: std.sync.Shared.share(stop) }
-    let bulk_args = BulkListenArgs { listener: tcp, routes: tensor_routes, stop: std.sync.Shared.share(stop) }
+    let bulk_args = BulkListenArgs { listener: tcp, routes: tensor_routes, stop: std.sync.Shared.share(stop), bulk_port: bulk_port }
     let handle: std.sys.Thread<()> = try {
         spawn_recv(move udp_args)?
     } catch {

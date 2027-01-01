@@ -1,7 +1,7 @@
 namespace flesh
 
 test "tensor crosses loopback bulk plane intact" {
-    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live } {
+    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.SystemFs, FleshShm } {
         let peers_b: Vec<PeerConfig> = []
         let b_cfg = NodeConfig { robot_id: 2, control_port: 17420, bulk_port: 17421, discovery_port: 0, peers: peers_b }
         let b = Node.new(b_cfg)?
@@ -42,7 +42,7 @@ test "tensor crosses loopback bulk plane intact" {
 }
 
 test "bulk newest wins and unread tensors are superseded" {
-    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live } {
+    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.SystemFs, FleshShm } {
         let peers_b: Vec<PeerConfig> = []
         let b_cfg = NodeConfig { robot_id: 2, control_port: 17424, bulk_port: 17425, discovery_port: 0, peers: peers_b }
         let b = Node.new(b_cfg)?
@@ -89,7 +89,7 @@ test "bulk newest wins and unread tensors are superseded" {
 }
 
 test "partially sent bulk frame is completed before offering" {
-    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live } {
+    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.SystemFs, FleshShm } {
         let peers_b: Vec<PeerConfig> = []
         let b_cfg = NodeConfig { robot_id: 2, control_port: 17428, bulk_port: 17429, discovery_port: 0, peers: peers_b }
         let b = Node.new(b_cfg)?
@@ -139,7 +139,7 @@ test "partially sent bulk frame is completed before offering" {
 }
 
 test "unreachable bulk peer never blocks publish" {
-    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live } {
+    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.SystemFs, FleshShm } {
         let peers_a: Vec<PeerConfig> = [PeerConfig { robot_id: 2, host: "127.0.0.1", control_port: 17498, bulk_port: 17499 }]
         let a_cfg = NodeConfig { robot_id: 1, control_port: 0, bulk_port: 0, discovery_port: 0, peers: peers_a }
         let a = Node.new(a_cfg)?
@@ -173,7 +173,7 @@ test "meta encode/decode round-trips and rejects bad tags" {
 }
 
 test "stalled bulk peer times out instead of blocking the writer" {
-    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live } {
+    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.SystemFs, FleshShm } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(17432), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
         let peers_a: Vec<PeerConfig> = [PeerConfig { robot_id: 2u64, host: "127.0.0.1", control_port: 17430u16, bulk_port: 17432u16 }]
@@ -242,7 +242,7 @@ priv fn connection_counter(move args: ConnectionCountArgs) -> u64 needs { std.sy
 }
 
 test "bulk keeps one TCP connection across frames" {
-    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live } {
+    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.SystemFs, FleshShm } {
         let listener: std.os.Fd = try {
             std.sys.Net.listen(std.sys.SocketAddr.localhost(17444), std.sys.ListenOptions {})?
         } catch {
@@ -350,7 +350,7 @@ test "bulk keeps one TCP connection across frames" {
 }
 
 test "per-topic bulk writers deliver two tensor topics" {
-    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live } {
+    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.SystemFs, FleshShm } {
         let sa: Vec<u64> = [2u64, 2u64]
         let ta = Tensor.zeros(DType.U8, move sa)?
         let bta = ta.bytes_mut()
@@ -409,5 +409,70 @@ test "per-topic bulk writers deliver two tensor topics" {
         let .Some(tb2) = got_b else { assert false; return }
         assert tb2.bytes()[1] == 9u8
         assert sub_a.stats().received == 1 && sub_b.stats().received == 1
+    }
+}
+
+test "same-host tensors use the shared-memory slot file" {
+    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.SystemFs, FleshShm } {
+        let peers_b: Vec<PeerConfig> = []
+        let b_cfg = NodeConfig { robot_id: 2u64, control_port: 17468u16, bulk_port: 17469u16, discovery_port: 0u16, peers: peers_b }
+        let b = Node.new(b_cfg)?
+        let sub: TensorSubscriber = try {
+            b.subscribe_tensor("camera")?
+        } catch {
+            err => { let _ = err; b.release(); assert false; return },
+        }
+        defer sub.release()
+        let b_run = b.start()?
+        defer b_run.stop()
+        let shm_file = shm_path(17469u16, topic_id_of("camera"))
+        let shm_ready: bool = false
+        let tries: u64 = 0
+        while !shm_ready && tries < 100u64 {
+            if std.sys.Fs.exists(shm_file)? {
+                shm_ready = true
+            } else {
+                std.time.sleep(std.time.millis(10))
+                tries += 1u64
+            }
+        }
+        assert shm_ready
+        let peers_a: Vec<PeerConfig> = [PeerConfig { robot_id: 2u64, host: "127.0.0.1", control_port: 17468u16, bulk_port: 17469u16 }]
+        let a_cfg = NodeConfig { robot_id: 1u64, control_port: 17470u16, bulk_port: 17471u16, discovery_port: 0u16, peers: peers_a }
+        let a = Node.new(a_cfg)?
+        let pub_a: TensorPublisher = try {
+            a.advertise_tensor("camera")?
+        } catch {
+            err => { let _ = err; a.release(); assert false; return },
+        }
+        defer pub_a.release()
+        let a_run = a.start()?
+        defer a_run.stop()
+        let shape: Vec<u64> = [3u64, 4u64]
+        let t = Tensor.zeros(DType.F32, move shape)?
+        let bts = t.bytes_mut()
+        bts[0] = 1u8
+        bts[47] = 9u8
+        pub_a.publish(move t)?
+        std.time.sleep(std.time.millis(200))
+        let fd = std.sys.Fs.open(shm_file, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let any_published: bool = false
+        let si: u64 = 0
+        while si < SHM_SLOT_COUNT {
+            let b8 = std.bytes.Bytes.with_capacity(8u64)
+            let n = std.sys.Fs.read_at(fd, shm_slot_meta_off(si), 8u64, mut b8)?
+            if n == 8u64 && std.bytes.load_u64_le(b8.view_of(), 0u64) != 0u64 {
+                any_published = true
+            }
+            si += 1u64
+        }
+        assert any_published
+        let got = sub.take_latest()
+        let .Some(gt) = got else { assert false; return }
+        assert gt.byte_len() == 48 && gt.bytes()[0] == 1 && gt.bytes()[47] == 9
+        let want: Vec<u64> = [3u64, 4u64]
+        assert gt.shape == want
+        assert sub.stats().received == 1
     }
 }

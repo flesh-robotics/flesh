@@ -1,0 +1,246 @@
+/// Same-host shared-memory bulk transport (FFI-backed).
+///
+/// Each tensor subscription owns one tmpfs file
+/// `/dev/shm/flesh-<bulk_port>-<topic_id>.shm` mapped writable by the
+/// receiver and by that topic's single writer thread. Layout: 40-byte header
+/// (magic, version, slot count, slot capacity, receiver heartbeat), 64 bytes
+/// of metadata per slot (version/ready word, frame length), and
+/// `SHM_SLOT_COUNT` fixed 2 MiB frame slots starting at `SHM_HEADER_BYTES`.
+/// A slot holds one complete FLSH bulk frame (52-byte header | meta_len u32 |
+/// meta | raw tensor bytes). The sender writes the bytes with a C `memcpy`
+/// into the mapping, then publishes the slot version word with a release
+/// store; the receiver reads the mapping directly (acquire loads + memcpy
+/// into a `TensorBuf`), so the only copies are the two fast `memcpy`s
+/// instead of page-cache syscalls or the slow `SharedReadMap.copy_out`.
+namespace flesh
+
+pub shareable extern service FleshShm {
+    fn map_rw(fd: i32, len: u64) -> u64 = "flesh_shm_map_rw";
+    fn map_ro(fd: i32, len: u64) -> u64 = "flesh_shm_map_ro";
+    fn unmap(addr: u64, len: u64) -> i32 = "flesh_shm_unmap";
+    fn write(addr: u64, off: u64, src: [u8]) = "flesh_shm_write";
+    fn read(addr: u64, off: u64, mut dst: [u8]) = "flesh_shm_read";
+    fn load_u64(addr: u64, off: u64) -> u64 = "flesh_shm_load_u64";
+    fn store_u64(addr: u64, off: u64, v: u64) = "flesh_shm_store_u64";
+}
+
+pub const SHM_MAGIC: u64 = 0x464C53484D303031;
+pub const SHM_VERSION: u64 = 1;
+pub const SHM_SLOT_COUNT: u64 = 4;
+pub const SHM_SLOT_CAP: u64 = 2_097_152;
+pub const SHM_HEADER_BYTES: u64 = 4096;
+pub const SHM_META_STRIDE: u64 = 64;
+pub const SHM_OFF_MAGIC: u64 = 0;
+pub const SHM_OFF_VERSION: u64 = 8;
+pub const SHM_OFF_SLOT_COUNT: u64 = 16;
+pub const SHM_OFF_SLOT_CAP: u64 = 24;
+pub const SHM_OFF_HEARTBEAT: u64 = 32;
+pub const SHM_SLOT_META_BASE: u64 = 64;
+pub const SHM_OFF_SLOT_VER: u64 = 0;
+pub const SHM_OFF_SLOT_LEN: u64 = 8;
+pub const SHM_HEARTBEAT_TTL_NS: u64 = 500_000_000;
+pub const SHM_DOORBELL_TOKEN: u64 = 0xFFFFFFFFFFFFFFFF;
+
+pub fn shm_path(bulk_port: u16, topic_id: u32) -> str {
+    "/dev/shm/flesh-$bulk_port-$topic_id.shm"
+}
+
+pub fn shm_file_size() -> u64 {
+    SHM_HEADER_BYTES + SHM_SLOT_COUNT * SHM_SLOT_CAP
+}
+
+pub fn shm_slot_meta_off(i: u64) -> u64 {
+    SHM_SLOT_META_BASE + i * SHM_META_STRIDE
+}
+
+pub fn shm_slot_data_off(i: u64) -> u64 {
+    SHM_HEADER_BYTES + i * SHM_SLOT_CAP
+}
+
+fn shm_heartbeat_fresh(hb: u64, now_ns: u64) -> bool {
+    hb != 0u64 && now_ns >= hb && now_ns - hb <= SHM_HEARTBEAT_TTL_NS
+}
+
+pub fn shm_dest_is_local(dest: std.sys.SocketAddr) -> bool needs { std.sys.Net } {
+    match dest.ip() {
+        std.sys.IpAddr.V4(v4) => {
+            let o = v4.octets()
+            if o[0] == 127u8 {
+                return true
+            }
+            let locals: Vec<std.sys.Ipv4Addr> = try {
+                std.sys.Net.local_addrs()?
+            } catch {
+                _ => return false,
+            }
+            let lv = locals.view_of()
+            let i: u64 = 0
+            while i < lv.len() {
+                if lv[i] == v4 {
+                    return true
+                }
+                i += 1u64
+            }
+            false
+        }
+        std.sys.IpAddr.V6(v6) => v6 == std.sys.Ipv6Addr.LOCALHOST,
+    }
+}
+
+/// Receiver-side region for one subscribed tensor topic. `addr` is the
+/// writable mapping address (0 when shared memory is unavailable).
+pub struct ShmRxRegion {
+    pub topic_id: u32,
+    pub schema_id: u64,
+    pub addr: u64,
+    pub seen: Vec<u64>,
+    pub last_hb: u64,
+    pub path: str,
+}
+
+pub fn shm_region_open(bulk_port: u16, topic_id: u32, schema_id: u64) -> ShmRxRegion needs { std.sys.Fs, std.sys.Clock, FleshShm } {
+    let empty = ShmRxRegion {
+        topic_id,
+        schema_id,
+        addr: 0u64,
+        seen: Vec.new<u64>(),
+        last_hb: 0u64,
+        path: "",
+    }
+    if bulk_port == 0u16 {
+        return empty
+    }
+    let path = shm_path(bulk_port, topic_id)
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreate)?
+    } catch {
+        _ => return empty,
+    }
+    let sized: bool = try {
+        let _ = std.sys.Fs.truncate(fd, shm_file_size())?
+        true
+    } catch {
+        _ => false
+    }
+    if !sized {
+        std.sys.Fs.close_quiet(move fd)
+        return empty
+    }
+    let raw_fd = std.os.into_raw(move fd)
+    let addr = FleshShm.map_rw(raw_fd, shm_file_size())
+    let _ = std.sys.Fs.close_quiet(std.os.from_raw(raw_fd))
+    if addr == 0u64 {
+        let _ = try { std.sys.Fs.remove(path)?; true } catch { _ => false }
+        return empty
+    }
+    FleshShm.store_u64(addr, SHM_OFF_MAGIC, SHM_MAGIC)
+    FleshShm.store_u64(addr, SHM_OFF_VERSION, SHM_VERSION)
+    FleshShm.store_u64(addr, SHM_OFF_SLOT_COUNT, SHM_SLOT_COUNT)
+    FleshShm.store_u64(addr, SHM_OFF_SLOT_CAP, SHM_SLOT_CAP)
+    let seen = Vec.filled<u64>(SHM_SLOT_COUNT, 0u64)
+    let i: u64 = 0
+    while i < SHM_SLOT_COUNT {
+        let meta = shm_slot_meta_off(i)
+        FleshShm.store_u64(addr, meta + SHM_OFF_SLOT_VER, 0u64)
+        FleshShm.store_u64(addr, meta + SHM_OFF_SLOT_LEN, 0u64)
+        i += 1u64
+    }
+    let hb = monotonic_ns()
+    FleshShm.store_u64(addr, SHM_OFF_HEARTBEAT, hb)
+    ShmRxRegion { topic_id, schema_id, addr, seen, last_hb: hb, path }
+}
+
+pub fn shm_region_close(r: ShmRxRegion) needs { std.sys.Fs, FleshShm } {
+    if r.addr != 0u64 {
+        let _ = FleshShm.unmap(r.addr, shm_file_size())
+        let _ = try { std.sys.Fs.remove(r.path)?; true } catch { _ => false }
+    }
+}
+
+pub fn shm_region_heartbeat(mut r: ShmRxRegion, now_ns: u64) needs { FleshShm } {
+    if r.addr != 0u64 && now_ns >= r.last_hb && now_ns - r.last_hb >= 100_000_000u64 {
+        FleshShm.store_u64(r.addr, SHM_OFF_HEARTBEAT, now_ns)
+        r.last_hb = now_ns
+    }
+}
+
+/// Sender-side attachment to one peer's per-topic shm region.
+pub struct ShmTx {
+    pub dest: std.sys.SocketAddr,
+    pub addr: u64,
+    pub next_version: u64,
+}
+
+pub fn shm_tx_none(dest: std.sys.SocketAddr) -> ShmTx {
+    ShmTx { dest, addr: 0u64, next_version: 0u64 }
+}
+
+pub fn shm_tx_open(dest: std.sys.SocketAddr, topic_id: u32) -> ShmTx needs { std.sys.Fs, std.sys.Net, std.sys.Clock, FleshShm } {
+    let none = ShmTx { dest, addr: 0u64, next_version: 0u64 }
+    if !shm_dest_is_local(dest) {
+        return none
+    }
+    let path = shm_path(dest.port(), topic_id)
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite)?
+    } catch {
+        _ => return none,
+    }
+    let big_enough: bool = try {
+        std.sys.Fs.size(fd)? >= shm_file_size()
+    } catch {
+        _ => false
+    }
+    if !big_enough {
+        std.sys.Fs.close_quiet(move fd)
+        return none
+    }
+    let raw_fd = std.os.into_raw(move fd)
+    let addr = FleshShm.map_rw(raw_fd, shm_file_size())
+    let _ = std.sys.Fs.close_quiet(std.os.from_raw(raw_fd))
+    if addr == 0u64 {
+        return none
+    }
+    let hb = FleshShm.load_u64(addr, SHM_OFF_HEARTBEAT)
+    let valid = FleshShm.load_u64(addr, SHM_OFF_MAGIC) == SHM_MAGIC
+        && FleshShm.load_u64(addr, SHM_OFF_VERSION) == SHM_VERSION
+        && FleshShm.load_u64(addr, SHM_OFF_SLOT_COUNT) == SHM_SLOT_COUNT
+        && FleshShm.load_u64(addr, SHM_OFF_SLOT_CAP) == SHM_SLOT_CAP
+        && shm_heartbeat_fresh(hb, monotonic_ns())
+    if !valid {
+        let _ = FleshShm.unmap(addr, shm_file_size())
+        return none
+    }
+    ShmTx { dest, addr, next_version: monotonic_ns() }
+}
+
+pub fn shm_tx_alive(tx: ShmTx) -> bool needs { std.sys.Clock, FleshShm } {
+    if tx.addr == 0u64 {
+        return false
+    }
+    let hb = FleshShm.load_u64(tx.addr, SHM_OFF_HEARTBEAT)
+    shm_heartbeat_fresh(hb, monotonic_ns())
+}
+
+pub fn shm_tx_write(tx: ShmTx, slot: u64, small: std.bytes.Bytes, data: std.bytes.Bytes, version: u64) -> bool needs { FleshShm } {
+    if tx.addr == 0u64 || slot >= SHM_SLOT_COUNT {
+        return false
+    }
+    let flen = small.len() + data.len()
+    if flen + 8u64 > SHM_SLOT_CAP {
+        return false
+    }
+    let data_off = shm_slot_data_off(slot)
+    let meta = shm_slot_meta_off(slot)
+    FleshShm.write(tx.addr, data_off, small.view_of())
+    FleshShm.write(tx.addr, data_off + small.len(), data.view_of())
+    FleshShm.store_u64(tx.addr, meta + SHM_OFF_SLOT_LEN, flen)
+    FleshShm.store_u64(tx.addr, meta + SHM_OFF_SLOT_VER, version)
+    true
+}
+
+pub fn shm_tx_close(tx: ShmTx) needs { FleshShm } {
+    if tx.addr != 0u64 {
+        let _ = FleshShm.unmap(tx.addr, shm_file_size())
+    }
+}

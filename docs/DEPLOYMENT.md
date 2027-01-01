@@ -23,8 +23,17 @@ workers.
   reading loses its frame and can delay other bulk frames by at most that
   deadline, never a critical publish or take.
 - Transport threads wait on socket readiness (UDP control and TCP listener)
-  or on a publish wakeup (bulk writer) instead of polling; idle nodes wake
+  or on a publish wakeup (bulk writers) instead of polling; idle nodes wake
   only for their poll timeout (20-50 ms) and stop within that delay.
+- Same-host tensor topics use `/dev/shm/flesh-<bulk_port>-<topic_id>.shm`
+  shared-memory slot files (about 8 MiB per subscribed topic, removed on a
+  clean stop; stale files are reused/overwritten and ignored by senders when
+  the heartbeat is old). The receiver binds UDP on the same port number as
+  its TCP bulk port for shared-memory doorbells. Remote peers, missing/stale
+  files, or frames over 2 MiB use TCP. This path needs a C compiler (the
+  package builds `src/transport/shm_ffi.c`) and programs that call
+  `Node.start` must depend on `flesh` with `allow_ffi: true` and wrap the
+  call in `provide { flesh.FleshShm } { ... }`.
 
 ## Firewall / port table
 
