@@ -784,8 +784,8 @@ flesh action call <action> <Package.Action> <goal-json> [--timeout-ms N] [--canc
 flesh action cancel <action> <goal-id> [--timeout-ms N]
 
 # topic pub: <topic> <Message|Tensor> <JSON fields> [flags]
-flesh topic pub chatter HelloMsg '{"seq": 1, "data": "hi"}' --count 1
-flesh topic pub chatter talker_listener.HelloMsg '{"seq": 1, "data": "hi"}' --lane best-effort
+flesh topic pub chatter std_msgs.String '{"data": "hi"}' --count 1
+flesh topic pub chatter std_msgs.String '{"data": "hi"}' --lane best-effort
 flesh topic pub camera Tensor '{"dtype":"f32","shape":[2,2],"data":[1,2,3,4]}' --count 1
 
 # topic echo / hz: advertise via UDP discovery and print messages/rate
