@@ -1,0 +1,46 @@
+namespace flesh
+
+test "fragment assembler reassembles out of order and ignores duplicates" {
+    let asm = FragmentAssembler.new()
+    let total: u64 = FRAGMENT_CHUNK + 5u64
+    let first = Vec.filled<u8>(FRAGMENT_CHUNK, 7u8)
+    let second = Vec.filled<u8>(5u64, 9u8)
+    assert FragmentAssembler.push(
+        mut asm, 1u64, 2u32, 3u64, 4u64, 5u64,
+        0u64, total, first.view_of(),
+    ) is .None
+    // Duplicate chunk 0 is ignored.
+    assert FragmentAssembler.push(
+        mut asm, 1u64, 2u32, 3u64, 4u64, 5u64,
+        0u64, total, first.view_of(),
+    ) is .None
+    let done = FragmentAssembler.push(
+        mut asm, 1u64, 2u32, 3u64, 4u64, 5u64,
+        FRAGMENT_CHUNK, total, second.view_of(),
+    )
+    let .Some(body) = done else { assert false; return }
+    assert body.len() == total
+    let v = body.view_of()
+    assert v[0] == 7u8 && v[FRAGMENT_CHUNK - 1u64] == 7u8
+    assert v[FRAGMENT_CHUNK] == 9u8 && v[total - 1u64] == 9u8
+}
+
+test "fragment assembler rejects malformed chunk metadata and oversized messages" {
+    let asm = FragmentAssembler.new()
+    let small = Vec.filled<u8>(16u64, 1u8)
+    assert FragmentAssembler.push(
+        mut asm, 1u64, 2u32, 3u64, 4u64, 5u64, 0u64, 0u64, small.view_of(),
+    ) is .None
+    assert FragmentAssembler.push(
+        mut asm, 1u64, 2u32, 3u64, 4u64, 5u64,
+        0u64, MAX_SERVICE_MESSAGE + 1u64, small.view_of(),
+    ) is .None
+    assert FragmentAssembler.push(
+        mut asm, 1u64, 2u32, 3u64, 4u64, 5u64,
+        1u64, 17u64, small.view_of(),
+    ) is .None
+    assert FragmentAssembler.push(
+        mut asm, 1u64, 2u32, 3u64, 4u64, 5u64,
+        0u64, 17u64, small.view_of(),
+    ) is .None
+}

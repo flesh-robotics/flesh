@@ -224,3 +224,86 @@ test "builtin parameter service updates declared parameters" {
         client.release()
     }
 }
+
+test "parameter event publishing encodes and sends to live peers" {
+    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.SystemFs, FleshShm } {
+        let state = Shared.new_mutex<ParamState>(ParamState.new(Vec.new<ParamMeta>()))
+        errdefer Shared.release_mutex(move state)
+        let _ = state.with_mutex(|mut ps: ParamState| -> bool {
+            ps.version = 3u64
+            ps.events.push(ParamEvent {
+                name: "rate_hz".clone(),
+                value: "12".clone(),
+                version: 3u64,
+            })
+            true
+        })
+        let peer_table = Shared.new_mutex<PeerTable>(PeerTable.new())
+        errdefer Shared.release_mutex(move peer_table)
+        let listener = std.sys.bind_udp(std.sys.SocketAddr.unspecified(0u16))?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let lport = std.sys.Net.local_port(listener)?
+        let _ = peer_table.with_mutex(|mut t: PeerTable| -> bool {
+            PeerTable.upsert(mut t, PeerInfo {
+                robot_id: 7777u64,
+                host: "127.0.0.1".clone(),
+                control_port: lport,
+                bulk_port: 0u16,
+                last_seen_ns: 0u64,
+            })
+            true
+        })
+        let sender = std.sys.bind_udp(std.sys.SocketAddr.unspecified(0u16))?
+        defer std.sys.Net.close_quiet(move sender)
+        let raw = std.os.Fd.borrow(sender).raw_fd()
+        assert publish_param_events(
+            raw,
+            9991u64,
+            peer_table,
+            state,
+            0u64,
+        ) == 1u64
+        let buf = std.bytes.Bytes.with_capacity(2048u64)
+        let got_frame = false
+        let got_value = "".clone()
+        let deadline = monotonic_ns() + 500u64 * 1_000_000u64
+        while !got_frame && monotonic_ns() < deadline {
+            buf.clear()
+            let got: Option<std.sys.DatagramInfo> = try {
+                .Some(std.sys.Net.recv_from(listener, mut buf, 2048u64)?)
+            } catch {
+                _ => .None
+            }
+            match got {
+                .None => std.time.sleep(std.time.millis(2)),
+                .Some(info) => {
+                    let parsed: Option<(FrameHeader, Vec<u8>)> = try {
+                        .Some(decode_frame(buf.view_of()[0u64..info.len])?)
+                    } catch {
+                        _ => .None
+                    }
+                    match parsed {
+                        .Some((h, body)) => {
+                            if h.topic_id == topic_id_of(PARAM_EVENT_TOPIC)
+                                && h.schema_id == Message.schema_id<ParamEvent>()
+                            {
+                                let ev: ParamEvent = decode_packed(body.view_of())?
+                                if ev.name == "rate_hz" && ev.version == 3u64 {
+                                    got_frame = true
+                                    got_value = ev.value.clone()
+                                }
+                            }
+                        },
+                        .None => {},
+                    }
+                },
+            }
+        }
+        assert got_frame && got_value == "12"
+        let remaining = state.with_mutex(|mut ps: ParamState| -> u64 { ps.events.len() })
+        assert remaining == 0u64
+        Shared.release_mutex(move peer_table)
+        Shared.release_mutex(move state)
+    }
+}

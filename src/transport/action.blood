@@ -74,42 +74,37 @@ priv fn action_send_result(
     status: u8,
     payload: [u8],
 ) needs { std.sys.Net, std.sys.Clock } {
-    if payload.len() + 2u64 > MAX_SERVICE_PAYLOAD {
+    if payload.len() + 2u64 > MAX_SERVICE_MESSAGE {
         return
     }
     let body = Vec.with_capacity_u8(payload.len() + 2u64)
     body.push_byte(ACTION_RESULT_TAG)
     body.push_byte(status)
     body.push_bytes(payload)
-    let h = FrameHeader {
-        kind: FrameKind.Service,
-        lane: Lane.Service,
-        sender_id: self_id,
-        topic_id: action_id,
+    let frames = match encode_service_message_frames(
+        self_id,
+        action_id,
         schema_id,
-        seq: request_id,
-        send_ts_ns: std.time.wall_ns().to_u64(),
-        payload_len: body.len().to_u32(),
-        checksum: 0u32,
+        request_id,
+        request_id,
+        std.time.wall_ns().to_u64(),
+        body.view_of(),
+    ) {
+        .Some(f) => f,
+        .None => return,
     }
-    let encoded: Option<Vec<u8>> = try {
-        .Some(encode_frame(h, body.view_of())?)
-    } catch {
-        _ => .None,
+    let f = std.os.from_raw(fd_raw)
+    let fi: u64 = 0u64
+    while fi < frames.len() {
+        let _ = try {
+            let _ = std.sys.Net.send_to(f, addr, frames[fi].view_of())?
+            true
+        } catch {
+            _ => false
+        }
+        fi += 1u64
     }
-    match encoded {
-        .Some(frame) => {
-            let f = std.os.from_raw(fd_raw)
-            let _ = try {
-                let _ = std.sys.Net.send_to(f, addr, frame.view_of())?
-                true
-            } catch {
-                _ => false,
-            }
-            let _ = std.os.into_raw(move f)
-        },
-        .None => {},
-    }
+    let _ = std.os.into_raw(move f)
 }
 
 priv fn action_send_feedback(
@@ -118,44 +113,40 @@ priv fn action_send_feedback(
     action_id: u32,
     feedback_schema_id: u64,
     request_id: u64,
+    message_id: u64,
     addr: std.sys.SocketAddr,
     payload: [u8],
 ) needs { std.sys.Net, std.sys.Clock } {
-    if payload.len() + 1u64 > MAX_SERVICE_PAYLOAD {
+    if payload.len() + 1u64 > MAX_SERVICE_MESSAGE {
         return
     }
     let body = Vec.with_capacity_u8(payload.len() + 1u64)
     body.push_byte(ACTION_FEEDBACK_TAG)
     body.push_bytes(payload)
-    let h = FrameHeader {
-        kind: FrameKind.Service,
-        lane: Lane.Service,
-        sender_id: self_id,
-        topic_id: action_id,
-        schema_id: feedback_schema_id,
-        seq: request_id,
-        send_ts_ns: std.time.wall_ns().to_u64(),
-        payload_len: body.len().to_u32(),
-        checksum: 0u32,
+    let frames = match encode_service_message_frames(
+        self_id,
+        action_id,
+        feedback_schema_id,
+        request_id,
+        message_id,
+        std.time.wall_ns().to_u64(),
+        body.view_of(),
+    ) {
+        .Some(f) => f,
+        .None => return,
     }
-    let encoded: Option<Vec<u8>> = try {
-        .Some(encode_frame(h, body.view_of())?)
-    } catch {
-        _ => .None,
+    let f = std.os.from_raw(fd_raw)
+    let fi: u64 = 0u64
+    while fi < frames.len() {
+        let _ = try {
+            let _ = std.sys.Net.send_to(f, addr, frames[fi].view_of())?
+            true
+        } catch {
+            _ => false
+        }
+        fi += 1u64
     }
-    match encoded {
-        .Some(frame) => {
-            let f = std.os.from_raw(fd_raw)
-            let _ = try {
-                let _ = std.sys.Net.send_to(f, addr, frame.view_of())?
-                true
-            } catch {
-                _ => false,
-            }
-            let _ = std.os.into_raw(move f)
-        },
-        .None => {},
-    }
+    let _ = std.os.into_raw(move f)
 }
 
 priv fn action_executor_loop<
@@ -281,11 +272,35 @@ pub fn action_worker_loop<
     }
     let active = Vec.new<ActionSlotState>()
     let cached = Vec.new<ActionCachedResult>()
+    let feedback_message_seq: u64 = 0u64
     let running = true
     while running {
         if action_stop_requested(stop) {
             running = false
         } else {
+            let admin_cancels = activity.with_mutex(|mut t: ActionActivityTable| -> Vec<u64> {
+                ActionActivityTable.take_cancel_requests(mut t, action_id, schema_id)
+            })
+            let aci: u64 = 0u64
+            while aci < admin_cancels.len() {
+                let want_goal = admin_cancels[aci]
+                let ai2: u64 = 0u64
+                while ai2 < active.len() {
+                    if active[ai2].request_id == want_goal {
+                        let slot = active[ai2].slot
+                        let _ = cancel_flags.with_mutex(|mut f: ActionCancelFlags| -> bool {
+                            ActionCancelFlags.cancel(mut f, slot)
+                            true
+                        })
+                        let _ = activity.with_mutex(|mut t: ActionActivityTable| -> bool {
+                            ActionActivityTable.record_cancel(mut t, action_id, schema_id)
+                            true
+                        })
+                    }
+                    ai2 += 1u64
+                }
+                aci += 1u64
+            }
             let queued_fb = feedback_queue.with_mutex(|mut q: ActionFeedbackQueue| -> Vec<ActionQueuedFeedback> {
                 ActionFeedbackQueue.take_all(mut q)
             })
@@ -296,12 +311,14 @@ pub fn action_worker_loop<
                 while fi2 < active.len() {
                     let st = active[fi2]
                     if st.slot == item.slot {
+                        feedback_message_seq += 1u64
                         action_send_feedback(
                             fd_raw,
                             self_id,
                             action_id,
                             feedback_schema_id,
                             st.request_id,
+                            feedback_message_seq,
                             st.addr,
                             item.payload.view_of(),
                         )
@@ -358,6 +375,10 @@ pub fn action_worker_loop<
                                     status,
                                     payload: fin.payload,
                                 })
+                                let _ = activity.with_mutex(|mut t: ActionActivityTable| -> bool {
+                                    ActionActivityTable.finish_goal(mut t, action_id, schema_id, st.request_id)
+                                    true
+                                })
                                 let _ = try {
                                     Vec.remove<ActionSlotState>(mut active, idx)?
                                     true
@@ -384,11 +405,40 @@ pub fn action_worker_loop<
                                     true
                                 })
                                 let _ = activity.with_mutex(|mut t: ActionActivityTable| -> bool {
+                                    ActionActivityTable.mark_goal_cancel_requested(
+                                        mut t,
+                                        action_id,
+                                        schema_id,
+                                        req.request_id,
+                                    )
                                     ActionActivityTable.record_cancel(mut t, action_id, schema_id)
                                     true
                                 })
                             }
                             ci += 1u64
+                        }
+                    } else if req.tag == ACTION_ADMIN_CANCEL_TAG {
+                        let ci2: u64 = 0u64
+                        while ci2 < active.len() {
+                            let st = active[ci2]
+                            if st.request_id == req.request_id {
+                                let slot = st.slot
+                                let _ = cancel_flags.with_mutex(|mut f: ActionCancelFlags| -> bool {
+                                    ActionCancelFlags.cancel(mut f, slot)
+                                    true
+                                })
+                                let _ = activity.with_mutex(|mut t: ActionActivityTable| -> bool {
+                                    ActionActivityTable.mark_goal_cancel_requested(
+                                        mut t,
+                                        action_id,
+                                        schema_id,
+                                        st.request_id,
+                                    )
+                                    ActionActivityTable.record_cancel(mut t, action_id, schema_id)
+                                    true
+                                })
+                            }
+                            ci2 += 1u64
                         }
                     } else if req.tag == SERVICE_REQUEST_TAG {
                         let mut_cached = false
@@ -473,6 +523,17 @@ pub fn action_worker_loop<
                                                         client_id: req.client_id,
                                                         addr: req.addr.clone(),
                                                     })
+                                                    let _ = activity.with_mutex(|mut t: ActionActivityTable| -> bool {
+                                                        ActionActivityTable.record_goal_started(
+                                                            mut t,
+                                                            action_id,
+                                                            schema_id,
+                                                            req.request_id,
+                                                            req.client_id,
+                                                            monotonic_ns(),
+                                                        )
+                                                        true
+                                                    })
                                                 },
                                                 Result.Err(err) => {
                                                     match err {
@@ -510,6 +571,10 @@ pub fn action_worker_loop<
     }
     std.sync.Sink.release(move jobs_sink)
     let _ = std.sys.Thread.join(move exec_thread)
+    let _ = activity.with_mutex(|mut t: ActionActivityTable| -> bool {
+        ActionActivityTable.clear_action_goals(mut t, action_id, schema_id)
+        true
+    })
     std.sync.Channel.release(move chan)
     std.sync.Channel.release(move done)
     Shared.release_mutex(move cancel_flags)
@@ -527,6 +592,7 @@ pub struct ActionClient<Goal, Result, Feedback> {
     pub self_id: u64,
     pub directory: Shared<std.sync.Mutex<ServiceDirectory>>,
     pub next_request_id: Shared<std.sync.Atomic<u64>>,
+    pub activity: Shared<std.sync.Mutex<ActionActivityTable>>,
     priv _goal: Option<Goal>,
     priv _result: Option<Result>,
     priv _feedback: Option<Feedback>,
@@ -540,6 +606,7 @@ pub struct ActionCallResult<Result, Feedback> {
 pub fn ActionClient.release<Goal, Result, Feedback>(move c: ActionClient<Goal, Result, Feedback>) {
     Shared.release_mutex(move c.directory)
     Shared.release_atomic(move c.next_request_id)
+    Shared.release_mutex(move c.activity)
 }
 
 pub fn ActionClient.wait_for_action<Goal, Result, Feedback>(
@@ -570,7 +637,12 @@ pub fn ActionClient.wait_for_action<Goal, Result, Feedback>(
     found
 }
 
-pub fn ActionClient.call<
+priv enum ActionCallOutcome<R, F> {
+    Ok { value: ActionCallResult<R, F> },
+    Err { error: ServiceError },
+}
+
+priv fn action_call_impl<
     Goal: bind.Pack + std.Storable + std.Portable,
     Result: bind.Pack + std.Storable + std.Portable,
     Feedback: bind.Pack + std.Storable + std.Portable,
@@ -610,28 +682,24 @@ pub fn ActionClient.call<
         _ => fail ServiceError.SendFailed,
     }
     let packed = encode_packed(move goal)
-    if packed.len() + 1u64 > MAX_SERVICE_PAYLOAD {
+    if packed.len() + 1u64 > MAX_SERVICE_MESSAGE {
         fail ServiceError.TooLarge
     }
+    let request_id = service_next_id(c.next_request_id)
     let body = Vec.with_capacity_u8(packed.len() + 1u64)
     body.push_byte(SERVICE_REQUEST_TAG)
     body.push_bytes(packed.view_of())
-    let request_id = service_next_id(c.next_request_id)
-    let h = FrameHeader {
-        kind: FrameKind.Service,
-        lane: Lane.Service,
-        sender_id: c.self_id,
-        topic_id: c.action_id,
-        schema_id: c.schema_id,
-        seq: request_id,
-        send_ts_ns: std.time.wall_ns().to_u64(),
-        payload_len: body.len().to_u32(),
-        checksum: 0u32,
-    }
-    let frame: Vec<u8> = try {
-        encode_frame(h, body.view_of())?
-    } catch {
-        _ => fail ServiceError.TooLarge,
+    let frames: Vec<Vec<u8>> = match encode_service_message_frames(
+        c.self_id,
+        c.action_id,
+        c.schema_id,
+        request_id,
+        request_id,
+        std.time.wall_ns().to_u64(),
+        body.view_of(),
+    ) {
+        .Some(f) => f,
+        .None => fail ServiceError.TooLarge,
     }
     let fd_opt: Option<std.os.Fd> = try {
         .Some(std.sys.bind_udp(std.sys.SocketAddr.unspecified(0u16))?)
@@ -653,6 +721,7 @@ pub fn ActionClient.call<
         fail ServiceError.SendFailed
     }
     let buf = std.bytes.Bytes.with_capacity(HEADER_BYTES + MAX_SERVICE_PAYLOAD)
+    let fragments = FragmentAssembler.new()
     let next_send = monotonic_ns()
     let feedbacks = Vec.new<Feedback>()
     let response_opt: Option<ActionResult<Result>> = .None
@@ -668,7 +737,11 @@ pub fn ActionClient.call<
         let now = monotonic_ns()
         if now >= next_send {
             let sent: bool = try {
-                let _ = std.sys.Net.send_to(sock, dest, frame.view_of())?
+                let fi: u64 = 0u64
+                while fi < frames.len() {
+                    let _ = std.sys.Net.send_to(sock, dest, frames[fi].view_of())?
+                    fi += 1u64
+                }
                 true
             } catch {
                 _ => false
@@ -705,43 +778,70 @@ pub fn ActionClient.call<
                                     && rh.seq == request_id
                                     && rbody.len() >= 1u64
                                 {
-                                    if rbody[0] == ACTION_FEEDBACK_TAG
-                                        && rh.schema_id == c.feedback_schema_id
-                                    {
-                                        let fb: Feedback = try {
-                                            decode_packed<Feedback>(rbody.view_of()[1u64..])?
-                                        } catch {
-                                            _ => {
-                                                std.sys.Net.close_quiet(move sock)
-                                                fail ServiceError.Malformed
-                                            },
+                                    let complete: Option<Vec<u8>> = if rbody[0] == SERVICE_FRAGMENT_TAG {
+                                        if rbody.len() < FRAGMENT_HEADER_BYTES {
+                                            .None
+                                        } else {
+                                            let message_id = std.bytes.load_u64_le(rbody.view_of(), 1u64)
+                                            let offset = std.bytes.load_u32_le(rbody.view_of(), 9u64).to_u64()
+                                            let total_len = std.bytes.load_u32_le(rbody.view_of(), 13u64).to_u64()
+                                            FragmentAssembler.push(
+                                                mut fragments,
+                                                rh.sender_id,
+                                                rh.topic_id,
+                                                rh.schema_id,
+                                                rh.seq,
+                                                message_id,
+                                                offset,
+                                                total_len,
+                                                rbody.view_of()[FRAGMENT_HEADER_BYTES..],
+                                            )
                                         }
-                                        feedbacks.push(fb)
-                                    } else if rbody[0] == ACTION_RESULT_TAG
-                                        && rh.schema_id == c.schema_id
-                                    {
-                                        if rbody.len() < 2u64 {
-                                            std.sys.Net.close_quiet(move sock)
-                                            fail ServiceError.Malformed
-                                        }
-                                        let status = match ActionStatus.from_wire_tag(rbody[1]) {
-                                            .Some(s) => s,
-                                            .None => {
-                                                std.sys.Net.close_quiet(move sock)
-                                                fail ServiceError.Malformed
-                                            },
-                                        }
-                                        let result: Result = try {
-                                            decode_packed<Result>(rbody.view_of()[2u64..])?
-                                        } catch {
-                                            _ => {
-                                                std.sys.Net.close_quiet(move sock)
-                                                fail ServiceError.Malformed
-                                            },
-                                        }
-                                        response_opt = .Some(ActionResult { status, result })
-                                        running = false
-                                        draining = false
+                                    } else {
+                                        .Some(rbody)
+                                    }
+                                    match complete {
+                                        .Some(body) => {
+                                            if body.len() >= 1u64 && body[0] == ACTION_FEEDBACK_TAG
+                                                && rh.schema_id == c.feedback_schema_id
+                                            {
+                                                let fb: Feedback = try {
+                                                    decode_packed<Feedback>(body.view_of()[1u64..])?
+                                                } catch {
+                                                    _ => {
+                                                        std.sys.Net.close_quiet(move sock)
+                                                        fail ServiceError.Malformed
+                                                    },
+                                                }
+                                                feedbacks.push(fb)
+                                            } else if body.len() >= 1u64 && body[0] == ACTION_RESULT_TAG
+                                                && rh.schema_id == c.schema_id
+                                            {
+                                                if body.len() < 2u64 {
+                                                    std.sys.Net.close_quiet(move sock)
+                                                    fail ServiceError.Malformed
+                                                }
+                                                let status = match ActionStatus.from_wire_tag(body[1]) {
+                                                    .Some(s) => s,
+                                                    .None => {
+                                                        std.sys.Net.close_quiet(move sock)
+                                                        fail ServiceError.Malformed
+                                                    },
+                                                }
+                                                let result: Result = try {
+                                                    decode_packed<Result>(body.view_of()[2u64..])?
+                                                } catch {
+                                                    _ => {
+                                                        std.sys.Net.close_quiet(move sock)
+                                                        fail ServiceError.Malformed
+                                                    },
+                                                }
+                                                response_opt = .Some(ActionResult { status, result })
+                                                running = false
+                                                draining = false
+                                            }
+                                        },
+                                        .None => {},
                                     }
                                 }
                             },
@@ -768,5 +868,47 @@ pub fn ActionClient.call<
     match response_opt {
         .Some(outcome) => ActionCallResult { outcome, feedbacks },
         .None => fail ServiceError.Timeout,
+    }
+}
+
+pub fn ActionClient.call<
+    Goal: bind.Pack + std.Storable + std.Portable,
+    Result: bind.Pack + std.Storable + std.Portable,
+    Feedback: bind.Pack + std.Storable + std.Portable,
+>(
+    c: ActionClient<Goal, Result, Feedback>,
+    move goal: Goal,
+    timeout_ms: u64,
+) -> ActionCallResult<Result, Feedback> needs { std.sys.Net, std.sys.Clock } fails { ServiceError } {
+    let started = monotonic_ns()
+    let _ = c.activity.with_mutex(|mut t: ActionActivityTable| -> bool {
+        ActionActivityTable.client_begin(mut t, c.action_id, c.schema_id)
+        true
+    })
+    let outcome: ActionCallOutcome<Result, Feedback> = try {
+        .Ok { value: action_call_impl(c, move goal, timeout_ms)? }
+    } catch {
+        e => .Err { error: e }
+    }
+    let elapsed = monotonic_ns() - started
+    match outcome {
+        .Ok { value } => {
+            let _ = c.activity.with_mutex(|mut t: ActionActivityTable| -> bool {
+                ActionActivityTable.client_finish(mut t, c.action_id, c.schema_id, 0u8, elapsed)
+                true
+            })
+            value
+        },
+        .Err { error } => {
+            let tag: u8 = match error {
+                ServiceError.Timeout => 1u8,
+                _ => 2u8,
+            }
+            let _ = c.activity.with_mutex(|mut t: ActionActivityTable| -> bool {
+                ActionActivityTable.client_finish(mut t, c.action_id, c.schema_id, tag, elapsed)
+                true
+            })
+            fail error
+        },
     }
 }

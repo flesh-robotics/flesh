@@ -24,8 +24,9 @@ src/
     lane.blood           Critical, BestEffort, Bulk, Service lanes
     schema.blood         deterministic FNV-1a schema/topic ids
     message.blood        flesh.Message trait
+    fragment.blood       service/action fragment reassembly and size limits
     service.blood        Service trait, ServiceHandler trait, errors and limits
-    action.blood         Action trait, ActionHandler, statuses, activity and context
+    action.blood         Action trait, ActionHandler, statuses, activity, active goals and context
     param_service.blood  built-in SetParameter service request/response types
     remap.blood          launch namespace and remapping name resolution
     topic.blood          topic-name validation
@@ -42,9 +43,11 @@ src/
   transport/
     node.blood           Node, NodeConfig, Publisher/Subscriber, services, startup, params, namespace/remap wiring
     params.blood         typed parameter metadata, coercion and limits
+    fragment.blood       service/action frame fragmentation helper
     service.blood        service directory, client calls and server worker loop
-    action.blood         action worker/client, feedback queue, cancellation and results
+    action.blood         action worker/client, feedback queue, cancellation, active goals and results
     param_service.blood  built-in parameter setter service worker
+    params.blood         parameter state, wait events and event queue
     control.blood        UDP control receive loop and routing
     bulk.blood           TCP tensor listener/writer and shared-memory slots
     discovery.blood      UDP beacons and node/topic/parameter/service metadata packets
@@ -57,9 +60,12 @@ src/
 Every frame has a 52-byte `FLSH` header with kind, lane, sender id, topic id,
 schema id, sequence, timestamp, payload length and CRC32. Control frames
 (`Critical`, `BestEffort`) travel over UDP and are bounded to 1024 payload
-bytes. Service request/reply frames (`Service` kind/lane) reuse the UDP
-control port with a 60,000-byte payload cap, a leading request/response tag
-byte, 100 ms client retries and a 32-entry per-service dedup cache. Tensor
+bytes. Service request/reply and action frames (`Service` kind/lane) reuse the UDP
+control port with a 60,000-byte single-frame payload cap, a leading
+request/response/action tag byte, 100 ms client retries and a 32-entry
+per-service/action dedup cache. Larger service/action messages up to 1 MiB
+are split into 0x7f-tagged fragments (`message_id`, `offset`, `total_len`,
+chunk) and reassembled with bounded state at the receiver. Tensor
 frames (`Bulk`) travel over TCP or, for same-host peers, through `/dev/shm`
 slots, and are bounded to 16 MiB per frame.
 
@@ -106,14 +112,19 @@ Version 5 extends activity with last/max latency in microseconds, adds
 client-side call counters (attempts, successes, failures, timeouts, in-flight)
 and adds advertised actions plus action goal/feedback/cancel activity.
 Version 6 appends advertised action clients (action name, action id, schema id
-and type name). v6 decoders accept v1-v6 while older decoders reject v6
-without dual emission. Metadata is bounded to 8192 bytes (at most 32
+and type name). Version 7 appends up to 16 active goals per packet
+(`action_id`, `schema_id`, `goal_id`, `client_id`, status and age in ms) and
+up to 32 action client activity entries (attempts, successes, failures,
+timeouts, in-flight, last/max latency in microseconds). v7 decoders accept
+v1-v7 while older decoders reject v7 without dual emission. Metadata is
+bounded to 8192 bytes (at most 32
 parameters, 64-byte names, 256-byte values, a 4096-byte parameter section, 32
 services, 64-byte service names, 128-byte type names, a 4096-byte service
 section, 32 service clients in a separate 4096-byte section, 32 service
 activity entries, 32 actions in a 4096-byte section, 32 action clients in a
-4096-byte section, 32 action activity entries and 32 client activity
-entries); oversized metadata fails `Node.start` instead of truncating. Peers expire after 3
+4096-byte section, 32 action activity entries, 16 active goals, 32 action
+client activity entries and 32 service-client activity entries); oversized
+metadata fails `Node.start` instead of truncating. Peers expire after 3
 seconds without beacons; `BYE` removes them immediately, including service
 directory entries. Static peers from `FLESH_PEERS` remain valid without
 discovery for topics, which also supports networks where multicast is blocked;
@@ -126,11 +137,15 @@ YAML launch file), and recorded by the node for metadata announcements.
 The `flesh` CLI consumes this live metadata for `node list/info`, `topic
 list/info`, `param get/set/watch/list/dump`, `service list/type/info/call`,
 `action list/info/call`, and active completion candidates. Metadata is
-re-encoded and re-announced immediately when a node's live parameter state
-changes. Generated `.srv` and `.action` code comes from `msgc`; the core
+re-encoded and re-announced immediately when a node's live parameter state or
+action activity/client state changes; parameter changes also publish a
+`flesh/parameter_event` control frame to live peers for event-driven
+`flesh param watch`. Generated `.srv` and `.action` code comes from `msgc`; the core
 implements the `Service`/`ServiceHandler` and `Action`/`ActionHandler`
 traits, typed clients, service/action transport, live parameter watching and
-the built-in `flesh.SetParameter` live-parameter service.
+the built-in `flesh.SetParameter` live-parameter service. `flesh topic pub`
+and `topic echo` also support bulk `Tensor` JSON
+(`{"dtype","shape","data"}`) for inspection and publishing.
 
 ## Workspace builds
 
@@ -142,8 +157,11 @@ loaded underlay workspaces in a temporary workspace, leaving the original
 checkouts untouched. `flesh launch` always stages its build workspace so all
 node entries can be built once, then starts the child processes with prefixed
 logs and coordinated shutdown. Launch v2 adds namespaces, topic/service
-remappings, recursive includes, conditional `enabled` nodes, respawn limits
-and bounded exponential backoff, exit policies and required launch arguments;
+remappings, recursive includes, conditional `enabled` nodes/includes with
+boolean expressions, lifecycle/readiness hooks, log levels and log-file
+redirection, respawn limits/policies and bounded exponential backoff, exit
+policies, required launch arguments and per-node/global graceful shutdown
+windows;
 launch passes
 `FLESH_NAMESPACE`/`FLESH_REMAPPINGS` to children and core resolves names via
 `core/remap.blood`. Launch files are validated by the YAML subset parser in

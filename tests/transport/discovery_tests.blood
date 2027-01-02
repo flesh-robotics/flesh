@@ -63,7 +63,7 @@ test "node metadata announces name, topics and roles" {
         subscribed: true,
     })
     let params = Vec.new<ParamMeta>()
-    let meta = NodeMeta { name: "talker", robot_id: 7u64, topics, params, services: Vec.new<ServiceMeta>(), clients: Vec.new<ServiceClientMeta>(), activity: Vec.new<ServiceActivity>(), actions: Vec.new<ActionMeta>(), action_activity: Vec.new<ActionActivity>(), client_activity: Vec.new<ServiceClientActivity>(), action_clients: Vec.new<ActionClientMeta>() }
+    let meta = NodeMeta { name: "talker", robot_id: 7u64, topics, params, services: Vec.new<ServiceMeta>(), clients: Vec.new<ServiceClientMeta>(), activity: Vec.new<ServiceActivity>(), actions: Vec.new<ActionMeta>(), action_activity: Vec.new<ActionActivity>(), client_activity: Vec.new<ServiceClientActivity>(), action_clients: Vec.new<ActionClientMeta>(), action_goals: Vec.new<ActionGoalInfo>(), action_client_activity: Vec.new<ActionClientActivity>() }
     let bytes = encode_metadata(meta)?
     let got = decode_metadata(bytes.view_of())?
     assert got.name == "talker"
@@ -88,9 +88,9 @@ test "metadata v2 carries parameters and decodes v1" {
     params.push(ParamMeta { name: "rate_hz", kind: ParamType.U64, value: "10" })
     params.push(ParamMeta { name: "enabled", kind: ParamType.Bool, value: "true" })
     params.push(ParamMeta { name: "gain", kind: ParamType.F64, value: "1.5" })
-    let meta = NodeMeta { name: "talker", robot_id: 7u64, topics, params, services: Vec.new<ServiceMeta>(), clients: Vec.new<ServiceClientMeta>(), activity: Vec.new<ServiceActivity>(), actions: Vec.new<ActionMeta>(), action_activity: Vec.new<ActionActivity>(), client_activity: Vec.new<ServiceClientActivity>(), action_clients: Vec.new<ActionClientMeta>() }
+    let meta = NodeMeta { name: "talker", robot_id: 7u64, topics, params, services: Vec.new<ServiceMeta>(), clients: Vec.new<ServiceClientMeta>(), activity: Vec.new<ServiceActivity>(), actions: Vec.new<ActionMeta>(), action_activity: Vec.new<ActionActivity>(), client_activity: Vec.new<ServiceClientActivity>(), action_clients: Vec.new<ActionClientMeta>(), action_goals: Vec.new<ActionGoalInfo>(), action_client_activity: Vec.new<ActionClientActivity>() }
     let bytes = encode_metadata(meta)?
-    assert bytes[4] == 6u8
+    assert bytes[4] == 7u8
     let got = decode_metadata(bytes.view_of())?
     assert got.params.len() == 3u64
     let pv = got.params.view_of()
@@ -100,28 +100,28 @@ test "metadata v2 carries parameters and decodes v1" {
 
     let empty_topics = Vec.new<TopicMeta>()
     let empty_params = Vec.new<ParamMeta>()
-    let v6_empty = encode_metadata(NodeMeta { name: "v1", robot_id: 9u64, topics: empty_topics.clone(), params: empty_params.clone(), services: Vec.new<ServiceMeta>(), clients: Vec.new<ServiceClientMeta>(), activity: Vec.new<ServiceActivity>(), actions: Vec.new<ActionMeta>(), action_activity: Vec.new<ActionActivity>(), client_activity: Vec.new<ServiceClientActivity>(), action_clients: Vec.new<ActionClientMeta>() })?
-    let v5 = Vec.with_capacity_u8(v6_empty.len() - 2u64)
+    let v6_empty = encode_metadata(NodeMeta { name: "v1", robot_id: 9u64, topics: empty_topics.clone(), params: empty_params.clone(), services: Vec.new<ServiceMeta>(), clients: Vec.new<ServiceClientMeta>(), activity: Vec.new<ServiceActivity>(), actions: Vec.new<ActionMeta>(), action_activity: Vec.new<ActionActivity>(), client_activity: Vec.new<ServiceClientActivity>(), action_clients: Vec.new<ActionClientMeta>(), action_goals: Vec.new<ActionGoalInfo>(), action_client_activity: Vec.new<ActionClientActivity>() })?
+    let v5 = Vec.with_capacity_u8(v6_empty.len() - 6u64)
     let vj: u64 = 0u64
-    while vj < v6_empty.len() - 2u64 {
+    while vj < v6_empty.len() - 6u64 {
         v5.push(v6_empty[vj])
         vj += 1u64
     }
     v5[4] = 5u8
     let v5_got = decode_metadata(v5.view_of())?
     assert v5_got.name == "v1" && v5_got.robot_id == 9u64 && v5_got.action_clients.len() == 0u64
-    let v4 = Vec.with_capacity_u8(v6_empty.len() - 8u64)
+    let v4 = Vec.with_capacity_u8(v6_empty.len() - 12u64)
     let vk: u64 = 0u64
-    while vk < v6_empty.len() - 8u64 {
+    while vk < v6_empty.len() - 12u64 {
         v4.push(v6_empty[vk])
         vk += 1u64
     }
     v4[4] = 4u8
     let v4_got = decode_metadata(v4.view_of())?
     assert v4_got.name == "v1" && v4_got.robot_id == 9u64 && v4_got.actions.len() == 0u64
-    let v3 = Vec.with_capacity_u8(v6_empty.len() - 12u64)
+    let v3 = Vec.with_capacity_u8(v6_empty.len() - 16u64)
     let k: u64 = 0u64
-    while k < v6_empty.len() - 12u64 {
+    while k < v6_empty.len() - 16u64 {
         v3.push(v6_empty[k])
         k += 1u64
     }
@@ -129,18 +129,18 @@ test "metadata v2 carries parameters and decodes v1" {
     let v3_got = decode_metadata(v3.view_of())?
     assert v3_got.name == "v1" && v3_got.robot_id == 9u64 && v3_got.params.len() == 0u64 && v3_got.services.len() == 0u64 && v3_got.clients.len() == 0u64 && v3_got.activity.len() == 0u64
 
-    let v2 = Vec.with_capacity_u8(v6_empty.len() - 14u64)
+    let v2 = Vec.with_capacity_u8(v6_empty.len() - 18u64)
     let i: u64 = 0u64
-    while i < v6_empty.len() - 14u64 {
+    while i < v6_empty.len() - 18u64 {
         v2.push(v6_empty[i])
         i += 1u64
     }
     v2[4] = 2u8
     let v2_got = decode_metadata(v2.view_of())?
     assert v2_got.name == "v1" && v2_got.robot_id == 9u64 && v2_got.params.len() == 0u64 && v2_got.services.len() == 0u64
-    let v1 = Vec.with_capacity_u8(v6_empty.len() - 16u64)
+    let v1 = Vec.with_capacity_u8(v6_empty.len() - 20u64)
     let j: u64 = 0u64
-    while j < v6_empty.len() - 16u64 {
+    while j < v6_empty.len() - 20u64 {
         v1.push(v6_empty[j])
         j += 1u64
     }
@@ -157,16 +157,16 @@ test "metadata v2 rejects malformed and oversized parameter sections" {
         params.push(ParamMeta { name: "p${mut_i}", kind: ParamType.U64, value: "1" })
         mut_i += 1u64
     }
-    assert (try { let _ = encode_metadata(NodeMeta { name: "n", robot_id: 1u64, topics: topics.clone(), params, services: Vec.new<ServiceMeta>(), clients: Vec.new<ServiceClientMeta>(), activity: Vec.new<ServiceActivity>(), actions: Vec.new<ActionMeta>(), action_activity: Vec.new<ActionActivity>(), client_activity: Vec.new<ServiceClientActivity>(), action_clients: Vec.new<ActionClientMeta>() })?; false } catch { MetadataError.TooLarge => true, _ => false })
+    assert (try { let _ = encode_metadata(NodeMeta { name: "n", robot_id: 1u64, topics: topics.clone(), params, services: Vec.new<ServiceMeta>(), clients: Vec.new<ServiceClientMeta>(), activity: Vec.new<ServiceActivity>(), actions: Vec.new<ActionMeta>(), action_activity: Vec.new<ActionActivity>(), client_activity: Vec.new<ServiceClientActivity>(), action_clients: Vec.new<ActionClientMeta>(), action_goals: Vec.new<ActionGoalInfo>(), action_client_activity: Vec.new<ActionClientActivity>() })?; false } catch { MetadataError.TooLarge => true, _ => false })
 
     let bad_names = Vec.new<ParamMeta>()
     let long_name = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
     bad_names.push(ParamMeta { name: long_name, kind: ParamType.Str, value: "v" })
-    assert (try { let _ = encode_metadata(NodeMeta { name: "n", robot_id: 1u64, topics: topics.clone(), params: bad_names, services: Vec.new<ServiceMeta>(), clients: Vec.new<ServiceClientMeta>(), activity: Vec.new<ServiceActivity>(), actions: Vec.new<ActionMeta>(), action_activity: Vec.new<ActionActivity>(), client_activity: Vec.new<ServiceClientActivity>(), action_clients: Vec.new<ActionClientMeta>() })?; false } catch { MetadataError.TooLarge => true, _ => false })
+    assert (try { let _ = encode_metadata(NodeMeta { name: "n", robot_id: 1u64, topics: topics.clone(), params: bad_names, services: Vec.new<ServiceMeta>(), clients: Vec.new<ServiceClientMeta>(), activity: Vec.new<ServiceActivity>(), actions: Vec.new<ActionMeta>(), action_activity: Vec.new<ActionActivity>(), client_activity: Vec.new<ServiceClientActivity>(), action_clients: Vec.new<ActionClientMeta>(), action_goals: Vec.new<ActionGoalInfo>(), action_client_activity: Vec.new<ActionClientActivity>() })?; false } catch { MetadataError.TooLarge => true, _ => false })
 
     let good = Vec.new<ParamMeta>()
     good.push(ParamMeta { name: "x", kind: ParamType.I64, value: "-2" })
-    let bytes = encode_metadata(NodeMeta { name: "n", robot_id: 1u64, topics, params: good, services: Vec.new<ServiceMeta>(), clients: Vec.new<ServiceClientMeta>(), activity: Vec.new<ServiceActivity>(), actions: Vec.new<ActionMeta>(), action_activity: Vec.new<ActionActivity>(), client_activity: Vec.new<ServiceClientActivity>(), action_clients: Vec.new<ActionClientMeta>() })?
+    let bytes = encode_metadata(NodeMeta { name: "n", robot_id: 1u64, topics, params: good, services: Vec.new<ServiceMeta>(), clients: Vec.new<ServiceClientMeta>(), activity: Vec.new<ServiceActivity>(), actions: Vec.new<ActionMeta>(), action_activity: Vec.new<ActionActivity>(), client_activity: Vec.new<ServiceClientActivity>(), action_clients: Vec.new<ActionClientMeta>(), action_goals: Vec.new<ActionGoalInfo>(), action_client_activity: Vec.new<ActionClientActivity>() })?
     let truncated = Vec.with_capacity_u8(bytes.len() - 1u64)
     let k: u64 = 0u64
     while k < bytes.len() - 1u64 {

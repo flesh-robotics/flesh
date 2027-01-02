@@ -1,0 +1,105 @@
+namespace flesh
+
+priv fn empty_meta(robot_id: u64) -> NodeMeta {
+    NodeMeta {
+        name: "fuzz".clone(),
+        robot_id,
+        topics: Vec.new<TopicMeta>(),
+        params: Vec.new<ParamMeta>(),
+        services: Vec.new<ServiceMeta>(),
+        clients: Vec.new<ServiceClientMeta>(),
+        activity: Vec.new<ServiceActivity>(),
+        actions: Vec.new<ActionMeta>(),
+        action_activity: Vec.new<ActionActivity>(),
+        client_activity: Vec.new<ServiceClientActivity>(),
+        action_clients: Vec.new<ActionClientMeta>(),
+        action_goals: Vec.new<ActionGoalInfo>(),
+        action_client_activity: Vec.new<ActionClientActivity>(),
+    }
+}
+
+test "malformed metadata and beacon truncations are rejected" {
+    let beacon = encode_beacon(Beacon {
+        kind: BEACON_KIND,
+        robot_id: 123u64,
+        control_port: 7400u16,
+        bulk_port: 7402u16,
+    })
+    let i: u64 = 0u64
+    while i < beacon.len() {
+        let bad = try {
+            let _ = decode_beacon(beacon.view_of()[0u64..i])?
+            false
+        } catch {
+            _ => true
+        }
+        assert bad
+        i += 1u64
+    }
+    let bytes = encode_metadata(empty_meta(42u64))?
+    let j: u64 = 0u64
+    while j < bytes.len() {
+        let bad = try {
+            let _ = decode_metadata(bytes.view_of()[0u64..j])?
+            false
+        } catch {
+            _ => true
+        }
+        assert bad
+        j += 1u64
+    }
+}
+
+test "mutated metadata and wire frames never trap decoders" {
+    let bytes = encode_metadata(empty_meta(42u64))?
+    let i: u64 = 0u64
+    while i < 200u64 {
+        let bad = bytes.clone()
+        let pos = (i * 7u64 + 3u64) % bad.len()
+        bad[pos] = ((i * 53u64 + 17u64) % 256u64).to_u8()
+        let _ = try {
+            let _ = decode_metadata(bad.view_of())?
+            1u64
+        } catch {
+            _ => 0u64
+        }
+        i += 1u64
+    }
+    let h = FrameHeader {
+        kind: FrameKind.Service,
+        lane: Lane.Service,
+        sender_id: 9u64,
+        topic_id: 10u32,
+        schema_id: 11u64,
+        seq: 12u64,
+        send_ts_ns: 13u64,
+        payload_len: 2u32,
+        checksum: 0u32,
+    }
+    let payload: Vec<u8> = [1u8, 2u8]
+    let frame = encode_frame(h, payload.view_of())?
+    let t: u64 = 0u64
+    while t < frame.len() {
+        let bad = try {
+            let _ = decode_service_frame(frame.view_of()[0u64..t])?
+            false
+        } catch {
+            _ => true
+        }
+        assert bad
+        t += 1u64
+    }
+    let k: u64 = 0u64
+    while k < 256u64 {
+        let bad = frame.clone()
+        let pos = (k * 11u64 + 5u64) % bad.len()
+        bad[pos] = ((k * 29u64 + 7u64) % 256u64).to_u8()
+        let _ = try {
+            let _ = decode_service_frame(bad.view_of())?
+            1u64
+        } catch {
+            _ => 0u64
+        }
+        k += 1u64
+    }
+}

@@ -9,6 +9,7 @@ pub struct ParamWorkerArgs {
     pub fd_raw: i32,
     pub stop: Shared<std.sync.Atomic<u32>>,
     pub state: Shared<std.sync.Mutex<ParamState>>,
+    pub events: ParamEvents,
     pub activity: Shared<std.sync.Mutex<ServiceActivityTable>>,
 }
 
@@ -19,8 +20,13 @@ priv struct ParamCacheEntry {
     response: Vec<u8>,
 }
 
-priv fn param_apply(state: Shared<std.sync.Mutex<ParamState>>, name: str, raw: str) -> (bool, str, str) {
-    state.with_mutex(|mut s: ParamState| -> (bool, str, str) {
+priv fn param_apply(
+    state: Shared<std.sync.Mutex<ParamState>>,
+    move events: ParamEvents,
+    name: str,
+    raw: str,
+) -> (bool, str, str) {
+    let outcome = state.with_mutex(|mut s: ParamState| -> (bool, str, str) {
         let found: bool = false
         let ok: bool = false
         let out_value = "".clone()
@@ -34,6 +40,14 @@ priv fn param_apply(state: Shared<std.sync.Mutex<ParamState>>, name: str, raw: s
                     .Some(v) => {
                         s.params[i].value = v.clone()
                         s.version += 1u64
+                        if s.events.len() >= 64u64 {
+                            let _ = try { Vec.remove<ParamEvent>(mut s.events, 0u64)?; true } catch { _ => false }
+                        }
+                        s.events.push(ParamEvent {
+                            name: name.clone(),
+                            value: v.clone(),
+                            version: s.version,
+                        })
                         ok = true
                         out_value = v
                         out_error = "".clone()
@@ -49,6 +63,12 @@ priv fn param_apply(state: Shared<std.sync.Mutex<ParamState>>, name: str, raw: s
         }
         (ok, out_value, out_error)
     })
+    if outcome.0 {
+        param_events_notify(move events)
+    } else {
+        ParamEvents.release(move events)
+    }
+    outcome
 }
 
 pub fn param_worker_loop(move args: ParamWorkerArgs) needs { std.sys.Net, std.sys.Clock } {
@@ -60,6 +80,7 @@ pub fn param_worker_loop(move args: ParamWorkerArgs) needs { std.sys.Net, std.sy
         fd_raw,
         stop,
         state,
+        events,
         activity,
     } = move args
     let cache = Vec.new<ParamCacheEntry>()
@@ -116,7 +137,7 @@ pub fn param_worker_loop(move args: ParamWorkerArgs) needs { std.sys.Net, std.sy
                             match decoded {
                                 .Some(request) => {
                                     let t0 = monotonic_ns()
-                                    let result = param_apply(state, request.name.clone(), request.value.clone())
+                                    let result = param_apply(state, ParamEvents.share(events), request.name.clone(), request.value.clone())
                                     let dt = monotonic_ns() - t0
                                     let _ = activity.with_mutex(|mut t: ServiceActivityTable| -> bool {
                                         ServiceActivityTable.record(
@@ -140,7 +161,7 @@ pub fn param_worker_loop(move args: ParamWorkerArgs) needs { std.sys.Net, std.sy
                                         error: result.2,
                                     }
                                     let packed = encode_packed(move response)
-                                    if packed.len() + 1u64 <= MAX_SERVICE_PAYLOAD
+                                    if packed.len() + 1u64 <= MAX_SERVICE_MESSAGE
                                         && !service_stop_requested(stop)
                                     {
                                         service_send_response(
@@ -180,5 +201,6 @@ pub fn param_worker_loop(move args: ParamWorkerArgs) needs { std.sys.Net, std.sy
     std.sync.Channel.release(move chan)
     Shared.release_atomic(move stop)
     std.sync.Shared.release_mutex(move state)
+    ParamEvents.release(move events)
     Shared.release_mutex(move activity)
 }

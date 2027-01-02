@@ -103,6 +103,7 @@ pub fn recv_loop(move args: RecvArgs) needs { std.sys.Net, std.sys.Clock, std.sy
             let recv_cap = HEADER_BYTES + MAX_SERVICE_PAYLOAD
             let buf = std.bytes.Bytes.with_capacity(recv_cap)
             let ready = Vec.with_capacity<std.sys.PollEvent>(std.sys.POLL_BATCH)
+            let fragments = FragmentAssembler.new()
             let running: bool = true
             while running {
                 if stop_requested(stop) {
@@ -138,6 +139,7 @@ pub fn recv_loop(move args: RecvArgs) needs { std.sys.Net, std.sys.Clock, std.sy
                                         routes,
                                         service_routes,
                                         action_routes,
+                                        mut fragments,
                                     )
                                 }
                             },
@@ -217,6 +219,7 @@ pub fn handle_datagram_with_services(
     routes: Vec<SubRoute>,
     service_routes: Vec<ServiceRoute>,
     action_routes: Vec<ActionRoute>,
+    mut fragments: FragmentAssembler,
 ) needs { std.sys.Clock } {
     let kind: Option<FrameKind> = try {
         .Some(parse_header(frame)?.kind)
@@ -231,7 +234,31 @@ pub fn handle_datagram_with_services(
                 _ => .None,
             }
             match decoded {
-                .Some((h, body)) => {
+                .Some((h, raw_body)) => {
+                    let body = if raw_body.len() >= 1u64 && raw_body[0] == SERVICE_FRAGMENT_TAG {
+                        if raw_body.len() < FRAGMENT_HEADER_BYTES {
+                            return
+                        }
+                        let message_id = std.bytes.load_u64_le(raw_body.view_of(), 1u64)
+                        let offset = std.bytes.load_u32_le(raw_body.view_of(), 9u64).to_u64()
+                        let total_len = std.bytes.load_u32_le(raw_body.view_of(), 13u64).to_u64()
+                        match FragmentAssembler.push(
+                            mut fragments,
+                            h.sender_id,
+                            h.topic_id,
+                            h.schema_id,
+                            h.seq,
+                            message_id,
+                            offset,
+                            total_len,
+                            raw_body.view_of()[FRAGMENT_HEADER_BYTES..],
+                        ) {
+                            .Some(full) => full,
+                            .None => return,
+                        }
+                    } else {
+                        raw_body
+                    }
                     if body.len() >= 1u64 && body[0] == SERVICE_REQUEST_TAG {
                         let sr = service_routes.view_of()
                         let i: u64 = 0u64
@@ -268,14 +295,15 @@ pub fn handle_datagram_with_services(
                                 ai += 1u64
                             }
                         }
-                    } else if body.len() >= 1u64 && body[0] == ACTION_CANCEL_TAG {
+                    } else if body.len() >= 1u64 && (body[0] == ACTION_CANCEL_TAG || body[0] == ACTION_ADMIN_CANCEL_TAG) {
+                        let tag = body[0]
                         let ar = action_routes.view_of()
                         let ai: u64 = 0u64
                         let sent = false
                         while ai < ar.len() && !sent {
                             if ar[ai].action_id == h.topic_id && ar[ai].schema_id == h.schema_id {
                                 let req = ServiceRawRequest {
-                                    tag: ACTION_CANCEL_TAG,
+                                    tag,
                                     client_id: h.sender_id,
                                     addr: addr.clone(),
                                     request_id: h.seq,

@@ -170,10 +170,65 @@ pub fn format_param_f64(x: f64) -> str {
 pub struct ParamState {
     pub params: Vec<ParamMeta>,
     pub version: u64,
+    pub events: Vec<ParamEvent>,
 }
 
 pub fn ParamState.new(move params: Vec<ParamMeta>) -> ParamState {
-    ParamState { params, version: 0u64 }
+    ParamState { params, version: 0u64, events: Vec.new<ParamEvent>() }
+}
+
+pub fn ParamState.take_events(mut s: ParamState) -> Vec<ParamEvent> {
+    let out = Vec.with_capacity<ParamEvent>(s.events.len())
+    let i: u64 = 0u64
+    while i < s.events.len() {
+        let e = s.events[i]
+        out.push(ParamEvent {
+            name: e.name.clone(),
+            value: e.value.clone(),
+            version: e.version,
+        })
+        i += 1u64
+    }
+    s.events.clear()
+    out
+}
+
+/// Broadcast wakeup state shared by the parameter service worker and waiters.
+pub struct ParamEvents {
+    pub waiters: Shared<std.sync.Atomic<u64>>,
+    pub sem: Shared<std.sync.Semaphore>,
+}
+
+pub fn ParamEvents.new() -> ParamEvents {
+    ParamEvents {
+        waiters: Shared.new_atomic<u64>(0u64),
+        sem: Shared.new<std.sync.Semaphore>(std.sync.Semaphore.new(0u64)),
+    }
+}
+
+pub fn ParamEvents.share(e: ParamEvents) -> ParamEvents {
+    ParamEvents {
+        waiters: Shared.share(e.waiters),
+        sem: Shared.share(e.sem),
+    }
+}
+
+pub fn ParamEvents.release(move e: ParamEvents) {
+    Shared.release_atomic(move e.waiters)
+    Shared.release(move e.sem)
+}
+
+pub fn param_events_notify(move e: ParamEvents) {
+    let waiting = e.waiters.with(|a: std.sync.Atomic<u64>| -> u64 {
+        a.load(std.sync.Ordering.Relaxed)
+    })
+    if waiting > 0u64 {
+        let _ = e.sem.with(|s: std.sync.Semaphore| -> bool {
+            std.sync.Semaphore.release(s, waiting)
+            true
+        })
+    }
+    ParamEvents.release(move e)
 }
 
 /// Coerce a raw CLI/service value string to the canonical text for a declared parameter type.
@@ -261,16 +316,26 @@ pub fn param_state_version(state: Shared<std.sync.Mutex<ParamState>>) -> u64 {
 }
 
 /// Wait until the parameter revision differs from `since` or timeout expires.
-/// Returns the latest revision (equal to `since` on timeout).
+/// Returns the latest revision (equal to `since` on timeout). Woken by
+/// `param_events_notify` without polling the shared parameter state.
 pub fn param_state_wait_change(
     state: Shared<std.sync.Mutex<ParamState>>,
+    move events: ParamEvents,
     since: u64,
     timeout_ms: u64,
 ) -> u64 needs { std.sys.Clock } {
     let start = monotonic_ns()
     let deadline = std.u64.saturating_add(start, std.u64.saturating_mul(timeout_ms, 1_000_000u64))
-    let running = true
+    let current = param_state_version(state)
+    if current != since {
+        ParamEvents.release(move events)
+        return current
+    }
+    let _ = events.waiters.with(|a: std.sync.Atomic<u64>| -> u64 {
+        a.fetch_add(1u64, std.sync.Ordering.Acquire)
+    })
     let result: u64 = since
+    let running = true
     while running {
         result = param_state_version(state)
         if result != since {
@@ -281,12 +346,20 @@ pub fn param_state_wait_change(
                 running = false
             } else {
                 let remain = deadline - now
-                let sleep_ns = if remain < 5_000_000u64 { remain } else { 5_000_000u64 }
-                if sleep_ns > 0u64 {
-                    std.time.sleep(std.time.nanos(sleep_ns))
-                }
+                let acquired = events.sem.with(|s: std.sync.Semaphore| -> bool {
+                    std.sync.Semaphore.acquire_timeout(
+                        s,
+                        1u64,
+                        std.time.nanos(remain),
+                    )
+                })
+                let _ = acquired
             }
         }
     }
+    let _ = events.waiters.with(|a: std.sync.Atomic<u64>| -> u64 {
+        a.fetch_sub(1u64, std.sync.Ordering.Release)
+    })
+    ParamEvents.release(move events)
     result
 }

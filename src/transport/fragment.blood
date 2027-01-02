@@ -1,0 +1,78 @@
+/// Service/action frame fragmentation helper.
+namespace flesh
+
+/// Build one or more service frame payloads for a complete request/response/action body.
+/// Bodies above MAX_SERVICE_PAYLOAD are split into numbered FRAGMENT_CHUNK pieces.
+pub fn encode_service_message_frames(
+    sender_id: u64,
+    topic_id: u32,
+    schema_id: u64,
+    seq: u64,
+    message_id: u64,
+    send_ts_ns: u64,
+    body: [u8],
+) -> Option<Vec<Vec<u8>>> {
+    let frames = Vec.new<Vec<u8>>()
+    if body.len() > MAX_SERVICE_MESSAGE {
+        return .None
+    }
+    if body.len() <= MAX_SERVICE_PAYLOAD {
+        let h = FrameHeader {
+            kind: FrameKind.Service,
+            lane: Lane.Service,
+            sender_id,
+            topic_id,
+            schema_id,
+            seq,
+            send_ts_ns,
+            payload_len: body.len().to_u32(),
+            checksum: 0u32,
+        }
+        let encoded: Option<Vec<u8>> = try {
+            .Some(encode_frame(h, body)?)
+        } catch {
+            _ => .None
+        }
+        match encoded {
+            .Some(frame) => {
+                frames.push(frame)
+                return .Some(frames)
+            },
+            .None => return .None,
+        }
+    }
+    let total_len = body.len().to_u32()
+    let offset: u64 = 0u64
+    while offset < body.len() {
+        let remain = body.len() - offset
+        let chunk_len = if remain < FRAGMENT_CHUNK { remain } else { FRAGMENT_CHUNK }
+        let frag = Vec.with_capacity_u8(FRAGMENT_HEADER_BYTES + chunk_len)
+        frag.push_byte(SERVICE_FRAGMENT_TAG)
+        frag.push_u64_le(message_id)
+        frag.push_u32_le(offset.to_u32())
+        frag.push_u32_le(total_len)
+        frag.push_bytes(body[offset..offset + chunk_len])
+        let h = FrameHeader {
+            kind: FrameKind.Service,
+            lane: Lane.Service,
+            sender_id,
+            topic_id,
+            schema_id,
+            seq,
+            send_ts_ns,
+            payload_len: frag.len().to_u32(),
+            checksum: 0u32,
+        }
+        let encoded: Option<Vec<u8>> = try {
+            .Some(encode_frame(h, frag.view_of())?)
+        } catch {
+            _ => .None
+        }
+        match encoded {
+            .Some(frame) => frames.push(frame),
+            .None => return .None,
+        }
+        offset += chunk_len
+    }
+    .Some(frames)
+}

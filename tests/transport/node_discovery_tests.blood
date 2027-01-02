@@ -1,10 +1,19 @@
 namespace flesh
 
+priv fn discovery_test_lock() -> std.sys.Fs.Lock needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Fs.lock_path_within(
+        "/tmp/flesh-discovery-tests.lock",
+        std.time.millis(30_000u64.to_i64()),
+    )?
+}
+
 @derive(bind.Pack, std.Eq, Copy, std.Show)
 pub struct DiscCmd { pub seq: u64 }
 
 test "two nodes discover each other over loopback multicast and exchange a message" {
     provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.SystemFs, FleshShm } {
+        let lock = discovery_test_lock()?
+        defer std.sys.Fs.Lock.release(move lock)
         let no_peers: Vec<PeerConfig> = []
         let b_cfg = NodeConfig { robot_id: 2, control_port: 17451, bulk_port: 17452, discovery_port: 17440, peers: no_peers }
         let b = Node.new(b_cfg)?
@@ -52,6 +61,8 @@ priv fn hot_publish(mut p: Publisher<DiscCmd>) -> bool needs { std.sys.Net, std.
 
 test "steady-state publish with a live peer allocates nothing" {
     provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.SystemFs, FleshShm } {
+        let lock = discovery_test_lock()?
+        defer std.sys.Fs.Lock.release(move lock)
         let tx = std.sys.bind_udp(std.sys.SocketAddr.unspecified(0u16))?
         defer std.sys.Net.close_quiet(move tx)
         let no_peers: Vec<PeerConfig> = []
@@ -110,6 +121,8 @@ priv fn wait_for_no_peers(mut p: Publisher<DiscCmd>, timeout_ms: u64) -> bool ne
 
 test "bye beacon removes a stopped peer" {
     provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.SystemFs, FleshShm } {
+        let lock = discovery_test_lock()?
+        defer std.sys.Fs.Lock.release(move lock)
         let tx = std.sys.bind_udp(std.sys.SocketAddr.unspecified(0u16))?
         defer std.sys.Net.close_quiet(move tx)
         let no_peers: Vec<PeerConfig> = []
@@ -161,6 +174,8 @@ test "bye beacon removes a stopped peer" {
 
 test "Node.open defaults let two named nodes share discovery on one host" {
     provide { std.sys.Env.Empty, std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.SystemFs, FleshShm } {
+        let lock = discovery_test_lock()?
+        defer std.sys.Fs.Lock.release(move lock)
         let a = Node.open("flesh_default_node_a")?
         let a_run = a.start()?
         defer a_run.stop()

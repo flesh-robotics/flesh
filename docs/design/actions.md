@@ -1,6 +1,6 @@
 # Flesh actions — design
 
-Status: implemented
+Status: implemented (metadata v7 active goals/client activity, fragmentation, admin cancel)
 Date: 2027-01-02
 Repositories: `flesh`, `flesh-tools`, `flesh-examples`
 
@@ -18,7 +18,6 @@ transport:
 
 ## Non-goals
 
-- Large action payloads beyond `MAX_SERVICE_PAYLOAD`.
 - Action state machines persisted across node restarts.
 - Authentication/authorization/encryption.
 
@@ -61,10 +60,22 @@ alongside `messages/` and `services/`.
   if the handler still returns Succeeded after a cancel was requested, the
   worker maps the final status to Canceled.
 - `RunningNode.action_stats(action_id, schema_id)` exposes action activity
-  counters; action worker shutdown cancels active goals, joins the executor
-  and closes routes.
+  counters; `RunningNode.action_goals(action_id, schema_id)` lists active
+  goal ids with caller id, `ActionGoalStatus` (`Running`/`CancelRequested`)
+  and age in milliseconds; `RunningNode.cancel_action_goal(action_id,
+  schema_id, goal_id)` requests server-side cancellation; and
+  `RunningNode.action_client_stats(action_id, schema_id)` exposes client
+  attempt/success/failure/timeout/in-flight counters and last/max latency.
+  Action worker shutdown cancels active goals, joins the executor and closes
+  routes.
+- Action goals, results and feedbacks larger than `MAX_SERVICE_PAYLOAD` are
+  split into 0x7f fragment envelopes (`message_id`, `offset`, `total_len`)
+  and reassembled up to `MAX_SERVICE_MESSAGE` (1 MiB). Feedback uses a
+  per-worker fragment message id so multi-fragment feedback streams remain
+  independent. Admin cancel frames use wrapper tag `6` and the frame sequence
+  as the target goal id.
 
-## Discovery metadata v5/v6
+## Discovery metadata v5-v7
 
 Metadata v5 extends v4 with:
 
@@ -75,22 +86,35 @@ Metadata v5 extends v4 with:
 - action activity (`goals`, `feedbacks`, `cancels`, `last_client_id`).
 
 Metadata v6 appends advertised action clients (name, action id, schema id,
-type name). Limits: 32 actions per node, 32 action clients per node, 4096-byte
-action/client sections, 32 action activity entries, 32 client activity
-entries; total packet remains 8192 bytes. Core and tools accept v1-v6 while
-older decoders reject v6 without dual emission.
+type name). Metadata v7 appends active goals (`action_id`, `schema_id`,
+`goal_id`, `client_id`, status tag `1` running / `2` cancel-requested,
+`age_ms`; at most 16 announced per packet) and action client activity
+(`action_id`, `schema_id`, attempts, successes, failures, timeouts, in-flight,
+last/max latency in microseconds; at most 32 entries). Action activity or
+client state changes bump the shared action table revision, and discovery
+re-announces metadata immediately on the next 1 ms loop iteration plus the
+normal 1 s beacon cadence. Limits: 32 actions per node, 32 action clients per
+node, 4096-byte action/client sections, 32 action activity entries, 32 client
+activity entries, 16 active goals; total packet remains 8192 bytes. Core and
+tools accept v1-v7 while older decoders reject v7 without dual emission.
 Core service/action directories remove nodes on `BYE`/expiry as before.
 
 ## CLI, completion and example
 
 `flesh action list` groups active actions by `(action, type, schema)` with
-servers/clients/goals/feedbacks/cancels columns; `action info <action>` shows
-action id, groups, servers with host/port/activity/last caller, and active
-clients with node/id/host/control port. `action call
+servers/clients/active/goals/feedbacks/cancels columns; `action info <action>`
+shows action id, groups, servers with host/port/activity/last caller and the
+active goal list (`goal=<id> caller=<node/id> status=<running|cancel-requested>
+age=<ms>ms`), plus active clients with node/id/host/control port and client
+activity/latency counters. `action call
 <action> <Package.Action> <goal-json> [--timeout-ms N]
 [--cancel-after-ms N]` resolves the local `.action` definition, encodes goal
-JSON, matches active action schema, prints live feedback blocks and final
-status/result, and can send a cancel frame after N ms from goal start.
+JSON, prints the generated goal id, matches active action schema, prints live
+feedback blocks and final status/result, and can send a cancel frame after N
+ms from goal start. `action cancel <action> <goal-id> [--timeout-ms N]` finds
+the active goal in discovery metadata and sends admin-cancel frames to its
+server. Client and server calls fragment payloads above 60,000 bytes up to
+1 MiB.
 Completion offers action subcommands, active action names (from the cache
 including `action` lines), local `Package.Action` types and goal JSON
 completion/templates. `flesh-examples` includes `fibonacci_action` and CI

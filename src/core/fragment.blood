@@ -1,0 +1,135 @@
+/// Fragmentation and reassembly for service/action payloads.
+namespace flesh
+
+/// Service/action payload wrapper tag for one fragment frame.
+pub const SERVICE_FRAGMENT_TAG: u8 = 0x7Fu8;
+pub const FRAGMENT_HEADER_BYTES: u64 = 17u64;
+pub const MAX_SERVICE_MESSAGE: u64 = 1_048_576u64;
+pub const FRAGMENT_CHUNK: u64 = MAX_SERVICE_PAYLOAD - FRAGMENT_HEADER_BYTES;
+pub const MAX_FRAGMENT_ASSEMBLIES: u64 = 16u64;
+
+priv struct FragmentAssembly {
+    sender_id: u64,
+    topic_id: u32,
+    schema_id: u64,
+    seq: u64,
+    message_id: u64,
+    total_len: u64,
+    total_chunks: u64,
+    data: Vec<u8>,
+    chunks: Vec<bool>,
+    received: u64,
+}
+
+pub struct FragmentAssembler {
+    entries: Vec<FragmentAssembly>,
+}
+
+pub fn FragmentAssembler.new() -> FragmentAssembler {
+    FragmentAssembler { entries: Vec.new<FragmentAssembly>() }
+}
+
+priv fn fragment_find(
+    t: view FragmentAssembler,
+    sender_id: u64,
+    topic_id: u32,
+    schema_id: u64,
+    seq: u64,
+    message_id: u64,
+) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < t.entries.len() {
+        let e = t.entries[i]
+        if e.sender_id == sender_id && e.topic_id == topic_id && e.schema_id == schema_id
+            && e.seq == seq && e.message_id == message_id
+        {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Feed one fragment. Returns the complete message body once every chunk arrived.
+pub fn FragmentAssembler.push(
+    mut a: FragmentAssembler,
+    sender_id: u64,
+    topic_id: u32,
+    schema_id: u64,
+    seq: u64,
+    message_id: u64,
+    offset: u64,
+    total_len: u64,
+    chunk: [u8],
+) -> Option<Vec<u8>> {
+    if total_len == 0u64 || total_len > MAX_SERVICE_MESSAGE || offset >= total_len {
+        return .None
+    }
+    if offset % FRAGMENT_CHUNK != 0u64 || chunk.len() == 0u64 || chunk.len() > FRAGMENT_CHUNK {
+        return .None
+    }
+    let remain = total_len - offset
+    let want = if remain < FRAGMENT_CHUNK { remain } else { FRAGMENT_CHUNK }
+    if chunk.len() != want {
+        return .None
+    }
+    let total_chunks = (total_len + FRAGMENT_CHUNK - 1u64) / FRAGMENT_CHUNK
+    let idx: u64 = 0u64
+    match fragment_find(a, sender_id, topic_id, schema_id, seq, message_id) {
+        .Some(i) => {
+            if a.entries[i].total_len != total_len {
+                return .None
+            }
+            idx = i
+        },
+        .None => {
+            if a.entries.len() >= MAX_FRAGMENT_ASSEMBLIES {
+                let _ = try { Vec.remove<FragmentAssembly>(mut a.entries, 0u64)?; true } catch { _ => false }
+            }
+            let data = Vec.filled<u8>(total_len, 0u8)
+            let chunks = Vec.filled<bool>(total_chunks, false)
+            a.entries.push(FragmentAssembly {
+                sender_id,
+                topic_id,
+                schema_id,
+                seq,
+                message_id,
+                total_len,
+                total_chunks,
+                data,
+                chunks,
+                received: 0u64,
+            })
+            idx = a.entries.len() - 1u64
+        },
+    }
+    let chunk_index = offset / FRAGMENT_CHUNK
+    if chunk_index >= total_chunks {
+        return .None
+    }
+    if !a.entries[idx].chunks[chunk_index] {
+        let dst = a.entries[idx].data.view_of_mut()
+        let i: u64 = 0u64
+        while i < chunk.len() {
+            dst[offset + i] = chunk[i]
+            i += 1u64
+        }
+        a.entries[idx].chunks[chunk_index] = true
+        a.entries[idx].received += 1u64
+    }
+    if a.entries[idx].received == a.entries[idx].total_chunks {
+        let done: Option<FragmentAssembly> = try {
+            .Some(Vec.remove<FragmentAssembly>(mut a.entries, idx)?)
+        } catch {
+            _ => .None
+        }
+        match done {
+            .Some(part) => {
+                let FragmentAssembly { data, .. } = move part
+                return .Some(data)
+            },
+            .None => return .None,
+        }
+    }
+    .None
+}

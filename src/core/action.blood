@@ -8,6 +8,8 @@ pub const MAX_ACTION_SECTION: u64 = 4096u64
 pub const ACTION_FEEDBACK_TAG: u8 = 3u8
 pub const ACTION_RESULT_TAG: u8 = 4u8
 pub const ACTION_CANCEL_TAG: u8 = 5u8
+pub const ACTION_ADMIN_CANCEL_TAG: u8 = 6u8
+pub const MAX_ACTION_GOALS: u64 = 16u64
 
 /// Implemented by a generated action Goal type to describe its action.
 pub trait Action {
@@ -65,6 +67,72 @@ pub struct ActionClientMeta {
 }
 
 @derive(Copy, std.Eq, std.Show)
+pub enum ActionGoalStatus {
+    Running,
+    CancelRequested,
+}
+
+pub fn ActionGoalStatus.wire_tag(s: ActionGoalStatus) -> u8 {
+    match s {
+        .Running => 1u8,
+        .CancelRequested => 2u8,
+    }
+}
+
+pub fn ActionGoalStatus.from_wire_tag(tag: u8) -> Option<ActionGoalStatus> {
+    match tag {
+        1u8 => .Some(ActionGoalStatus.Running),
+        2u8 => .Some(ActionGoalStatus.CancelRequested),
+        _ => .None,
+    }
+}
+
+pub fn ActionGoalStatus.label(s: ActionGoalStatus) -> str {
+    match s {
+        .Running => "running".clone(),
+        .CancelRequested => "cancel-requested".clone(),
+    }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct ActionGoalInfo {
+    pub action_id: u32,
+    pub schema_id: u64,
+    pub goal_id: u64,
+    pub client_id: u64,
+    pub status: ActionGoalStatus,
+    pub age_ms: u64,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct ActionClientActivity {
+    pub action_id: u32,
+    pub schema_id: u64,
+    pub attempts: u64,
+    pub successes: u64,
+    pub failures: u64,
+    pub timeouts: u64,
+    pub inflight: u64,
+    pub last_latency_us: u64,
+    pub max_latency_us: u64,
+}
+
+priv struct ActionActiveGoal {
+    action_id: u32,
+    schema_id: u64,
+    goal_id: u64,
+    client_id: u64,
+    status: ActionGoalStatus,
+    started_ns: u64,
+}
+
+priv struct ActionCancelRequest {
+    action_id: u32,
+    schema_id: u64,
+    goal_id: u64,
+}
+
+@derive(Copy, std.Eq, std.Show)
 pub struct ActionActivity {
     pub action_id: u32,
     pub schema_id: u64,
@@ -76,10 +144,28 @@ pub struct ActionActivity {
 
 pub struct ActionActivityTable {
     entries: Vec<ActionActivity>,
+    clients: Vec<ActionClientActivity>,
+    active: Vec<ActionActiveGoal>,
+    cancel_requests: Vec<ActionCancelRequest>,
+    revision: u64,
 }
 
 pub fn ActionActivityTable.new() -> ActionActivityTable {
-    ActionActivityTable { entries: Vec.new<ActionActivity>() }
+    ActionActivityTable {
+        entries: Vec.new<ActionActivity>(),
+        clients: Vec.new<ActionClientActivity>(),
+        active: Vec.new<ActionActiveGoal>(),
+        cancel_requests: Vec.new<ActionCancelRequest>(),
+        revision: 0u64,
+    }
+}
+
+priv fn action_activity_bump(mut t: ActionActivityTable) {
+    t.revision += 1u64
+}
+
+pub fn ActionActivityTable.revision(t: view ActionActivityTable) -> u64 {
+    t.revision
 }
 
 priv fn action_activity_find(t: view ActionActivityTable, action_id: u32, schema_id: u64) -> Option<u64> {
@@ -113,6 +199,7 @@ pub fn ActionActivityTable.record_goal(
             last_client_id: client_id,
         }),
     }
+    action_activity_bump(mut t)
 }
 
 pub fn ActionActivityTable.record_feedback(mut t: ActionActivityTable, action_id: u32, schema_id: u64) {
@@ -129,6 +216,7 @@ pub fn ActionActivityTable.record_feedback(mut t: ActionActivityTable, action_id
             last_client_id: 0u64,
         }),
     }
+    action_activity_bump(mut t)
 }
 
 pub fn ActionActivityTable.record_cancel(mut t: ActionActivityTable, action_id: u32, schema_id: u64) {
@@ -145,6 +233,7 @@ pub fn ActionActivityTable.record_cancel(mut t: ActionActivityTable, action_id: 
             last_client_id: 0u64,
         }),
     }
+    action_activity_bump(mut t)
 }
 
 pub fn ActionActivityTable.snapshot(t: view ActionActivityTable) -> Vec<ActionActivity> {
@@ -166,6 +255,283 @@ pub fn ActionActivityTable.lookup(
         .Some(i) => .Some(t.entries[i]),
         .None => .None,
     }
+}
+
+pub fn ActionActivityTable.record_goal_started(
+    mut t: ActionActivityTable,
+    action_id: u32,
+    schema_id: u64,
+    goal_id: u64,
+    client_id: u64,
+    started_ns: u64,
+) {
+    if t.active.len() >= 128u64 {
+        let _ = try { Vec.remove<ActionActiveGoal>(mut t.active, 0u64)?; true } catch { _ => false }
+    }
+    t.active.push(ActionActiveGoal {
+        action_id,
+        schema_id,
+        goal_id,
+        client_id,
+        status: ActionGoalStatus.Running,
+        started_ns,
+    })
+    action_activity_bump(mut t)
+}
+
+pub fn ActionActivityTable.mark_goal_cancel_requested(
+    mut t: ActionActivityTable,
+    action_id: u32,
+    schema_id: u64,
+    goal_id: u64,
+) -> bool {
+    let matched: bool = false
+    let i: u64 = 0u64
+    while i < t.active.len() {
+        if t.active[i].action_id == action_id && t.active[i].schema_id == schema_id
+            && t.active[i].goal_id == goal_id
+        {
+            matched = true
+            if t.active[i].status != ActionGoalStatus.CancelRequested {
+                t.active[i].status = ActionGoalStatus.CancelRequested
+                action_activity_bump(mut t)
+            }
+        }
+        i += 1u64
+    }
+    matched
+}
+
+pub fn ActionActivityTable.finish_goal(
+    mut t: ActionActivityTable,
+    action_id: u32,
+    schema_id: u64,
+    goal_id: u64,
+) {
+    let i: u64 = 0u64
+    let removed: bool = false
+    while i < t.active.len() {
+        if !removed && t.active[i].action_id == action_id && t.active[i].schema_id == schema_id
+            && t.active[i].goal_id == goal_id
+        {
+            let _ = try { Vec.remove<ActionActiveGoal>(mut t.active, i)?; true } catch { _ => false }
+            removed = true
+        } else {
+            i += 1u64
+        }
+    }
+    if removed {
+        action_activity_bump(mut t)
+    }
+}
+
+pub fn ActionActivityTable.clear_action_goals(
+    mut t: ActionActivityTable,
+    action_id: u32,
+    schema_id: u64,
+) {
+    let i: u64 = 0u64
+    let removed: bool = false
+    while i < t.active.len() {
+        if t.active[i].action_id == action_id && t.active[i].schema_id == schema_id {
+            let _ = try { Vec.remove<ActionActiveGoal>(mut t.active, i)?; true } catch { _ => false }
+            removed = true
+        } else {
+            i += 1u64
+        }
+    }
+    let j: u64 = 0u64
+    while j < t.cancel_requests.len() {
+        if t.cancel_requests[j].action_id == action_id
+            && t.cancel_requests[j].schema_id == schema_id
+        {
+            let _ = try { Vec.remove<ActionCancelRequest>(mut t.cancel_requests, j)?; true } catch { _ => false }
+        } else {
+            j += 1u64
+        }
+    }
+    if removed {
+        action_activity_bump(mut t)
+    }
+}
+
+pub fn ActionActivityTable.request_goal_cancel(
+    mut t: ActionActivityTable,
+    action_id: u32,
+    schema_id: u64,
+    goal_id: u64,
+) -> bool {
+    let matched: bool = false
+    let i: u64 = 0u64
+    while i < t.active.len() {
+        if t.active[i].action_id == action_id && t.active[i].schema_id == schema_id
+            && t.active[i].goal_id == goal_id
+        {
+            matched = true
+            t.active[i].status = ActionGoalStatus.CancelRequested
+        }
+        i += 1u64
+    }
+    if matched {
+        t.cancel_requests.push(ActionCancelRequest { action_id, schema_id, goal_id })
+        action_activity_bump(mut t)
+    }
+    matched
+}
+
+pub fn ActionActivityTable.take_cancel_requests(
+    mut t: ActionActivityTable,
+    action_id: u32,
+    schema_id: u64,
+) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let i: u64 = 0u64
+    while i < t.cancel_requests.len() {
+        let c = t.cancel_requests[i]
+        if c.action_id == action_id && c.schema_id == schema_id {
+            out.push(c.goal_id)
+            let _ = try { Vec.remove<ActionCancelRequest>(mut t.cancel_requests, i)?; true } catch { _ => false }
+        } else {
+            i += 1u64
+        }
+    }
+    out
+}
+
+pub fn ActionActivityTable.snapshot_goals(
+    t: view ActionActivityTable,
+    now_ns: u64,
+) -> Vec<ActionGoalInfo> {
+    let out = Vec.with_capacity<ActionGoalInfo>(t.active.len())
+    let i: u64 = 0u64
+    while i < t.active.len() {
+        let g = t.active[i]
+        let age_ms = if now_ns >= g.started_ns { (now_ns - g.started_ns) / 1_000_000u64 } else { 0u64 }
+        out.push(ActionGoalInfo {
+            action_id: g.action_id,
+            schema_id: g.schema_id,
+            goal_id: g.goal_id,
+            client_id: g.client_id,
+            status: g.status,
+            age_ms,
+        })
+        i += 1u64
+    }
+    out
+}
+
+pub fn ActionActivityTable.action_goals(
+    t: view ActionActivityTable,
+    action_id: u32,
+    schema_id: u64,
+    now_ns: u64,
+) -> Vec<ActionGoalInfo> {
+    let out = Vec.new<ActionGoalInfo>()
+    let i: u64 = 0u64
+    while i < t.active.len() {
+        let g = t.active[i]
+        if g.action_id == action_id && g.schema_id == schema_id {
+            let age_ms = if now_ns >= g.started_ns { (now_ns - g.started_ns) / 1_000_000u64 } else { 0u64 }
+            out.push(ActionGoalInfo {
+                action_id: g.action_id,
+                schema_id: g.schema_id,
+                goal_id: g.goal_id,
+                client_id: g.client_id,
+                status: g.status,
+                age_ms,
+            })
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn ActionActivityTable.client_begin(
+    mut t: ActionActivityTable,
+    action_id: u32,
+    schema_id: u64,
+) {
+    let i: u64 = 0u64
+    while i < t.clients.len() {
+        if t.clients[i].action_id == action_id && t.clients[i].schema_id == schema_id {
+            t.clients[i].attempts += 1u64
+            t.clients[i].inflight += 1u64
+            action_activity_bump(mut t)
+            return
+        }
+        i += 1u64
+    }
+    t.clients.push(ActionClientActivity {
+        action_id,
+        schema_id,
+        attempts: 1u64,
+        successes: 0u64,
+        failures: 0u64,
+        timeouts: 0u64,
+        inflight: 1u64,
+        last_latency_us: 0u64,
+        max_latency_us: 0u64,
+    })
+    action_activity_bump(mut t)
+}
+
+/// outcome: 0 = success, 1 = timeout, 2 = other failure.
+pub fn ActionActivityTable.client_finish(
+    mut t: ActionActivityTable,
+    action_id: u32,
+    schema_id: u64,
+    outcome: u8,
+    latency_ns: u64,
+) {
+    let us = latency_ns / 1_000u64
+    let i: u64 = 0u64
+    while i < t.clients.len() {
+        if t.clients[i].action_id == action_id && t.clients[i].schema_id == schema_id {
+            if t.clients[i].inflight > 0u64 {
+                t.clients[i].inflight -= 1u64
+            }
+            if outcome == 0u8 {
+                t.clients[i].successes += 1u64
+            } else if outcome == 1u8 {
+                t.clients[i].failures += 1u64
+                t.clients[i].timeouts += 1u64
+            } else {
+                t.clients[i].failures += 1u64
+            }
+            t.clients[i].last_latency_us = us
+            if us > t.clients[i].max_latency_us {
+                t.clients[i].max_latency_us = us
+            }
+            action_activity_bump(mut t)
+            return
+        }
+        i += 1u64
+    }
+}
+
+pub fn ActionActivityTable.client_snapshot(t: view ActionActivityTable) -> Vec<ActionClientActivity> {
+    let out = Vec.with_capacity<ActionClientActivity>(t.clients.len())
+    let i: u64 = 0u64
+    while i < t.clients.len() {
+        out.push(t.clients[i])
+        i += 1u64
+    }
+    out
+}
+
+pub fn ActionActivityTable.client_lookup(
+    t: view ActionActivityTable,
+    action_id: u32,
+    schema_id: u64,
+) -> Option<ActionClientActivity> {
+    let i: u64 = 0u64
+    while i < t.clients.len() {
+        if t.clients[i].action_id == action_id && t.clients[i].schema_id == schema_id {
+            return .Some(t.clients[i])
+        }
+        i += 1u64
+    }
+    .None
 }
 
 pub struct ActionCancelFlags {
@@ -245,7 +611,7 @@ pub fn ActionContext.send_feedback<Feedback: bind.Pack>(
     move feedback: Feedback,
 ) {
     let packed = encode_packed(move feedback)
-    if packed.len() + 1u64 > MAX_SERVICE_PAYLOAD {
+    if packed.len() + 1u64 > MAX_SERVICE_MESSAGE {
         return
     }
     let slot = ctx.slot

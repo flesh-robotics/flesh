@@ -1,6 +1,6 @@
 # Launch v2 — design
 
-Status: implemented
+Status: implemented (advanced behavior: hooks, readiness, expressions, logging, respawn policies, shutdown windows)
 Date: 2027-01-01
 Repositories: `flesh`, `flesh-tools`, `flesh-examples`
 
@@ -11,7 +11,9 @@ Extend the launch-file milestone with ROS-style composition and resilience:
 - namespaces applied to node names, topics and services;
 - name remappings for topic and service lookup;
 - recursive launch includes with argument, namespace and remapping scope;
-- respawn policy for long-running nodes.
+- respawn policy for long-running nodes;
+- lifecycle/readiness hooks, richer conditions, log levels/redirection,
+  per-exit respawn policies and graceful shutdown windows.
 
 ## Launch YAML additions
 
@@ -67,11 +69,48 @@ shared stop flag, terminates all current children, and workers then exit
 without respawning. Launch return codes remain 130/143 for signals and 1 for
 other failures.
 
+## Advanced launch behavior
+
+- **Richer conditions**: node `enabled` and include `enabled` accept either a
+  YAML boolean or a condition expression after `${name}` placeholder
+  substitution. Expressions support boolean literals, quoted/unquoted string
+  and numeric operands, `==`, `!=`, `<`, `<=`, `>`, `>=`, `not`/`!`,
+  `and`/`&&`, `or`/`||` and parentheses. A disabled include is skipped before
+  file resolution; a file must still enable at least one node overall.
+- **Lifecycle/readiness hooks**: node `hooks` maps `on_start`, `on_ready` and
+  `on_exit` to either a shell command string (`sh -c`) or an argv sequence;
+  `${arg}` substitution applies. Hooks inherit the child environment plus
+  `FLESH_EVENT`, `FLESH_NODE` and `FLESH_EXIT_CODE`; hook exit codes are
+  logged as lines. Node `readiness` accepts `log` (substring that marks the
+  node ready when a stdout/stderr line contains it), `delay_ms`, and
+  `timeout_ms`; ready is announced once both delay and log (if configured)
+  are satisfied, `on_ready` hooks run, and a timeout logs an error and stops
+  the launch with exit 1. `on_start`/`on_ready`/`on_exit` hooks run for every
+  respawn generation.
+- **Logging**: node `log_level` (`debug|info|warn|error`, default `info`)
+  filters lines classified by leading `debug:`/`[debug]`, `warn:`/`warning:`/
+  `[warn]`, `error:`/`fatal:`/`[error]` markers (unmarked lines are info).
+  `log_file` appends filtered lines to a file (relative to the launch-owner
+  package root) with the `[label] ` prefix; `log_console: false` suppresses
+  console lines while keeping the file. Hook results and readiness messages
+  remain visible.
+- **Per-exit respawn**: `respawn_on` accepts `any`/`always` (default),
+  `success` (code 0), `failure`/`nonzero`, or a sequence of exit codes
+  `0..255`; a node only respawns when both `respawn: true` and the policy
+  match. Existing `respawn_max` and backoff limits still apply.
+- **Shutdown windows**: top-level `shutdown_timeout_ms` (default 2000 ms)
+  sets the grace period before SIGKILL, and per-node `shutdown_timeout_ms`
+  overrides it. On stop (signal, failure, readiness timeout or `on_exit:
+  shutdown`), each active child receives SIGTERM and is independently
+  SIGKILLed when its own deadline expires; exiting children are skipped.
+
 ## Docs and tests
 
 - Core tests cover namespace normalisation/composition, remap parsing,
   resolution precedence, `Node.open` effective name and remapped topic
   delivery.
 - Tools tests cover include args/namespaces/remap merging, duplicate labels,
-  invalid include/remap/respawn inputs, and respawn after killing a child
-  plus no restart on launcher shutdown.
+  invalid include/remap/respawn inputs, respawn after killing a child plus no
+  restart on launcher shutdown, condition expressions and disabled includes,
+  lifecycle/readiness hooks, log filtering/redirection, per-exit respawn
+  policies and graceful shutdown windows.

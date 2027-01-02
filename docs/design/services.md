@@ -1,6 +1,6 @@
 # Flesh services — design
 
-Status: implemented (metadata v4 client/activity visibility; v5 counters/latency; v6 action-client extension)
+Status: implemented (metadata v4 client/activity visibility; v5 counters/latency; v6 action-client extension; v7 active-goal/action-client visibility; fragmented payloads)
 Date: 2027-01-01
 Repositories: `flesh`, `flesh-tools`, `flesh-examples`
 
@@ -28,7 +28,6 @@ be implemented as a built-in service without changing the runtime model.
 - Authentication, authorization, or encryption.
 - Live parameter mutation in this milestone.
 - Launch namespaces, remappings, respawn policies, or includes.
-- Service payloads larger than `MAX_SERVICE_PAYLOAD` / fragmentation.
 - Service server discovery when discovery is disabled and only static peers
   are configured (beacon/discovery metadata is the service directory source).
 
@@ -222,9 +221,15 @@ control socket (no new port), with wire support added to `FrameKind` and
   - `send_ts_ns`: wall send time;
   - payload: one wrapper byte `1 = request` or `2 = response`, followed by the
     packed `Request`/`Response` bytes.
-- `MAX_SERVICE_PAYLOAD = 60_000` bytes (wrapper byte + packed body). Larger
-  requests/responses fail `ServiceError.TooLarge`; UDP checksum/length and
-  FLSH CRC validation still apply through the existing wire layer.
+- `MAX_SERVICE_PAYLOAD = 60_000` bytes per frame (wrapper byte + packed
+  body). Complete messages up to `MAX_SERVICE_MESSAGE = 1_048_576` bytes are
+  split into fragment frames: body tag `0x7f`, 17-byte envelope
+  (`tag`, `message_id` u64, `offset` u32, `total_len` u32), then a chunk of
+  up to `FRAGMENT_CHUNK = 59_983` bytes. Receivers reassemble fragments with
+  bounded state (16 in-flight messages, 1 MiB max message) before routing the
+  original request/response wrapper byte. Requests/responses above
+  `MAX_SERVICE_MESSAGE` fail `ServiceError.TooLarge`; UDP checksum/length
+  and FLSH CRC validation still apply to every fragment frame.
 
 ### Reliability and server execution
 
@@ -254,7 +259,8 @@ control socket (no new port), with wire support added to `FrameKind` and
   same node run independently.
 - Server queue overflow drops the request; the client retransmit covers it.
 - A handler's response is sent only if the service is still running and the
-  response encodes within `MAX_SERVICE_PAYLOAD`.
+  response encodes within `MAX_SERVICE_MESSAGE`; larger responses are
+  fragmented and the full packed response is cached for retransmit replay.
 - Shutdown semantics: `RunningNode.stop()`/`Node.release()` stops accepting
   new service requests and drops queued but unstarted requests, then waits for
   any currently executing handler to return before joining the service
@@ -408,7 +414,8 @@ flesh service call <service> <Package.Service> <json> [--timeout-ms N]
   no-server timeout, server wait timeout, response timeout, schema mismatch,
   handler slow/pending, stop/release cleanup, async handle wait/release, and
   metadata v1/v2/v3/v4 compatibility and size limits.
-- Tools: metadata v5 parsing and `service list/type/info` output/errors,
+- Tools: metadata v5/v7 parsing and `service list/type/info` output/errors,
+  large fragmented `service call` request/response round-trips,
   `service call` JSON encode/decode and timeout/no-server/schema errors
   against a synthetic UDP service responder, local `.srv` lookup, and
   completion candidates/cache.

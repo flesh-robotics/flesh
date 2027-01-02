@@ -46,7 +46,7 @@ block the worker's cache/shutdown path.
 The discovery thread no longer sends one fixed metadata byte string. It
 holds the shared `ParamState` plus the node's immutable name, topics,
 services, clients, service activity table, actions and action activity table,
-and re-encodes `FLMD` metadata v6:
+and re-encodes `FLMD` metadata v7:
 
 - on the normal 1 s beacon cadence, and
 - immediately when `ParamState.version` changes (checked each 1 ms discovery
@@ -80,23 +80,34 @@ shared state reference; workers release theirs when joined.
 `ParamState.version` also powers a blocking watch API:
 
 - `RunningNode.param_version()` returns the current revision.
-- `RunningNode.param_wait_change(since, timeout_ms)` polls the shared state
-  every few milliseconds until the revision differs from `since` or the
-  timeout expires, returning the latest revision. Multiple waiters can watch
-  the same state; a `param set` wakes all of them.
-- `flesh param watch <node> <param> [--count N] [--timeout-ms N]` observes
-  discovery metadata, prints the initial canonical value, then prints each
-  changed value until `--count` changes (default 1; 0 = until timeout/interrupt)
-  or the optional timeout expires. It uses the same node-name/id resolution as
-  other param commands and exits 1 on timeout or missing node/parameter.
+- `RunningNode.param_wait_change(since, timeout_ms)` waits on a shared
+  `ParamEvents` semaphore/wait-count pair instead of polling the parameter
+  state; a `param set` increments the revision and releases one permit per
+  registered waiter, so multiple watchers wake immediately.
+- Successful parameter changes also queue `ParamEvent {name, value, version}`
+  entries in `ParamState`; the discovery thread publishes them as packed
+  `ParamEvent` control frames on the fixed `flesh/parameter_event` topic
+  (schema `flesh.ParameterEvent{name:str;value:str;version:u64;}`) to live
+  peer addresses. This is an event stream separate from discovery metadata
+  re-announcement, so watchers do not need to poll metadata.
+- `flesh param watch <node> <param> [--count N] [--timeout-ms N]` first
+  performs one discovery snapshot for target resolution and the initial
+  canonical value, then keeps its own beacon alive and listens for
+  `flesh/parameter_event` frames from the target node id. It prints each
+  changed value until `--count` changes (default 1; 0 = until
+  timeout/interrupt) or the optional timeout expires; the same node-name/id
+  resolution as other param commands applies and timeout/missing
+  node/parameter exit 1.
 
 ## Testing
 
 - Core: built-in service round-trip updates all parameter types and returns
-  invalid/unknown errors; discovery metadata version bumps trigger immediate
-  metadata emission (covered by tools/example smoke against a real node).
+  invalid/unknown errors; `param_wait_change` wakes from the event semaphore;
+  discovery metadata version bumps and pending parameter events emit
+  immediately (covered by tools/example smoke against a real node).
 - Tools: synthetic discovery + service responder verifies request encoding,
   canonical/error responses, node-by-id and negative value parsing, missing
-  service, timeout and usage errors.
+  service, timeout and usage errors; `param watch` tests use a fake
+  event-frame publisher instead of changing metadata values.
 - Examples CI: launch `talker_listener`, run `flesh param set talker rate_hz`
   and verify `flesh param get`/`dump` reflect the new value.

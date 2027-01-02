@@ -102,6 +102,14 @@ test "action call streams feedback and returns result" {
             },
             .None => assert false,
         }
+        match run.action_client_stats(topic_id_of("countdown"), 0xA100u64) {
+            .Some(c) => {
+                assert c.attempts == 1u64 && c.successes == 1u64 && c.failures == 0u64
+                assert c.timeouts == 0u64 && c.inflight == 0u64
+                assert c.max_latency_us >= c.last_latency_us
+            },
+            .None => assert false,
+        }
         client.release()
         run.stop()
     }
@@ -267,6 +275,27 @@ test "metadata v5 carries actions action activity and client counters" {
         last_latency_us: 20u64,
         max_latency_us: 90u64,
     })
+    let action_goals = Vec.new<ActionGoalInfo>()
+    action_goals.push(ActionGoalInfo {
+        action_id: 0x1234u32,
+        schema_id: 0xABCDu64,
+        goal_id: 9001u64,
+        client_id: 88u64,
+        status: ActionGoalStatus.CancelRequested,
+        age_ms: 25u64,
+    })
+    let action_client_activity = Vec.new<ActionClientActivity>()
+    action_client_activity.push(ActionClientActivity {
+        action_id: 0x1234u32,
+        schema_id: 0xABCDu64,
+        attempts: 7u64,
+        successes: 5u64,
+        failures: 2u64,
+        timeouts: 1u64,
+        inflight: 1u64,
+        last_latency_us: 15u64,
+        max_latency_us: 50u64,
+    })
     let bytes = encode_metadata(NodeMeta {
         name: "meta5",
         robot_id: 5u64,
@@ -279,8 +308,10 @@ test "metadata v5 carries actions action activity and client counters" {
         action_activity,
         client_activity,
         action_clients,
+        action_goals,
+        action_client_activity,
     })?
-    assert bytes[4] == 6u8
+    assert bytes[4] == 7u8
     let got = decode_metadata(bytes.view_of())?
     assert got.actions.len() == 1u64
     let av = got.actions.view_of()
@@ -297,4 +328,407 @@ test "metadata v5 carries actions action activity and client counters" {
     assert got.action_clients.len() == 1u64
     let acl = got.action_clients.view_of()
     assert acl[0].name == "countdown" && acl[0].action_id == 0x1234u32 && acl[0].schema_id == 0xABCDu64 && acl[0].type_name == "test.Count"
+    assert got.action_goals.len() == 1u64
+    let agv = got.action_goals.view_of()
+    assert agv[0].goal_id == 9001u64 && agv[0].client_id == 88u64
+    assert agv[0].status == ActionGoalStatus.CancelRequested && agv[0].age_ms == 25u64
+    assert got.action_client_activity.len() == 1u64
+    let acav = got.action_client_activity.view_of()
+    assert acav[0].attempts == 7u64 && acav[0].successes == 5u64 && acav[0].failures == 2u64
+    assert acav[0].timeouts == 1u64 && acav[0].inflight == 1u64
+    assert acav[0].last_latency_us == 15u64 && acav[0].max_latency_us == 50u64
+}
+
+test "server-side goal listing and cancellation manage active goals" {
+    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.SystemFs, FleshShm } {
+        let no_peers: Vec<PeerConfig> = []
+        let cfg = NodeConfig { robot_id: 9220u64, control_port: 17940u16, bulk_port: 17941u16, discovery_port: 0u16, peers: no_peers }
+        let n = Node.new(cfg)?
+        let advertised: bool = try {
+            n.advertise_action<CountGoal, CountResult, CountFeedback, WaitHandler>("wait_api")?
+            true
+        } catch {
+            err => { let _ = err; n.release(); assert false; return },
+        }
+        let run = try { n.start()? } catch {
+            err => { let _ = err; assert false; return },
+        }
+        assert advertised
+        errdefer run.stop()
+        let tx = std.sys.bind_udp(std.sys.SocketAddr.unspecified(0u16))?
+        defer std.sys.Net.close_quiet(move tx)
+        std.sys.Net.set_nonblocking(tx, true)?
+        let dst = std.sys.SocketAddr.localhost(17940u16)
+        let aid = topic_id_of("wait_api")
+        let packed = encode_packed(CountGoal { count: 77u64 })
+        let body = Vec.with_capacity_u8(packed.len() + 1u64)
+        body.push_byte(1u8)
+        body.push_bytes(packed.view_of())
+        let goal_frame = encode_frame(FrameHeader {
+            kind: FrameKind.Service,
+            lane: Lane.Service,
+            sender_id: 881u64,
+            topic_id: aid,
+            schema_id: 0xA100u64,
+            seq: 501u64,
+            send_ts_ns: std.time.wall_ns().to_u64(),
+            payload_len: body.len().to_u32(),
+            checksum: 0u32,
+        }, body.view_of())?
+        let _ = std.sys.Net.send_to(tx, dst, goal_frame.view_of())?
+        let deadline = monotonic_ns() + 1000u64 * 1_000_000u64
+        let active = false
+        let found_goal = 0u64
+        let found_client = 0u64
+        let found_age: u64 = 0u64
+        while !active && monotonic_ns() < deadline {
+            let goals = run.action_goals(aid, 0xA100u64)
+            if goals.len() == 1u64 {
+                let g = goals.view_of()[0]
+                active = true
+                found_goal = g.goal_id
+                found_client = g.client_id
+                found_age = g.age_ms
+                assert g.status == ActionGoalStatus.Running
+            } else {
+                std.time.sleep(std.time.millis(2))
+            }
+        }
+        assert active && found_goal == 501u64 && found_client == 881u64
+        let _ = found_age
+        assert run.cancel_action_goal(aid, 0xA100u64, 501u64)
+        assert !run.cancel_action_goal(aid, 0xA100u64, 999u64)
+        let buf = std.bytes.Bytes.with_capacity(HEADER_BYTES + MAX_SERVICE_PAYLOAD)
+        let got_status = 0u8
+        let got_value: u64 = 0u64
+        let have = false
+        while !have && monotonic_ns() < deadline {
+            buf.clear()
+            let got_opt: Option<std.sys.DatagramInfo> = try {
+                .Some(std.sys.Net.recv_from(tx, mut buf, HEADER_BYTES + MAX_SERVICE_PAYLOAD)?)
+            } catch {
+                _ => .None,
+            }
+            match got_opt {
+                .Some(info) => {
+                    let parsed: Option<(FrameHeader, Vec<u8>)> = try {
+                        .Some(decode_service_frame(buf.view_of()[0u64..info.len])?)
+                    } catch {
+                        _ => .None,
+                    }
+                    match parsed {
+                        .Some((rh, rb)) => {
+                            if rh.topic_id == aid && rh.seq == 501u64 && rb.len() >= 2u64 && rb[0] == 4u8 {
+                                got_status = rb[1]
+                                let res: CountResult = decode_packed(rb.view_of()[2u64..])?
+                                got_value = res.value
+                                have = true
+                            }
+                        },
+                        .None => {},
+                    }
+                },
+                .None => std.time.sleep(std.time.millis(2)),
+            }
+        }
+        assert have && got_status == 2u8 && got_value == 77u64
+        match run.action_stats(aid, 0xA100u64) {
+            .Some(a) => assert a.goals == 1u64 && a.cancels == 1u64,
+            .None => assert false,
+        }
+        std.time.sleep(std.time.millis(10))
+        assert run.action_goals(aid, 0xA100u64).len() == 0u64
+        run.stop()
+    }
+}
+
+test "action retries replay deduplicated results and cancel concurrent goals" {
+    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.SystemFs, FleshShm } {
+        let no_peers: Vec<PeerConfig> = []
+        let cfg = NodeConfig { robot_id: 9230u64, control_port: 17950u16, bulk_port: 17951u16, discovery_port: 0u16, peers: no_peers }
+        let n = Node.new(cfg)?
+        let advertised: bool = try {
+            n.advertise_action<CountGoal, CountResult, CountFeedback, CountHandler>("dedup_action")?
+            n.advertise_action<CountGoal, CountResult, CountFeedback, WaitHandler>("multi_wait")?
+            true
+        } catch {
+            err => { let _ = err; n.release(); assert false; return },
+        }
+        let run = try { n.start()? } catch {
+            err => { let _ = err; assert false; return },
+        }
+        assert advertised
+        errdefer run.stop()
+        let tx = std.sys.bind_udp(std.sys.SocketAddr.unspecified(0u16))?
+        defer std.sys.Net.close_quiet(move tx)
+        std.sys.Net.set_nonblocking(tx, true)?
+        let dst = std.sys.SocketAddr.localhost(17950u16)
+        let aid = topic_id_of("dedup_action")
+        let packed = encode_packed(CountGoal { count: 2u64 })
+        let body = Vec.with_capacity_u8(packed.len() + 1u64)
+        body.push_byte(1u8)
+        body.push_bytes(packed.view_of())
+        let frame = encode_frame(FrameHeader {
+            kind: FrameKind.Service,
+            lane: Lane.Service,
+            sender_id: 882u64,
+            topic_id: aid,
+            schema_id: 0xA100u64,
+            seq: 700u64,
+            send_ts_ns: std.time.wall_ns().to_u64(),
+            payload_len: body.len().to_u32(),
+            checksum: 0u32,
+        }, body.view_of())?
+        let buf = std.bytes.Bytes.with_capacity(HEADER_BYTES + MAX_SERVICE_PAYLOAD)
+        let results: u64 = 0u64
+        let all_ok = true
+        let deadline = monotonic_ns() + 1000u64 * 1_000_000u64
+        let sends: u64 = 0u64
+        while results < 2u64 && monotonic_ns() < deadline {
+            if sends == results {
+                let _ = std.sys.Net.send_to(tx, dst, frame.view_of())?
+                sends += 1u64
+            }
+            buf.clear()
+            let got_opt: Option<std.sys.DatagramInfo> = try {
+                .Some(std.sys.Net.recv_from(tx, mut buf, HEADER_BYTES + MAX_SERVICE_PAYLOAD)?)
+            } catch {
+                _ => .None,
+            }
+            match got_opt {
+                .Some(info) => {
+                    let parsed: Option<(FrameHeader, Vec<u8>)> = try {
+                        .Some(decode_service_frame(buf.view_of()[0u64..info.len])?)
+                    } catch {
+                        _ => .None,
+                    }
+                    match parsed {
+                        .Some((rh, rb)) => {
+                            if rh.topic_id == aid && rh.seq == 700u64 && rb.len() >= 2u64 && rb[0] == 4u8 {
+                                let res: CountResult = decode_packed(rb.view_of()[2u64..])?
+                                if rb[1] != 1u8 || res.value != 2u64 {
+                                    all_ok = false
+                                }
+                                results += 1u64
+                            }
+                        },
+                        .None => {},
+                    }
+                },
+                .None => std.time.sleep(std.time.millis(2)),
+            }
+        }
+        assert all_ok && results == 2u64
+        match run.action_stats(aid, 0xA100u64) {
+            .Some(a) => assert a.goals == 1u64 && a.feedbacks == 2u64 && a.cancels == 0u64,
+            .None => assert false,
+        }
+
+        let wid = topic_id_of("multi_wait")
+        let packed2 = encode_packed(CountGoal { count: 3u64 })
+        let body2 = Vec.with_capacity_u8(packed2.len() + 1u64)
+        body2.push_byte(1u8)
+        body2.push_bytes(packed2.view_of())
+        let f1 = encode_frame(FrameHeader {
+            kind: FrameKind.Service,
+            lane: Lane.Service,
+            sender_id: 883u64,
+            topic_id: wid,
+            schema_id: 0xA100u64,
+            seq: 801u64,
+            send_ts_ns: std.time.wall_ns().to_u64(),
+            payload_len: body2.len().to_u32(),
+            checksum: 0u32,
+        }, body2.view_of())?
+        let f2 = encode_frame(FrameHeader {
+            kind: FrameKind.Service,
+            lane: Lane.Service,
+            sender_id: 883u64,
+            topic_id: wid,
+            schema_id: 0xA100u64,
+            seq: 802u64,
+            send_ts_ns: std.time.wall_ns().to_u64(),
+            payload_len: body2.len().to_u32(),
+            checksum: 0u32,
+        }, body2.view_of())?
+        let _ = std.sys.Net.send_to(tx, dst, f1.view_of())?
+        let _ = std.sys.Net.send_to(tx, dst, f2.view_of())?
+        let both_active = false
+        let d2 = monotonic_ns() + 1000u64 * 1_000_000u64
+        while !both_active && monotonic_ns() < d2 {
+            if run.action_goals(wid, 0xA100u64).len() == 2u64 {
+                both_active = true
+            } else {
+                std.time.sleep(std.time.millis(2))
+            }
+        }
+        assert both_active
+        assert run.cancel_action_goal(wid, 0xA100u64, 801u64)
+        assert run.cancel_action_goal(wid, 0xA100u64, 802u64)
+        let done_count: u64 = 0u64
+        let d3 = monotonic_ns() + 1000u64 * 1_000_000u64
+        let canceled_ok = true
+        while done_count < 2u64 && monotonic_ns() < d3 {
+            buf.clear()
+            let got_opt: Option<std.sys.DatagramInfo> = try {
+                .Some(std.sys.Net.recv_from(tx, mut buf, HEADER_BYTES + MAX_SERVICE_PAYLOAD)?)
+            } catch {
+                _ => .None,
+            }
+            match got_opt {
+                .Some(info) => {
+                    let parsed: Option<(FrameHeader, Vec<u8>)> = try {
+                        .Some(decode_service_frame(buf.view_of()[0u64..info.len])?)
+                    } catch {
+                        _ => .None,
+                    }
+                    match parsed {
+                        .Some((rh, rb)) => {
+                            if rh.topic_id == wid && (rh.seq == 801u64 || rh.seq == 802u64)
+                                && rb.len() >= 2u64 && rb[0] == 4u8
+                            {
+                                if rb[1] != 2u8 {
+                                    canceled_ok = false
+                                }
+                                done_count += 1u64
+                            }
+                        },
+                        .None => {},
+                    }
+                },
+                .None => std.time.sleep(std.time.millis(2)),
+            }
+        }
+        assert canceled_ok && done_count == 2u64
+        match run.action_stats(wid, 0xA100u64) {
+            .Some(a) => assert a.goals == 2u64 && a.cancels == 2u64,
+            .None => assert false,
+        }
+        run.stop()
+    }
+}
+
+@derive(bind.Pack)
+pub struct LargeGoal { pub data: Vec<u8> }
+
+impl Message for LargeGoal {
+    fn schema_id() -> u64 { 0xB101u64 }
+}
+
+@derive(bind.Pack)
+pub struct LargeResult { pub data: Vec<u8> }
+
+impl Message for LargeResult {
+    fn schema_id() -> u64 { 0xB102u64 }
+}
+
+@derive(bind.Pack)
+pub struct LargeFeedback { pub data: Vec<u8> }
+
+impl Message for LargeFeedback {
+    fn schema_id() -> u64 { 0xB103u64 }
+}
+
+impl Action for LargeGoal {
+    fn action_type_name() -> str { "test.Large".clone() }
+    fn action_schema_id() -> u64 { 0xB100u64 }
+    fn result_schema_id() -> u64 { 0xB102u64 }
+    fn feedback_schema_id() -> u64 { 0xB103u64 }
+}
+
+priv struct LargeHandler {}
+
+impl ActionHandler<LargeGoal, LargeResult, LargeFeedback> for LargeHandler {
+    fn handle(move goal: LargeGoal, ctx: ActionContext<LargeFeedback>) -> ActionResult<LargeResult> {
+        let data = goal.data
+        ctx.send_feedback(LargeFeedback { data: data.clone() })
+        ActionResult {
+            status: ActionStatus.Succeeded,
+            result: LargeResult { data },
+        }
+    }
+}
+
+test "action fragmented goal feedback and result round-trip" {
+    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.SystemFs, FleshShm } {
+        let no_peers: Vec<PeerConfig> = []
+        let cfg = NodeConfig { robot_id: 9240u64, control_port: 17960u16, bulk_port: 17961u16, discovery_port: 0u16, peers: no_peers }
+        let n = Node.new(cfg)?
+        let advertised: bool = try {
+            n.advertise_action<LargeGoal, LargeResult, LargeFeedback, LargeHandler>("large_action")?
+            true
+        } catch {
+            err => { let _ = err; n.release(); assert false; return },
+        }
+        let client = try {
+            n.create_action_client<LargeGoal, LargeResult, LargeFeedback>("large_action")?
+        } catch {
+            err => { let _ = err; n.release(); assert false; return },
+        }
+        let run = try { n.start()? } catch {
+            err => { let _ = err; client.release(); assert false; return },
+        }
+        assert advertised
+        errdefer run.stop()
+        errdefer client.release()
+        assert client.wait_for_action(200u64)
+        let size: u64 = 140_000u64
+        let data = Vec.filled<u8>(size, 66u8)
+        let call = client.call(LargeGoal { data }, 4000u64)?
+        assert call.outcome.status == ActionStatus.Succeeded
+        assert call.outcome.result.data.len() == size
+        assert call.outcome.result.data.view_of()[0] == 66u8
+        assert call.outcome.result.data.view_of()[size - 1u64] == 66u8
+        assert call.feedbacks.len() == 1u64
+        let fb = call.feedbacks.view_of()[0]
+        assert fb.data.len() == size
+        assert fb.data.view_of()[size - 1u64] == 66u8
+        let too_large = try {
+            let _ = client.call(LargeGoal { data: Vec.filled<u8>(MAX_SERVICE_MESSAGE, 0u8) }, 500u64)?
+            false
+        } catch {
+            ServiceError.TooLarge => true,
+            _ => false,
+        }
+        assert too_large
+        let cstats = run.action_client_stats(topic_id_of("large_action"), 0xB100u64)
+        match cstats {
+            .Some(c) => {
+                assert c.attempts == 2u64 && c.successes == 1u64 && c.failures == 1u64
+            },
+            .None => assert false,
+        }
+        client.release()
+        run.stop()
+    }
+}
+
+test "action activity changes bump table revision for metadata reannouncement" {
+    let t = ActionActivityTable.new()
+    let r0 = ActionActivityTable.revision(t)
+    ActionActivityTable.record_goal_started(mut t, 7u32, 99u64, 501u64, 881u64, 1000u64)
+    let r1 = ActionActivityTable.revision(t)
+    assert r1 > r0
+    assert ActionActivityTable.mark_goal_cancel_requested(mut t, 7u32, 99u64, 501u64)
+    let r2 = ActionActivityTable.revision(t)
+    assert r2 > r1
+    ActionActivityTable.finish_goal(mut t, 7u32, 99u64, 501u64)
+    let r3 = ActionActivityTable.revision(t)
+    assert r3 > r2
+    ActionActivityTable.client_begin(mut t, 7u32, 99u64)
+    let r4 = ActionActivityTable.revision(t)
+    assert r4 > r3
+    ActionActivityTable.client_finish(mut t, 7u32, 99u64, 0u8, 2_500u64)
+    let r5 = ActionActivityTable.revision(t)
+    assert r5 > r4
+    let goals = ActionActivityTable.snapshot_goals(t, 2_000_000u64)
+    assert goals.len() == 0u64
+    let stats = ActionActivityTable.client_lookup(t, 7u32, 99u64)
+    match stats {
+        .Some(c) => {
+            assert c.attempts == 1u64 && c.successes == 1u64 && c.inflight == 0u64
+            assert c.last_latency_us == 2u64
+        },
+        .None => assert false,
+    }
 }

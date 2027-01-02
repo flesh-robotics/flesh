@@ -40,3 +40,19 @@ impl Message for SetParameterResponse {
         schema_id("flesh.SetParameterResponse{ok:bool;value:str;error:str;}")
     }
 }
+
+pub const PARAM_EVENT_TOPIC: str = "flesh/parameter_event";
+pub const PARAM_EVENT_SCHEMA_CANONICAL: str = "flesh.ParameterEvent{name:str;value:str;version:u64;}";
+
+@derive(bind.Pack, std.Show)
+pub struct ParamEvent {
+    pub name: str,
+    pub value: str,
+    pub version: u64,
+}
+
+impl Message for ParamEvent {
+    fn schema_id() -> u64 {
+        schema_id(PARAM_EVENT_SCHEMA_CANONICAL)
+    }
+}

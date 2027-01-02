@@ -324,34 +324,36 @@ priv fn service_send_response(
     addr: std.sys.SocketAddr,
     packed: [u8],
 ) needs { std.sys.Net, std.sys.Clock } {
-    if packed.len() + 1u64 > MAX_SERVICE_PAYLOAD {
+    if packed.len() + 1u64 > MAX_SERVICE_MESSAGE {
         return
     }
     let body = Vec.with_capacity_u8(packed.len() + 1u64)
     body.push_byte(SERVICE_RESPONSE_TAG)
     body.push_bytes(packed)
-    let h = FrameHeader {
-        kind: FrameKind.Service,
-        lane: Lane.Service,
-        sender_id: self_id,
-        topic_id: service_id,
+    let frames = match encode_service_message_frames(
+        self_id,
+        service_id,
         schema_id,
-        seq: request_id,
-        send_ts_ns: std.time.wall_ns().to_u64(),
-        payload_len: body.len().to_u32(),
-        checksum: 0u32,
+        request_id,
+        request_id,
+        std.time.wall_ns().to_u64(),
+        body.view_of(),
+    ) {
+        .Some(f) => f,
+        .None => return,
     }
-    let encoded: Option<Vec<u8>> = try {
-        .Some(encode_frame(h, body.view_of())?)
-    } catch {
-        _ => .None
+    let f = std.os.from_raw(fd_raw)
+    let fi: u64 = 0u64
+    while fi < frames.len() {
+        let _ = try {
+            let _ = std.sys.Net.send_to(f, addr, frames[fi].view_of())?
+            true
+        } catch {
+            _ => false
+        }
+        fi += 1u64
     }
-    match encoded {
-        .Some(frame) => {
-            let _ = service_send_raw(fd_raw, addr, frame.view_of())
-        },
-        .None => {},
-    }
+    let _ = std.os.into_raw(move f)
 }
 
 pub fn service_worker_loop<
@@ -443,7 +445,7 @@ pub fn service_worker_loop<
                                         true
                                     })
                                     let packed = encode_packed(move response)
-                                    if packed.len() + 1u64 <= MAX_SERVICE_PAYLOAD
+                                    if packed.len() + 1u64 <= MAX_SERVICE_MESSAGE
                                         && !service_stop_requested(stop)
                                     {
                                         service_send_response(
@@ -611,28 +613,24 @@ priv fn service_call_impl<Req: bind.Pack, Resp: bind.Pack>(
     }
 
     let packed = encode_packed(move request)
-    if packed.len() + 1u64 > MAX_SERVICE_PAYLOAD {
+    if packed.len() + 1u64 > MAX_SERVICE_MESSAGE {
         fail ServiceError.TooLarge
     }
+    let request_id = service_next_id(next_request_id)
     let body = Vec.with_capacity_u8(packed.len() + 1u64)
     body.push_byte(SERVICE_REQUEST_TAG)
     body.push_bytes(packed.view_of())
-    let request_id = service_next_id(next_request_id)
-    let h = FrameHeader {
-        kind: FrameKind.Service,
-        lane: Lane.Service,
-        sender_id: self_id,
-        topic_id: service_id,
+    let frames: Vec<Vec<u8>> = match encode_service_message_frames(
+        self_id,
+        service_id,
         schema_id,
-        seq: request_id,
-        send_ts_ns: std.time.wall_ns().to_u64(),
-        payload_len: body.len().to_u32(),
-        checksum: 0u32,
-    }
-    let frame: Vec<u8> = try {
-        encode_frame(h, body.view_of())?
-    } catch {
-        _ => fail ServiceError.TooLarge,
+        request_id,
+        request_id,
+        std.time.wall_ns().to_u64(),
+        body.view_of(),
+    ) {
+        .Some(f) => f,
+        .None => fail ServiceError.TooLarge,
     }
     let fd_opt: Option<std.os.Fd> = try {
         .Some(std.sys.bind_udp(std.sys.SocketAddr.unspecified(0u16))?)
@@ -654,6 +652,7 @@ priv fn service_call_impl<Req: bind.Pack, Resp: bind.Pack>(
         fail ServiceError.SendFailed
     }
     let buf = std.bytes.Bytes.with_capacity(HEADER_BYTES + MAX_SERVICE_PAYLOAD)
+    let fragments = FragmentAssembler.new()
     let next_send = monotonic_ns()
     let response_opt: Option<Resp> = .None
     let running = true
@@ -672,7 +671,11 @@ priv fn service_call_impl<Req: bind.Pack, Resp: bind.Pack>(
         let now = monotonic_ns()
         if now >= next_send {
             let sent: bool = try {
-                let _ = std.sys.Net.send_to(sock, dest, frame.view_of())?
+                let fi: u64 = 0u64
+                while fi < frames.len() {
+                    let _ = std.sys.Net.send_to(sock, dest, frames[fi].view_of())?
+                    fi += 1u64
+                }
                 true
             } catch {
                 _ => false
@@ -709,19 +712,56 @@ priv fn service_call_impl<Req: bind.Pack, Resp: bind.Pack>(
                                     && rh.schema_id == schema_id
                                     && rh.seq == request_id
                                     && rbody.len() >= 1u64
-                                    && rbody[0] == SERVICE_RESPONSE_TAG
                                 {
-                                    let resp: Resp = try {
-                                        decode_packed<Resp>(rbody.view_of()[1u64..])?
-                                    } catch {
-                                        _ => {
-                                            std.sys.Net.close_quiet(move sock)
-                                            fail ServiceError.Malformed
-                                        },
+                                    let complete: Option<Vec<u8>> = if rbody[0] == SERVICE_FRAGMENT_TAG {
+                                        if rbody.len() < FRAGMENT_HEADER_BYTES {
+                                            .None
+                                        } else {
+                                            let message_id = std.bytes.load_u64_le(rbody.view_of(), 1u64)
+                                            let offset = std.bytes.load_u32_le(rbody.view_of(), 9u64).to_u64()
+                                            let total_len = std.bytes.load_u32_le(rbody.view_of(), 13u64).to_u64()
+                                            match FragmentAssembler.push(
+                                                mut fragments,
+                                                rh.sender_id,
+                                                rh.topic_id,
+                                                rh.schema_id,
+                                                rh.seq,
+                                                message_id,
+                                                offset,
+                                                total_len,
+                                                rbody.view_of()[FRAGMENT_HEADER_BYTES..],
+                                            ) {
+                                                .Some(full) => {
+                                                    if full.len() >= 1u64 && full[0] == SERVICE_RESPONSE_TAG {
+                                                        .Some(full)
+                                                    } else {
+                                                        .None
+                                                    }
+                                                },
+                                                .None => .None,
+                                            }
+                                        }
+                                    } else if rbody[0] == SERVICE_RESPONSE_TAG {
+                                        .Some(rbody)
+                                    } else {
+                                        .None
                                     }
-                                    response_opt = .Some(resp)
-                                    running = false
-                                    draining = false
+                                    match complete {
+                                        .Some(body) => {
+                                            let resp: Resp = try {
+                                                decode_packed<Resp>(body.view_of()[1u64..])?
+                                            } catch {
+                                                _ => {
+                                                    std.sys.Net.close_quiet(move sock)
+                                                    fail ServiceError.Malformed
+                                                },
+                                            }
+                                            response_opt = .Some(resp)
+                                            running = false
+                                            draining = false
+                                        },
+                                        .None => {},
+                                    }
                                 }
                             },
                             .None => {},

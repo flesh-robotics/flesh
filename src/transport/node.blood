@@ -102,6 +102,7 @@ pub struct RunningNode {
     priv param_state: Shared<std.sync.Mutex<ParamState>>,
     priv service_activity: Shared<std.sync.Mutex<ServiceActivityTable>>,
     priv action_activity: Shared<std.sync.Mutex<ActionActivityTable>>,
+    priv param_events: ParamEvents,
 }
 
 priv fn bind_control(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
@@ -805,6 +806,7 @@ pub fn Node.create_action_client<
         self_id: n.config.robot_id,
         directory: Shared.share(n.service_directory),
         next_request_id: Shared.new_atomic<u64>(seed),
+        activity: Shared.share(n.action_activity),
         _goal: .None,
         _result: .None,
         _feedback: .None,
@@ -1001,6 +1003,7 @@ priv fn spawn_recv(move args: RecvArgs) -> std.sys.Thread<()> needs { std.sys.Th
 priv fn add_builtin_param_service(
     mut n: Node,
     state: Shared<std.sync.Mutex<ParamState>>,
+    events: ParamEvents,
 ) -> () needs { std.sys.Threads, std.sys.Net, std.sys.Clock } fails { ServiceError } {
     let resolved_name = resolve_name(n.node_namespace, n.remappings, PARAM_SERVICE_NAME)
     try {
@@ -1050,6 +1053,7 @@ priv fn add_builtin_param_service(
         fd_raw: n.control_raw,
         stop: Shared.share(n.service_stop),
         state: Shared.share(state),
+        events: ParamEvents.share(events),
         activity: Shared.share(n.service_activity),
     }
     match std.sys.Thread.spawn(move args, { move a => param_worker_loop(move a) }) {
@@ -1063,12 +1067,14 @@ priv fn add_builtin_param_service(
                 chan,
                 stop: worker_stop,
                 state: worker_state,
+                events: worker_events,
                 activity: worker_activity,
                 ..
             } = move arg
             std.sync.Channel.release(move chan)
             Shared.release_atomic(move worker_stop)
             Shared.release_mutex(move worker_state)
+            ParamEvents.release(move worker_events)
             Shared.release_mutex(move worker_activity)
             std.sync.Sink.release(move sink)
             fail ServiceError.SendFailed
@@ -1093,14 +1099,16 @@ priv fn add_builtin_param_service(
 }
 
 pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Threads, std.sys.Clock, std.sys.Poll, std.sys.Fs, FleshShm } fails { std.sys.IoError } {
-    let param_state = Shared.new_mutex<ParamState>(ParamState { params: n.params.clone(), version: 0u64 })
+    let param_state = Shared.new_mutex<ParamState>(ParamState.new(n.params.clone()))
+    let param_events = ParamEvents.new()
     if n.params.len() > 0u64 {
         let added: bool = try {
-            add_builtin_param_service(mut n, param_state)?
+            add_builtin_param_service(mut n, param_state, param_events)?
             true
         } catch {
             err => {
                 let _ = err
+                ParamEvents.release(move param_events)
                 Shared.release_mutex(move param_state)
                 Node.release(move n)
                 fail std.sys.io(std.sys.IoKind.Invalid, "cannot advertise parameter service")
@@ -1120,6 +1128,8 @@ pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Thre
         action_activity: Vec.new<ActionActivity>(),
         client_activity: Vec.new<ServiceClientActivity>(),
         action_clients: n.action_clients.clone(),
+        action_goals: Vec.new<ActionGoalInfo>(),
+        action_client_activity: Vec.new<ActionClientActivity>(),
     }
     let metadata_bytes: Vec<u8> = try {
         encode_metadata(meta_probe)?
@@ -1127,6 +1137,7 @@ pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Thre
         e => {
             let _ = e
             Node.release(move n)
+            ParamEvents.release(move param_events)
             Shared.release_mutex(move param_state)
             fail std.sys.io(std.sys.IoKind.Invalid, "node metadata exceeds size limit")
         },
@@ -1177,6 +1188,7 @@ pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Thre
             std.sync.Shared.release_atomic(move service_stop)
             std.sync.Shared.release_atomic(move stop)
             Shared.release_mutex(move param_state)
+            ParamEvents.release(move param_events)
             Shared.release_mutex(move service_activity)
             Shared.release_mutex(move action_activity)
             fail err
@@ -1199,6 +1211,7 @@ pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Thre
             std.sync.Shared.release_atomic(move service_stop)
             std.sync.Shared.release_atomic(move stop)
             Shared.release_mutex(move param_state)
+            ParamEvents.release(move param_events)
             Shared.release_mutex(move service_activity)
             Shared.release_mutex(move action_activity)
             fail err
@@ -1233,6 +1246,7 @@ pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Thre
                 std.sync.Shared.release_atomic(move service_stop)
                 std.sync.Shared.release_atomic(move stop)
                 Shared.release_mutex(move param_state)
+                ParamEvents.release(move param_events)
                 Shared.release_mutex(move service_activity)
             Shared.release_mutex(move action_activity)
                 fail std.sys.io(std.sys.IoKind.Invalid, "writer outbox")
@@ -1266,6 +1280,7 @@ pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Thre
                         std.sync.Shared.release_atomic(move service_stop)
                         std.sync.Shared.release_atomic(move stop)
                         Shared.release_mutex(move param_state)
+                        ParamEvents.release(move param_events)
                         Shared.release_mutex(move service_activity)
             Shared.release_mutex(move action_activity)
                         fail err
@@ -1295,6 +1310,7 @@ pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Thre
             param_state,
             service_activity,
             action_activity,
+            param_events,
         }
     } else {
         let socks = try {
@@ -1315,6 +1331,7 @@ pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Thre
                 std.sync.Shared.release_atomic(move service_stop)
                 std.sync.Shared.release_atomic(move stop)
                 Shared.release_mutex(move param_state)
+                ParamEvents.release(move param_events)
                 Shared.release_mutex(move service_activity)
             Shared.release_mutex(move action_activity)
                 fail err
@@ -1358,6 +1375,7 @@ pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Thre
                 std.sync.Shared.release_atomic(move service_stop)
                 std.sync.Shared.release_atomic(move stop)
                 Shared.release_mutex(move param_state)
+                ParamEvents.release(move param_events)
                 Shared.release_mutex(move service_activity)
             Shared.release_mutex(move action_activity)
                 fail err
@@ -1376,6 +1394,7 @@ pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Thre
             param_state,
             service_activity,
             action_activity,
+            param_events,
         }
     }
 }
@@ -1394,6 +1413,7 @@ pub fn RunningNode.stop(move r: RunningNode) {
         param_state,
         service_activity,
         action_activity,
+        param_events,
     } = move r
     request_stop(service_stop)
     Vec.drain_with<std.sys.Thread<()>>(move service_workers, |move t: std.sys.Thread<()>| {
@@ -1418,8 +1438,9 @@ pub fn RunningNode.stop(move r: RunningNode) {
     std.sync.Shared.release_atomic(move service_stop)
     std.sync.Shared.release_atomic(move stop)
     Shared.release_mutex(move param_state)
+    ParamEvents.release(move param_events)
     Shared.release_mutex(move service_activity)
-            Shared.release_mutex(move action_activity)
+    Shared.release_mutex(move action_activity)
 }
 
 /// Latest server-side activity counters for one advertised service, if present.
@@ -1469,6 +1490,41 @@ pub fn RunningNode.action_stats(
     })
 }
 
+/// Active goals for one advertised action with caller, status and age.
+pub fn RunningNode.action_goals(
+    r: RunningNode,
+    action_id: u32,
+    schema_id: u64,
+) -> Vec<ActionGoalInfo> needs { std.sys.Clock } {
+    let now = monotonic_ns()
+    r.action_activity.with_mutex(|mut t: ActionActivityTable| -> Vec<ActionGoalInfo> {
+        ActionActivityTable.action_goals(t, action_id, schema_id, now)
+    })
+}
+
+/// Request cancellation of one active goal on the server side.
+pub fn RunningNode.cancel_action_goal(
+    r: RunningNode,
+    action_id: u32,
+    schema_id: u64,
+    goal_id: u64,
+) -> bool {
+    r.action_activity.with_mutex(|mut t: ActionActivityTable| -> bool {
+        ActionActivityTable.request_goal_cancel(mut t, action_id, schema_id, goal_id)
+    })
+}
+
+/// Latest client-side counters and latency for one action, if present.
+pub fn RunningNode.action_client_stats(
+    r: RunningNode,
+    action_id: u32,
+    schema_id: u64,
+) -> Option<ActionClientActivity> {
+    r.action_activity.with_mutex(|mut t: ActionActivityTable| -> Option<ActionClientActivity> {
+        ActionActivityTable.client_lookup(t, action_id, schema_id)
+    })
+}
+
 /// Current live parameter revision for this running node.
 pub fn RunningNode.param_version(r: RunningNode) -> u64 {
     param_state_version(r.param_state)
@@ -1477,7 +1533,7 @@ pub fn RunningNode.param_version(r: RunningNode) -> u64 {
 /// Block until the parameter revision changes from `since` or timeout expires.
 /// Returns the latest revision (equal to `since` on timeout).
 pub fn RunningNode.param_wait_change(r: RunningNode, since: u64, timeout_ms: u64) -> u64 needs { std.sys.Clock } {
-    param_state_wait_change(r.param_state, since, timeout_ms)
+    param_state_wait_change(r.param_state, ParamEvents.share(r.param_events), since, timeout_ms)
 }
 
 /// Current canonical value of a declared runtime parameter, if present.

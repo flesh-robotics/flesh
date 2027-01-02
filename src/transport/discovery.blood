@@ -9,7 +9,8 @@ pub const METADATA_VERSION_V2: u8 = 2
 pub const METADATA_VERSION_V3: u8 = 3
 pub const METADATA_VERSION_V4: u8 = 4
 pub const METADATA_VERSION_V5: u8 = 5
-pub const METADATA_VERSION: u8 = 6
+pub const METADATA_VERSION_V6: u8 = 6
+pub const METADATA_VERSION: u8 = 7
 pub const BEACON_KIND: u8 = 1
 pub const BYE_KIND: u8 = 2
 pub const BEACON_INTERVAL_NS: u64 = 1_000_000_000
@@ -88,6 +89,8 @@ pub struct NodeMeta {
     pub action_activity: Vec<ActionActivity>,
     pub client_activity: Vec<ServiceClientActivity>,
     pub action_clients: Vec<ActionClientMeta>,
+    pub action_goals: Vec<ActionGoalInfo>,
+    pub action_client_activity: Vec<ActionClientActivity>,
 }
 
 @derive(Copy, std.Eq, std.Show)
@@ -363,6 +366,41 @@ pub fn encode_metadata(m: view NodeMeta) -> Vec<u8> fails { MetadataError } {
         out.push_bytes(ct)
         acli += 1u64
     }
+    let action_goals = m.action_goals.view_of()
+    if action_goals.len() > MAX_ACTION_GOALS {
+        fail MetadataError.TooLarge
+    }
+    out.push_u16_le(action_goals.len().to_u16())
+    let ag: u64 = 0u64
+    while ag < action_goals.len() {
+        let g = action_goals[ag]
+        out.push_u32_le(g.action_id)
+        out.push_u64_le(g.schema_id)
+        out.push_u64_le(g.goal_id)
+        out.push_u64_le(g.client_id)
+        out.push_byte(g.status.wire_tag())
+        out.push_u64_le(g.age_ms)
+        ag += 1u64
+    }
+    let action_client_activity = m.action_client_activity.view_of()
+    if action_client_activity.len() > MAX_ACTION_ACTIVITY {
+        fail MetadataError.TooLarge
+    }
+    out.push_u16_le(action_client_activity.len().to_u16())
+    let aca: u64 = 0u64
+    while aca < action_client_activity.len() {
+        let a = action_client_activity[aca]
+        out.push_u32_le(a.action_id)
+        out.push_u64_le(a.schema_id)
+        out.push_u64_le(a.attempts)
+        out.push_u64_le(a.successes)
+        out.push_u64_le(a.failures)
+        out.push_u64_le(a.timeouts)
+        out.push_u64_le(a.inflight)
+        out.push_u64_le(a.last_latency_us)
+        out.push_u64_le(a.max_latency_us)
+        aca += 1u64
+    }
     if out.len() > MAX_METADATA_PACKET {
         fail MetadataError.TooLarge
     }
@@ -384,7 +422,8 @@ pub fn decode_metadata(bytes: [u8]) -> NodeMeta fails { MetadataError } {
     let version = bytes[4]
     if version != METADATA_VERSION_V1 && version != METADATA_VERSION_V2
         && version != METADATA_VERSION_V3 && version != METADATA_VERSION_V4
-        && version != METADATA_VERSION_V5 && version != METADATA_VERSION
+        && version != METADATA_VERSION_V5 && version != METADATA_VERSION_V6
+        && version != METADATA_VERSION
     {
         fail MetadataError.BadVersion
     }
@@ -432,7 +471,7 @@ pub fn decode_metadata(bytes: [u8]) -> NodeMeta fails { MetadataError } {
     let params = Vec.new<ParamMeta>()
     if version == METADATA_VERSION_V2 || version == METADATA_VERSION_V3
         || version == METADATA_VERSION_V4 || version == METADATA_VERSION_V5
-        || version == METADATA_VERSION
+        || version == METADATA_VERSION_V6 || version == METADATA_VERSION
     {
         if mut_pos + 2u64 > bytes.len() {
             fail MetadataError.TooShort
@@ -483,7 +522,8 @@ pub fn decode_metadata(bytes: [u8]) -> NodeMeta fails { MetadataError } {
     }
     let services = Vec.new<ServiceMeta>()
     if version == METADATA_VERSION_V3 || version == METADATA_VERSION_V4
-        || version == METADATA_VERSION_V5 || version == METADATA_VERSION
+        || version == METADATA_VERSION_V5 || version == METADATA_VERSION_V6
+        || version == METADATA_VERSION
     {
         if mut_pos + 2u64 > bytes.len() {
             fail MetadataError.TooShort
@@ -539,7 +579,7 @@ pub fn decode_metadata(bytes: [u8]) -> NodeMeta fails { MetadataError } {
     let clients = Vec.new<ServiceClientMeta>()
     let activity = Vec.new<ServiceActivity>()
     if version == METADATA_VERSION_V4 || version == METADATA_VERSION_V5
-        || version == METADATA_VERSION
+        || version == METADATA_VERSION_V6 || version == METADATA_VERSION
     {
         if mut_pos + 2u64 > bytes.len() {
             fail MetadataError.TooShort
@@ -592,7 +632,7 @@ pub fn decode_metadata(bytes: [u8]) -> NodeMeta fails { MetadataError } {
         if acount > MAX_SERVICE_ACTIVITY {
             fail MetadataError.TooLarge
         }
-        let has_latency = version == METADATA_VERSION_V5 || version == METADATA_VERSION
+        let has_latency = version == METADATA_VERSION_V5 || version == METADATA_VERSION_V6 || version == METADATA_VERSION
         let entry_bytes = if has_latency { 52u64 } else { 36u64 }
         let act: u64 = 0u64
         while act < acount {
@@ -630,7 +670,9 @@ pub fn decode_metadata(bytes: [u8]) -> NodeMeta fails { MetadataError } {
     let actions = Vec.new<ActionMeta>()
     let action_activity = Vec.new<ActionActivity>()
     let client_activity = Vec.new<ServiceClientActivity>()
-    if version == METADATA_VERSION_V5 || version == METADATA_VERSION {
+    if version == METADATA_VERSION_V5 || version == METADATA_VERSION_V6
+        || version == METADATA_VERSION
+    {
         if mut_pos + 2u64 > bytes.len() {
             fail MetadataError.TooShort
         }
@@ -740,7 +782,7 @@ pub fn decode_metadata(bytes: [u8]) -> NodeMeta fails { MetadataError } {
         }
     }
     let action_clients = Vec.new<ActionClientMeta>()
-    if version == METADATA_VERSION {
+    if version == METADATA_VERSION_V6 || version == METADATA_VERSION {
         if mut_pos + 2u64 > bytes.len() {
             fail MetadataError.TooShort
         }
@@ -785,6 +827,79 @@ pub fn decode_metadata(bytes: [u8]) -> NodeMeta fails { MetadataError } {
             acli += 1u64
         }
     }
+    let action_goals = Vec.new<ActionGoalInfo>()
+    let action_client_activity = Vec.new<ActionClientActivity>()
+    if version == METADATA_VERSION {
+        if mut_pos + 2u64 > bytes.len() {
+            fail MetadataError.TooShort
+        }
+        let gcount = std.bytes.load_u16_le(bytes, mut_pos).to_u64()
+        mut_pos += 2u64
+        if gcount > MAX_ACTION_GOALS {
+            fail MetadataError.TooLarge
+        }
+        let gi: u64 = 0u64
+        while gi < gcount {
+            if mut_pos + 37u64 > bytes.len() {
+                fail MetadataError.TooShort
+            }
+            let action_id = std.bytes.load_u32_le(bytes, mut_pos)
+            let schema_id = std.bytes.load_u64_le(bytes, mut_pos + 4u64)
+            let goal_id = std.bytes.load_u64_le(bytes, mut_pos + 12u64)
+            let client_id = std.bytes.load_u64_le(bytes, mut_pos + 20u64)
+            let status = match ActionGoalStatus.from_wire_tag(bytes[mut_pos + 28u64]) {
+                .Some(s) => s,
+                .None => fail MetadataError.Malformed,
+            }
+            let age_ms = std.bytes.load_u64_le(bytes, mut_pos + 29u64)
+            mut_pos += 37u64
+            action_goals.push(ActionGoalInfo {
+                action_id,
+                schema_id,
+                goal_id,
+                client_id,
+                status,
+                age_ms,
+            })
+            gi += 1u64
+        }
+        if mut_pos + 2u64 > bytes.len() {
+            fail MetadataError.TooShort
+        }
+        let cacount2 = std.bytes.load_u16_le(bytes, mut_pos).to_u64()
+        mut_pos += 2u64
+        if cacount2 > MAX_ACTION_ACTIVITY {
+            fail MetadataError.TooLarge
+        }
+        let cai: u64 = 0u64
+        while cai < cacount2 {
+            if mut_pos + 68u64 > bytes.len() {
+                fail MetadataError.TooShort
+            }
+            let action_id = std.bytes.load_u32_le(bytes, mut_pos)
+            let schema_id = std.bytes.load_u64_le(bytes, mut_pos + 4u64)
+            let attempts = std.bytes.load_u64_le(bytes, mut_pos + 12u64)
+            let successes = std.bytes.load_u64_le(bytes, mut_pos + 20u64)
+            let failures = std.bytes.load_u64_le(bytes, mut_pos + 28u64)
+            let timeouts = std.bytes.load_u64_le(bytes, mut_pos + 36u64)
+            let inflight = std.bytes.load_u64_le(bytes, mut_pos + 44u64)
+            let last_latency_us = std.bytes.load_u64_le(bytes, mut_pos + 52u64)
+            let max_latency_us = std.bytes.load_u64_le(bytes, mut_pos + 60u64)
+            mut_pos += 68u64
+            action_client_activity.push(ActionClientActivity {
+                action_id,
+                schema_id,
+                attempts,
+                successes,
+                failures,
+                timeouts,
+                inflight,
+                last_latency_us,
+                max_latency_us,
+            })
+            cai += 1u64
+        }
+    }
     if mut_pos != bytes.len() {
         fail MetadataError.TooLarge
     }
@@ -800,6 +915,8 @@ pub fn decode_metadata(bytes: [u8]) -> NodeMeta fails { MetadataError } {
         action_activity,
         client_activity,
         action_clients,
+        action_goals,
+        action_client_activity,
     }
 }
 
@@ -1274,6 +1391,64 @@ priv fn drain_discovery(
     let _ = std.os.into_raw(move f)
 }
 
+/// Drain queued parameter changes and send packed ParamEvent control frames to
+/// the current live peers. Returns the next event sequence number.
+pub fn publish_param_events(
+    fd_raw: i32,
+    robot_id: u64,
+    peers: Shared<std.sync.Mutex<PeerTable>>,
+    params: Shared<std.sync.Mutex<ParamState>>,
+    event_seq: u64,
+) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let seq = event_seq
+    let pending_events = params.with_mutex(|mut s: ParamState| -> Vec<ParamEvent> {
+        ParamState.take_events(mut s)
+    })
+    let pei: u64 = 0u64
+    while pei < pending_events.len() {
+        let ev_view = pending_events[pei]
+        let ev = ParamEvent {
+            name: ev_view.name.clone(),
+            value: ev_view.value.clone(),
+            version: ev_view.version,
+        }
+        let payload = encode_packed(move ev)
+        if payload.len() <= MAX_CONTROL_PAYLOAD {
+            seq += 1u64
+            let h = FrameHeader {
+                kind: FrameKind.Control,
+                lane: Lane.BestEffort,
+                sender_id: robot_id,
+                topic_id: topic_id_of(PARAM_EVENT_TOPIC),
+                schema_id: Message.schema_id<ParamEvent>(),
+                seq: seq,
+                send_ts_ns: std.time.wall_ns().to_u64(),
+                payload_len: payload.len().to_u32(),
+                checksum: 0u32,
+            }
+            let encoded: Option<Vec<u8>> = try {
+                .Some(encode_frame(h, payload.view_of())?)
+            } catch {
+                _ => .None
+            }
+            match encoded {
+                .Some(frame) => {
+                    let dests = resolve_live_dests(peers, robot_id, false)
+                    let dv = dests.view_of()
+                    let di: u64 = 0u64
+                    while di < dv.len() {
+                        let _ = raw_send_to(fd_raw, dv[di], frame.view_of())
+                        di += 1u64
+                    }
+                },
+                .None => {},
+            }
+        }
+        pei += 1u64
+    }
+    seq
+}
+
 pub fn discovery_loop(move args: DiscoveryArgs) needs { std.sys.Net, std.sys.Clock } {
     let DiscoveryArgs {
         robot_id,
@@ -1305,6 +1480,10 @@ pub fn discovery_loop(move args: DiscoveryArgs) needs { std.sys.Net, std.sys.Clo
     let running: bool = true
     let next_send = monotonic_ns()
     let last_version = params.with_mutex(|mut s: ParamState| -> u64 { s.version })
+    let last_action_revision = action_activity.with_mutex(|mut t: ActionActivityTable| -> u64 {
+        ActionActivityTable.revision(t)
+    })
+    let event_seq: u64 = 0u64
     while running {
         if discovery_stop_requested(stop) {
             running = false
@@ -1313,10 +1492,14 @@ pub fn discovery_loop(move args: DiscoveryArgs) needs { std.sys.Net, std.sys.Clo
             if shared_separate {
                 drain_discovery(shared_raw, robot_id, peers, gen, services, mut sources)
             }
+            event_seq = publish_param_events(own_raw, robot_id, peers, params, event_seq)
             let now = monotonic_ns()
             let version_now = params.with_mutex(|mut s: ParamState| -> u64 { s.version })
+            let action_revision_now = action_activity.with_mutex(|mut t: ActionActivityTable| -> u64 {
+                ActionActivityTable.revision(t)
+            })
             let periodic = now >= next_send
-            let changed = version_now != last_version
+            let changed = version_now != last_version || action_revision_now != last_action_revision
             if periodic || changed {
                 let snapshot = params.with_mutex(|mut s: ParamState| -> Vec<ParamMeta> { s.params.clone() })
                 let activity_snapshot = activity.with_mutex(|mut t: ServiceActivityTable| -> Vec<ServiceActivity> {
@@ -1328,6 +1511,24 @@ pub fn discovery_loop(move args: DiscoveryArgs) needs { std.sys.Net, std.sys.Clo
                 let action_activity_snapshot = action_activity.with_mutex(|mut t: ActionActivityTable| -> Vec<ActionActivity> {
                     ActionActivityTable.snapshot(t)
                 })
+                let action_goals_all = action_activity.with_mutex(|mut t: ActionActivityTable| -> Vec<ActionGoalInfo> {
+                    ActionActivityTable.snapshot_goals(t, now)
+                })
+                let action_goals_snapshot = Vec.new<ActionGoalInfo>()
+                let agi: u64 = 0u64
+                while agi < action_goals_all.len() && agi < MAX_ACTION_GOALS {
+                    action_goals_snapshot.push(action_goals_all[agi])
+                    agi += 1u64
+                }
+                let action_client_all = action_activity.with_mutex(|mut t: ActionActivityTable| -> Vec<ActionClientActivity> {
+                    ActionActivityTable.client_snapshot(t)
+                })
+                let action_client_snapshot = Vec.new<ActionClientActivity>()
+                let aci: u64 = 0u64
+                while aci < action_client_all.len() && aci < MAX_ACTION_ACTIVITY {
+                    action_client_snapshot.push(action_client_all[aci])
+                    aci += 1u64
+                }
                 let meta_opt: Option<Vec<u8>> = try {
                     .Some(encode_metadata(NodeMeta {
                         name: name.clone(),
@@ -1341,6 +1542,8 @@ pub fn discovery_loop(move args: DiscoveryArgs) needs { std.sys.Net, std.sys.Clo
                         action_activity: action_activity_snapshot,
                         client_activity: client_activity_snapshot,
                         action_clients: advertised_action_clients.clone(),
+                        action_goals: action_goals_snapshot,
+                        action_client_activity: action_client_snapshot,
                     })?)
                 } catch {
                     _ => .None,
@@ -1386,6 +1589,7 @@ pub fn discovery_loop(move args: DiscoveryArgs) needs { std.sys.Net, std.sys.Clo
                 }
                 next_send = std.u64.saturating_add(now, BEACON_INTERVAL_NS)
                 last_version = version_now
+                last_action_revision = action_revision_now
             }
             std.time.sleep(std.time.nanos(1_000_000))
         }
