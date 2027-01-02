@@ -171,10 +171,85 @@ pub struct ParamState {
     pub params: Vec<ParamMeta>,
     pub version: u64,
     pub events: Vec<ParamEvent>,
+    pub lifecycle: NodeLifecycle,
+    pub lifecycle_rev: u64,
 }
 
 pub fn ParamState.new(move params: Vec<ParamMeta>) -> ParamState {
-    ParamState { params, version: 0u64, events: Vec.new<ParamEvent>() }
+    ParamState {
+        params,
+        version: 0u64,
+        events: Vec.new<ParamEvent>(),
+        lifecycle: NodeLifecycle.Ready,
+        lifecycle_rev: 0u64,
+    }
+}
+
+pub fn param_state_set_lifecycle(state: Shared<std.sync.Mutex<ParamState>>, next: NodeLifecycle) {
+    let _ = state.with_mutex(|mut s: ParamState| -> bool {
+        if s.lifecycle != next {
+            s.lifecycle = next
+            s.lifecycle_rev += 1u64
+        }
+        true
+    })
+}
+
+pub fn param_state_lifecycle(state: Shared<std.sync.Mutex<ParamState>>) -> NodeLifecycle {
+    state.with_mutex(|mut s: ParamState| -> NodeLifecycle { s.lifecycle })
+}
+
+/// Apply one raw parameter value through the declared type, bump the revision,
+/// queue a live event and wake waiters. Returns (ok, canonical_value, error).
+pub fn param_state_set(
+    state: Shared<std.sync.Mutex<ParamState>>,
+    move events: ParamEvents,
+    name: str,
+    raw: str,
+) -> (bool, str, str) {
+    let outcome = state.with_mutex(|mut s: ParamState| -> (bool, str, str) {
+        let found: bool = false
+        let ok: bool = false
+        let out_value = "".clone()
+        let out_error = "unknown parameter".clone()
+        let i: u64 = 0u64
+        while i < s.params.len() && !found {
+            if s.params[i].name == name {
+                found = true
+                let kind = s.params[i].kind
+                match param_coerce_raw(kind, raw) {
+                    .Some(v) => {
+                        s.params[i].value = v.clone()
+                        s.version += 1u64
+                        if s.events.len() >= 64u64 {
+                            let _ = try { Vec.remove<ParamEvent>(mut s.events, 0u64)?; true } catch { _ => false }
+                        }
+                        s.events.push(ParamEvent {
+                            name: name.clone(),
+                            value: v.clone(),
+                            version: s.version,
+                        })
+                        ok = true
+                        out_value = v
+                        out_error = "".clone()
+                    },
+                    .None => {
+                        ok = false
+                        out_value = "".clone()
+                        out_error = "invalid value".clone()
+                    },
+                }
+            }
+            i += 1u64
+        }
+        (ok, out_value, out_error)
+    })
+    if outcome.0 {
+        param_events_notify(move events)
+    } else {
+        ParamEvents.release(move events)
+    }
+    outcome
 }
 
 pub fn ParamState.take_events(mut s: ParamState) -> Vec<ParamEvent> {

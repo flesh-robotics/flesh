@@ -36,7 +36,8 @@ Discovery keeps its original 18-byte beacon datagram (`FLBE`, version 1)
 with kind, robot id, control port and bulk port. Each node also sends a
 separate metadata datagram (`FLMD`, version 7) on the same discovery port and
 interval, multicast and unicast to learned beacon sources. It carries the
-node name, robot id, a list of declared topics (flags for published and/or
+node name, robot id, a lifecycle state in reserved byte 5 (0 legacy/ready,
+1 starting, 2 ready, 3 degraded, 4 stopping), a list of declared topics (flags for published and/or
 subscribed, lane tag, topic id, schema id and topic name), declared node
 parameters (name, type tag and canonical value), advertised services
 (service id, combined schema id, service name and type name), advertised
@@ -70,14 +71,15 @@ version 5 packets (empty action clients), and version 6 packets (empty active
 goals/action-client activity). Version 2-6 decoders reject version 7 metadata
 as a bad version while the legacy beacon layout remains unchanged, so they
 still see peers; there is no dual emission.
-Malformed or unknown metadata is ignored. `BYE` beacons and expiry still
+Malformed or unknown metadata (including lifecycle tags above 4) is ignored. `BYE` beacons and expiry still
 remove a stopped node immediately, including its service directory entries.
 The `flesh` CLI consumes this live metadata for `node list/info`, `topic
 list/info`, `param get/set/watch/list/dump`, `node list/info`, `service
 list/type/info/call`, `action list/info/call/cancel` and active completion
 candidates, including bulk/tensor topics, services, service clients and
 counters, actions, action clients, active goals and action activity,
-parameters and nodes with custom `FLESH_ROBOT_ID` values.
+parameters and nodes with custom `FLESH_ROBOT_ID` values, plus node lifecycle state in
+`node list`/`node info`.
 
 ## Services transport
 

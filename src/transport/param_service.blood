@@ -26,49 +26,7 @@ priv fn param_apply(
     name: str,
     raw: str,
 ) -> (bool, str, str) {
-    let outcome = state.with_mutex(|mut s: ParamState| -> (bool, str, str) {
-        let found: bool = false
-        let ok: bool = false
-        let out_value = "".clone()
-        let out_error = "unknown parameter".clone()
-        let i: u64 = 0u64
-        while i < s.params.len() && !found {
-            if s.params[i].name == name {
-                found = true
-                let kind = s.params[i].kind
-                match param_coerce_raw(kind, raw) {
-                    .Some(v) => {
-                        s.params[i].value = v.clone()
-                        s.version += 1u64
-                        if s.events.len() >= 64u64 {
-                            let _ = try { Vec.remove<ParamEvent>(mut s.events, 0u64)?; true } catch { _ => false }
-                        }
-                        s.events.push(ParamEvent {
-                            name: name.clone(),
-                            value: v.clone(),
-                            version: s.version,
-                        })
-                        ok = true
-                        out_value = v
-                        out_error = "".clone()
-                    },
-                    .None => {
-                        ok = false
-                        out_value = "".clone()
-                        out_error = "invalid value".clone()
-                    },
-                }
-            }
-            i += 1u64
-        }
-        (ok, out_value, out_error)
-    })
-    if outcome.0 {
-        param_events_notify(move events)
-    } else {
-        ParamEvents.release(move events)
-    }
-    outcome
+    param_state_set(state, move events, name, raw)
 }
 
 pub fn param_worker_loop(move args: ParamWorkerArgs) needs { std.sys.Net, std.sys.Clock } {

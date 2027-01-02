@@ -68,7 +68,10 @@ are split into 0x7f-tagged fragments (`message_id`, `offset`, `total_len`,
 chunk) and reassembled with bounded state at the receiver (16 in-flight / 4
 MiB / 2 s expiry); fragmented replies are retried until acknowledged by a
 0x7e ACK frame. Static peers from `NodeConfig.peers`/`FLESH_PEERS` provide
-direct service/action call endpoints when discovery is disabled. Tensor
+direct service/action call endpoints when discovery is disabled; metadata
+byte 5 carries the node lifecycle state, and running nodes can mutate declared
+parameters in-process through the same state/event path as the parameter
+service. Tensor
 frames (`Bulk`) travel over TCP or, for same-host peers, through `/dev/shm`
 slots, and are bounded to 16 MiB per frame.
 

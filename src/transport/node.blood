@@ -68,6 +68,7 @@ pub struct Node {
     priv tensor_routes: Vec<TensorRoute>,
     priv tensor_sends: Vec<BulkOutbox>,
     priv params: Vec<ParamMeta>,
+    priv lifecycle: NodeLifecycle,
     priv param_section_bytes: u64,
     priv param_env: Option<str>,
     priv services: Vec<ServiceMeta>,
@@ -251,6 +252,7 @@ pub fn Node.new(config: NodeConfig) -> Node needs { std.sys.Net } fails { std.sy
         tensor_routes: Vec.new<TensorRoute>(),
         tensor_sends: Vec.new<BulkOutbox>(),
         params: Vec.new<ParamMeta>(),
+        lifecycle: NodeLifecycle.Ready,
         param_section_bytes: 2u64,
         param_env: .None,
         services: Vec.new<ServiceMeta>(),
@@ -271,6 +273,11 @@ pub fn Node.new(config: NodeConfig) -> Node needs { std.sys.Net } fails { std.sy
         service_stop,
         control_raw,
     }
+}
+
+/// Set the initial lifecycle state advertised when the node starts.
+pub fn Node.set_lifecycle(mut n: Node, state: NodeLifecycle) {
+    n.lifecycle = state
 }
 
 priv fn env_u64(name: str, def: u64) -> u64 needs { std.sys.Env } {
@@ -1114,7 +1121,11 @@ priv fn add_builtin_param_service(
 }
 
 pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Threads, std.sys.Clock, std.sys.Poll, std.sys.Fs, FleshShm } fails { std.sys.IoError } {
+    let initial_lifecycle = n.lifecycle
     let param_state = Shared.new_mutex<ParamState>(ParamState.new(n.params.clone()))
+    if initial_lifecycle != NodeLifecycle.Ready {
+        param_state_set_lifecycle(param_state, initial_lifecycle)
+    }
     let param_events = ParamEvents.new()
     if n.params.len() > 0u64 {
         let added: bool = try {
@@ -1134,6 +1145,7 @@ pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Thre
     let meta_probe = NodeMeta {
         name: n.name.clone(),
         robot_id: n.config.robot_id,
+        lifecycle: initial_lifecycle,
         topics: n.entries.clone(),
         params: n.params.clone(),
         services: n.services.clone(),
@@ -1415,6 +1427,7 @@ pub fn Node.start(move n: Node) -> RunningNode needs { std.sys.Net, std.sys.Thre
 }
 
 pub fn RunningNode.stop(move r: RunningNode) {
+    param_state_set_lifecycle(r.param_state, NodeLifecycle.Stopping)
     let RunningNode {
         handle,
         bulk_handle,
@@ -1612,6 +1625,46 @@ pub fn RunningNode.param_str(r: RunningNode, name: str) -> Option<str> {
         .Some((ParamType.Str, v)) => .Some(v),
         _ => .None,
     }
+}
+
+/// Current lifecycle state of this running node (also advertised in metadata).
+pub fn RunningNode.lifecycle(r: RunningNode) -> NodeLifecycle {
+    param_state_lifecycle(r.param_state)
+}
+
+/// Update and immediately re-announce this node's lifecycle state.
+pub fn RunningNode.set_lifecycle(r: RunningNode, state: NodeLifecycle) {
+    param_state_set_lifecycle(r.param_state, state)
+}
+
+/// Update a declared runtime parameter from a raw string using the same
+/// canonicalisation/event path as the built-in parameter service.
+pub fn RunningNode.set_param(r: RunningNode, name: str, raw: str) -> bool {
+    param_state_set(r.param_state, ParamEvents.share(r.param_events), name, raw).0
+}
+
+pub fn RunningNode.set_param_bool(r: RunningNode, name: str, value: bool) -> bool {
+    let raw = if value { "true" } else { "false" }
+    RunningNode.set_param(r, name, raw)
+}
+
+pub fn RunningNode.set_param_u64(r: RunningNode, name: str, value: u64) -> bool {
+    RunningNode.set_param(r, name, "${value}")
+}
+
+pub fn RunningNode.set_param_i64(r: RunningNode, name: str, value: i64) -> bool {
+    RunningNode.set_param(r, name, "${value}")
+}
+
+pub fn RunningNode.set_param_f64(r: RunningNode, name: str, value: f64) -> bool {
+    if !std.f64.is_finite(value) {
+        return false
+    }
+    RunningNode.set_param(r, name, "${value}")
+}
+
+pub fn RunningNode.set_param_str(r: RunningNode, name: str, value: str) -> bool {
+    RunningNode.set_param(r, name, value)
 }
 
 priv fn frame_error(e: FrameError) -> PublishError {

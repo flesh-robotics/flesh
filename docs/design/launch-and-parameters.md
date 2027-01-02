@@ -163,7 +163,15 @@ let name = node.param_str("name", "talker")?
 ```
 
 Supported typed getters: `param_bool`, `param_u64`, `param_i64`, `param_f64`,
-`param_str`, with matching defaults and `fails { ParamError }`. Parameter names
+`param_str`, with matching defaults and `fails { ParamError }`. Running nodes
+can also mutate declared parameters in-process with `RunningNode.set_param`
+(raw string) and `set_param_bool/u64/i64/f64/str`, sharing the canonicalisation,
+revision bump, `param_wait_change` wakeup and metadata/event announcement path
+of `flesh/set_parameter`; unknown names or invalid values return `false`
+without changing state. `Node.set_lifecycle` chooses the initial advertised
+lifecycle state, and `RunningNode.lifecycle`/`set_lifecycle` read or update
+`NodeLifecycle` (`Starting`, `Ready`, `Degraded`, `Stopping`) in metadata byte
+5 (legacy zero decodes as `Ready`). Parameter names
 must be non-empty and at most 64 UTF-8 bytes; canonical values are at most 256
 bytes. Declaring the same name twice is an error. Getters record the
 declaration (name, type, final value) in the node so it can be announced in

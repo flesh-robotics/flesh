@@ -28,7 +28,7 @@ test "metadata v4 carries services clients and activity and enforces service lim
     let meta = NodeMeta {
         name: "server",
         robot_id: 42u64,
-        topics: Vec.new<TopicMeta>(),
+         lifecycle: NodeLifecycle.Ready,topics: Vec.new<TopicMeta>(),
         params: Vec.new<ParamMeta>(),
         services,
         clients,
@@ -63,7 +63,7 @@ test "metadata v4 carries services clients and activity and enforces service lim
     let v6_empty = encode_metadata(NodeMeta {
         name: "server",
         robot_id: 42u64,
-        topics: Vec.new<TopicMeta>(),
+         lifecycle: NodeLifecycle.Ready,topics: Vec.new<TopicMeta>(),
         params: Vec.new<ParamMeta>(),
         services: Vec.new<ServiceMeta>(),
         clients: Vec.new<ServiceClientMeta>(),
@@ -100,7 +100,7 @@ test "metadata v4 carries services clients and activity and enforces service lim
         let _ = encode_metadata(NodeMeta {
             name: "n",
             robot_id: 1u64,
-            topics: Vec.new<TopicMeta>(),
+             lifecycle: NodeLifecycle.Ready,topics: Vec.new<TopicMeta>(),
             params: Vec.new<ParamMeta>(),
             services: too_many,
             clients: Vec.new<ServiceClientMeta>(),
@@ -126,7 +126,7 @@ test "metadata v4 carries services clients and activity and enforces service lim
         let _ = encode_metadata(NodeMeta {
             name: "n",
             robot_id: 1u64,
-            topics: Vec.new<TopicMeta>(),
+             lifecycle: NodeLifecycle.Ready,topics: Vec.new<TopicMeta>(),
             params: Vec.new<ParamMeta>(),
             services: long_type,
             clients: Vec.new<ServiceClientMeta>(),
@@ -903,7 +903,7 @@ test "discovery metadata v3 updates live service directory and bye removes it" {
         let beacon = encode_beacon(Beacon { kind: BEACON_KIND, robot_id: 9101u64, control_port: 17828u16, bulk_port: 17829u16 })
         let metas = Vec.new<ServiceMeta>()
         metas.push(ServiceMeta { name: "remote_add", service_id: topic_id_of("remote_add"), schema_id: 0x2222u64, type_name: "test.Add" })
-        let meta = NodeMeta { name: "remote", robot_id: 9101u64, topics: Vec.new<TopicMeta>(), params: Vec.new<ParamMeta>(), services: metas, clients: Vec.new<ServiceClientMeta>(), activity: Vec.new<ServiceActivity>(), actions: Vec.new<ActionMeta>(), action_activity: Vec.new<ActionActivity>(), client_activity: Vec.new<ServiceClientActivity>(), action_clients: Vec.new<ActionClientMeta>(), action_goals: Vec.new<ActionGoalInfo>(), action_client_activity: Vec.new<ActionClientActivity>() }
+        let meta = NodeMeta { name: "remote", robot_id: 9101u64,  lifecycle: NodeLifecycle.Ready,topics: Vec.new<TopicMeta>(), params: Vec.new<ParamMeta>(), services: metas, clients: Vec.new<ServiceClientMeta>(), activity: Vec.new<ServiceActivity>(), actions: Vec.new<ActionMeta>(), action_activity: Vec.new<ActionActivity>(), client_activity: Vec.new<ServiceClientActivity>(), action_clients: Vec.new<ActionClientMeta>(), action_goals: Vec.new<ActionGoalInfo>(), action_client_activity: Vec.new<ActionClientActivity>() }
         let mbytes = encode_metadata(meta)?
         let _ = std.sys.Net.send_to(tx, dest, beacon.view_of())?
         let _ = std.sys.Net.send_to(tx, dest, mbytes.view_of())?

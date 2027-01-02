@@ -1,0 +1,39 @@
+/// Node lifecycle states carried in discovery metadata (byte 5 reserved flags).
+namespace flesh
+
+@derive(Copy, std.Eq, std.Show)
+pub enum NodeLifecycle {
+    Starting,
+    Ready,
+    Degraded,
+    Stopping,
+}
+
+pub fn NodeLifecycle.wire_tag(l: NodeLifecycle) -> u8 {
+    match l {
+        NodeLifecycle.Starting => 1u8,
+        NodeLifecycle.Ready => 2u8,
+        NodeLifecycle.Degraded => 3u8,
+        NodeLifecycle.Stopping => 4u8,
+    }
+}
+
+/// Wire tags 1..4 map directly; legacy metadata byte 0 decodes as Ready.
+pub fn NodeLifecycle.from_wire_tag(tag: u8) -> Option<NodeLifecycle> {
+    match tag {
+        1 => .Some(NodeLifecycle.Starting),
+        2 => .Some(NodeLifecycle.Ready),
+        3 => .Some(NodeLifecycle.Degraded),
+        4 => .Some(NodeLifecycle.Stopping),
+        _ => .None,
+    }
+}
+
+pub fn NodeLifecycle.label(l: NodeLifecycle) -> str {
+    match l {
+        NodeLifecycle.Starting => "starting".clone(),
+        NodeLifecycle.Ready => "ready".clone(),
+        NodeLifecycle.Degraded => "degraded".clone(),
+        NodeLifecycle.Stopping => "stopping".clone(),
+    }
+}

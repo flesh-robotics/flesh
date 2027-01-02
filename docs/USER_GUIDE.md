@@ -259,7 +259,11 @@ canonical value. Namespaced nodes match with or without a leading `/`.
 Node code can read the current live values through the started node handle:
 `run.param_bool(name)`, `run.param_u64(name)`, `run.param_i64(name)`,
 `run.param_f64(name)`, `run.param_str(name)` return `Option<T>` (and
-`run.param_value(name)` returns the canonical `Option<str>`). The
+`run.param_value(name)` returns the canonical `Option<str>`). Node code can
+also update declared parameters directly with `run.set_param(name, raw)` or
+typed helpers `set_param_bool/u64/i64/f64/str` (returning `false` for unknown
+names or invalid values); this bumps the revision, wakes `param_wait_change`
+waiters and re-announces metadata/events exactly like `flesh param set`. The
 `talker_listener` talker example re-reads `rate_hz` each loop, so live
 `flesh param set talker rate_hz 10` changes its publish interval without a
 restart.
@@ -492,7 +496,12 @@ consumed with `wait()` or `release()`.)
   service clients, server/service-client counters and latency, actions with
   goal/feedback/cancel activity, active action clients, active goals and
   action client counters/latency so remote calls can select matching servers
-  and inspection can show client/activity visibility. With discovery disabled,
+  and inspection can show client/activity visibility. Metadata byte 5 carries
+  `NodeLifecycle` (`starting=1`, `ready=2`, `degraded=3`, `stopping=4`; legacy
+  zero means ready); `node.set_lifecycle` sets the initial state and
+  `run.set_lifecycle` updates it live, causing immediate metadata
+  re-announcement (`run.stop` marks stopping before workers join). With
+  discovery disabled,
   configured static peers remain available as direct service/action call
   endpoints (lowest robot id first, discovered servers preferred). Service
   and action payloads larger than 60,000 bytes are fragmented up to 1 MiB and
@@ -658,7 +667,8 @@ flesh launch talker_listener talker_listener --arg rate_hz=10
   remappings?, enabled? }`, plus node `namespace`, `remappings`, `respawn`,
   `respawn_delay_ms`, `respawn_max`, `respawn_max_delay_ms`, `respawn_on`,
   `enabled`, `on_exit`, `shutdown_timeout_ms`, `log_level`, `log_file`,
-  `log_console`, `hooks` and `readiness`. Included files resolve as
+  `log_console`, `log_rotate_bytes`, `log_rotate_keep`, `depends_on`, `hooks`
+  and `readiness`. Included files resolve as
   `<package>/launch/<file>.yaml`; include cycles, duplicate fully-qualified
   labels, unknown fields and bad remaps/respawn/condition values fail before
   spawning. Namespaces compose into `/a/b` paths; include and node remappings
@@ -680,11 +690,23 @@ flesh launch talker_listener talker_listener --arg rate_hz=10
   `readiness` accepts `log` (substring in child output), `delay_ms` and
   `timeout_ms`; `on_ready` runs when both conditions are met, and a readiness
   timeout stops the launch with exit 1.
+- Dependencies and lifecycle state: `depends_on` accepts a node label
+  (namespace-qualified) or unique short name, or a sequence of them. Unknown,
+  ambiguous, self and cyclic references fail before building/spawning. Nodes
+  wait in `pending` state and start only after all dependencies become ready
+  (readiness log/delay/hooks, or process start when readiness is not
+  configured); a dependency exiting before ready fails the launch. Launch
+  reports `[label] lifecycle: pending|starting|ready|restarting|stopping|
+  exited|failed` transitions alongside child logs and the existing `ready`
+  line.
 - Logging: `log_level` is `debug|info|warn|error` (default `info`), filtering
   lines marked with leading `debug:`, `warn:`/`warning:` or
   `error:`/`fatal:` markers; `log_file` appends filtered lines to a file
   relative to the launch-owner package root and `log_console: false` keeps
-  only the file.
+  only the file. `log_rotate_bytes` (0 = unlimited) rotates the file to
+  numbered `.1`, `.2`, ... copies before a line would exceed the limit, and
+  `log_rotate_keep` (default 1; 0 discards old content) bounds how many old
+  files remain; rotation requires `log_file`.
 - Each child gets `FLESH_NAMESPACE` and `FLESH_REMAPPINGS` when configured
   (overriding node `env` for those keys). In `respawn: true` mode a worker
   restarts an exited child after the delay while the launch is running; a

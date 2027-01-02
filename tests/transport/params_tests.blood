@@ -307,3 +307,76 @@ test "parameter event publishing encodes and sends to live peers" {
         Shared.release_mutex(move state)
     }
 }
+
+test "running node set_param updates live value version and events" {
+    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.SystemFs, FleshShm } {
+        let no_peers: Vec<PeerConfig> = []
+        let cfg = NodeConfig {
+            robot_id: 1005u64,
+            control_port: 17631u16,
+            bulk_port: 17632u16,
+            discovery_port: 0u16,
+            peers: no_peers,
+        }
+        let n = Node.new(cfg)?
+        let declared: bool = try {
+            let _ = n.param_u64("rate_hz", 10u64)?
+            let _ = n.param_bool("enabled", true)?
+            let _ = n.param_str("label", "arm")?
+            true
+        } catch {
+            err => {
+                let _ = err
+                n.release()
+                assert false
+                return
+            },
+        }
+        assert declared
+        let run = try { n.start()? } catch {
+            err => { let _ = err; assert false; return },
+        }
+        errdefer run.stop()
+        let v0 = run.param_version()
+        assert run.set_param_u64("rate_hz", 25u64)
+        assert run.param_u64("rate_hz") == .Some(25u64)
+        assert run.param_version() == v0 + 1u64
+        // Wrong declared type fails and leaves the value unchanged.
+        assert !run.set_param_bool("rate_hz", false)
+        assert run.param_u64("rate_hz") == .Some(25u64)
+        assert !run.set_param("unknown", "1")
+        assert run.set_param_bool("enabled", false)
+        assert run.param_bool("enabled") == .Some(false)
+        assert run.set_param_str("label", "arm2")
+        assert run.param_str("label") == .Some("arm2")
+        assert run.param_version() == v0 + 3u64
+        let woke = run.param_wait_change(v0, 10u64)
+        assert woke == run.param_version()
+        run.stop()
+    }
+}
+
+test "running node lifecycle state is readable and mutable" {
+    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.SystemFs, FleshShm } {
+        let no_peers: Vec<PeerConfig> = []
+        let cfg = NodeConfig {
+            robot_id: 1006u64,
+            control_port: 17633u16,
+            bulk_port: 17634u16,
+            discovery_port: 0u16,
+            peers: no_peers,
+        }
+        let n = Node.new(cfg)?
+        Node.set_lifecycle(mut n, NodeLifecycle.Starting)
+        let run = try { n.start()? } catch {
+            err => { let _ = err; assert false; return },
+        }
+        errdefer run.stop()
+        assert run.lifecycle() == NodeLifecycle.Starting
+        run.set_lifecycle(NodeLifecycle.Degraded)
+        assert run.lifecycle() == NodeLifecycle.Degraded
+        run.set_lifecycle(NodeLifecycle.Ready)
+        assert run.lifecycle() == NodeLifecycle.Ready
+        run.stop()
+    }
+}

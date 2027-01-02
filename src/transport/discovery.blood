@@ -80,6 +80,7 @@ pub struct TopicMeta {
 pub struct NodeMeta {
     pub name: str,
     pub robot_id: u64,
+    pub lifecycle: NodeLifecycle,
     pub topics: Vec<TopicMeta>,
     pub params: Vec<ParamMeta>,
     pub services: Vec<ServiceMeta>,
@@ -119,7 +120,7 @@ pub fn encode_metadata(m: view NodeMeta) -> Vec<u8> fails { MetadataError } {
     let out = Vec.with_capacity_u8(64u64)
     out.push_bytes(METADATA_MAGIC)
     out.push_byte(METADATA_VERSION)
-    out.push_byte(0u8)
+    out.push_byte(NodeLifecycle.wire_tag(m.lifecycle))
     out.push_u64_le(m.robot_id)
     let nb = std.bytes.of_str(m.name)
     let nm = nb.view_of()
@@ -420,6 +421,15 @@ pub fn decode_metadata(bytes: [u8]) -> NodeMeta fails { MetadataError } {
         fail MetadataError.BadMagic
     }
     let version = bytes[4]
+    let lifecycle_tag = bytes[5]
+    let lifecycle: NodeLifecycle = if lifecycle_tag == 0u8 {
+        NodeLifecycle.Ready
+    } else {
+        match NodeLifecycle.from_wire_tag(lifecycle_tag) {
+            .Some(l) => l,
+            .None => fail MetadataError.Malformed,
+        }
+    }
     if version != METADATA_VERSION_V1 && version != METADATA_VERSION_V2
         && version != METADATA_VERSION_V3 && version != METADATA_VERSION_V4
         && version != METADATA_VERSION_V5 && version != METADATA_VERSION_V6
@@ -906,6 +916,7 @@ pub fn decode_metadata(bytes: [u8]) -> NodeMeta fails { MetadataError } {
     NodeMeta {
         name,
         robot_id,
+        lifecycle,
         topics,
         params,
         services,
@@ -1480,6 +1491,7 @@ pub fn discovery_loop(move args: DiscoveryArgs) needs { std.sys.Net, std.sys.Clo
     let running: bool = true
     let next_send = monotonic_ns()
     let last_version = params.with_mutex(|mut s: ParamState| -> u64 { s.version })
+    let last_lifecycle_rev = params.with_mutex(|mut s: ParamState| -> u64 { s.lifecycle_rev })
     let last_action_revision = action_activity.with_mutex(|mut t: ActionActivityTable| -> u64 {
         ActionActivityTable.revision(t)
     })
@@ -1495,11 +1507,14 @@ pub fn discovery_loop(move args: DiscoveryArgs) needs { std.sys.Net, std.sys.Clo
             event_seq = publish_param_events(own_raw, robot_id, peers, params, event_seq)
             let now = monotonic_ns()
             let version_now = params.with_mutex(|mut s: ParamState| -> u64 { s.version })
+            let lifecycle_now = params.with_mutex(|mut s: ParamState| -> NodeLifecycle { s.lifecycle })
+            let lifecycle_rev_now = params.with_mutex(|mut s: ParamState| -> u64 { s.lifecycle_rev })
             let action_revision_now = action_activity.with_mutex(|mut t: ActionActivityTable| -> u64 {
                 ActionActivityTable.revision(t)
             })
             let periodic = now >= next_send
-            let changed = version_now != last_version || action_revision_now != last_action_revision
+            let changed = version_now != last_version || lifecycle_rev_now != last_lifecycle_rev
+                || action_revision_now != last_action_revision
             if periodic || changed {
                 let snapshot = params.with_mutex(|mut s: ParamState| -> Vec<ParamMeta> { s.params.clone() })
                 let activity_snapshot = activity.with_mutex(|mut t: ServiceActivityTable| -> Vec<ServiceActivity> {
@@ -1533,6 +1548,7 @@ pub fn discovery_loop(move args: DiscoveryArgs) needs { std.sys.Net, std.sys.Clo
                     .Some(encode_metadata(NodeMeta {
                         name: name.clone(),
                         robot_id,
+                        lifecycle: lifecycle_now,
                         topics: topics.clone(),
                         params: snapshot,
                         services: advertised_services.clone(),
@@ -1589,6 +1605,7 @@ pub fn discovery_loop(move args: DiscoveryArgs) needs { std.sys.Net, std.sys.Clo
                 }
                 next_send = std.u64.saturating_add(now, BEACON_INTERVAL_NS)
                 last_version = version_now
+                last_lifecycle_rev = lifecycle_rev_now
                 last_action_revision = action_revision_now
             }
             std.time.sleep(std.time.nanos(1_000_000))

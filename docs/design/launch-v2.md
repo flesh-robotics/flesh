@@ -1,6 +1,6 @@
 # Launch v2 — design
 
-Status: implemented (advanced behavior: hooks, readiness, expressions, logging, respawn policies, shutdown windows)
+Status: implemented (advanced behavior: hooks, readiness, depends_on gating, expressions, rotating logs, respawn policies, shutdown windows)
 Date: 2027-01-01
 Repositories: `flesh`, `flesh-tools`, `flesh-examples`
 
@@ -92,8 +92,23 @@ other failures.
   `[warn]`, `error:`/`fatal:`/`[error]` markers (unmarked lines are info).
   `log_file` appends filtered lines to a file (relative to the launch-owner
   package root) with the `[label] ` prefix; `log_console: false` suppresses
-  console lines while keeping the file. Hook results and readiness messages
-  remain visible.
+  console lines while keeping the file. Optional `log_rotate_bytes` (0 =
+  unlimited) rotates the file before a line would exceed the limit, shifting
+  `log_file` -> `.1` -> ... and keeping `log_rotate_keep` old files (default
+  1; 0 discards old content). `log_rotate_bytes` requires `log_file`. Hook
+  results and readiness messages remain visible.
+- **Dependencies and lifecycle state**: node `depends_on` accepts a scalar or
+  sequence of dependency names (namespace-qualified labels or unique short
+  names). Unknown, ambiguous, self and cyclic dependencies are rejected before
+  building or spawning. Nodes with dependencies start in `pending` state and
+  are spawned only after every dependency reaches `ready` (readiness hooks/log/
+  delay when configured, otherwise process start); independent nodes start
+  immediately. A dependency that exits before ever becoming ready fails the
+  launch instead of leaving dependents waiting. Launch logs lifecycle
+  transitions as `[label] lifecycle: pending|starting|ready|restarting|
+  stopping|exited|failed`; the existing `[label] ready` readiness line remains.
+  Once started, dependencies do not restrict stop signalling or respawn
+  generation timing.
 - **Per-exit respawn**: `respawn_on` accepts `any`/`always` (default),
   `success` (code 0), `failure`/`nonzero`, or a sequence of exit codes
   `0..255`; a node only respawns when both `respawn: true` and the policy

@@ -4,6 +4,7 @@ priv fn empty_meta(robot_id: u64) -> NodeMeta {
     NodeMeta {
         name: "fuzz".clone(),
         robot_id,
+        lifecycle: NodeLifecycle.Ready,
         topics: Vec.new<TopicMeta>(),
         params: Vec.new<ParamMeta>(),
         services: Vec.new<ServiceMeta>(),

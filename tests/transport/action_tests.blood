@@ -299,7 +299,7 @@ test "metadata v5 carries actions action activity and client counters" {
     let bytes = encode_metadata(NodeMeta {
         name: "meta5",
         robot_id: 5u64,
-        topics: Vec.new<TopicMeta>(),
+         lifecycle: NodeLifecycle.Ready,topics: Vec.new<TopicMeta>(),
         params: Vec.new<ParamMeta>(),
         services: Vec.new<ServiceMeta>(),
         clients: Vec.new<ServiceClientMeta>(),
