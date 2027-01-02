@@ -487,14 +487,14 @@ flesh run talker_listener talker
 flesh run --param rate_hz=10 talker_listener talker
 ```
 
-`flesh run [blood build flags...] [--param name=value...] <package> <node>
-[-- args...]` resolves the package/node to its entry (for example
-`talker_listener talker` → `talker_listener.talker.main`) and passes arguments
-after the node to the program. `--param` is repeatable; values are parsed as
-JSON booleans/numbers/quoted strings when valid, otherwise as strings, and
-merge per key over inherited `FLESH_PARAMS`. Without `--param`, inherited
-`FLESH_PARAMS` is passed through unchanged. The old `flesh run <entry-symbol>`
-form remains accepted as a fallback.
+`flesh run [build flags...] [--param name=value...] <package> <node>
+[--param name=value...] [-- args...]` resolves the package/node to its entry
+(for example `talker_listener talker` → `talker_listener.talker.main`) and
+passes arguments after `--` to the program. `--param` is repeatable and may
+appear before or after the package/node; values are parsed as JSON
+booleans/numbers/quoted strings when valid, otherwise as strings, and merge
+per key over inherited `FLESH_PARAMS`. Without `--param`, inherited
+`FLESH_PARAMS` is passed through unchanged.
 
 ### Loading workspaces per terminal
 
@@ -557,14 +557,12 @@ sequence:
 description: Talker/listener pair with startup parameters
 
 arguments:
-  count: 0
   rate_hz: 4
 
 nodes:
   - name: talker
     package: talker_listener
     executable: talker
-    args: ["--count", "${count}"]
     env:
       FLESH_ROBOT_ID: "1"
       FLESH_CONTROL_PORT: "17464"
@@ -576,7 +574,6 @@ nodes:
   - name: listener
     package: talker_listener
     executable: listener
-    args: ["--count", "${count}"]
     env:
       FLESH_ROBOT_ID: "2"
       FLESH_CONTROL_PORT: "17465"
@@ -586,7 +583,7 @@ nodes:
 ```sh
 flesh launch list talker_listener
 flesh launch talker_listener talker_listener
-flesh launch talker_listener talker_listener --arg count=20 --arg rate_hz=10
+flesh launch talker_listener talker_listener --arg rate_hz=10
 ```
 
 - Each node requires `package` and `executable`; `name` is optional and
@@ -669,7 +666,7 @@ flesh topic pub chatter HelloMsg '{"seq": 1, "data": "hi"}' --count 1
 flesh topic pub chatter talker_listener.HelloMsg '{"seq": 1, "data": "hi"}' --lane best-effort
 
 # topic echo / hz: advertise via UDP discovery and print messages/rate
-flesh topic echo chatter --once
+flesh topic echo chatter --count 1
 flesh topic hz chatter --count 5
 ```
 
@@ -693,9 +690,9 @@ flesh topic hz chatter --count 5
   `--discovery-ms N` (default 1300). Every publish prints a simple trace line
   `pub <topic> seq=<n> peers=<count> bytes=<payload>`; `--quiet`/`-q`
   suppresses those per-publish trace lines while keeping the final summary.
-- `flesh topic echo` flags: `--once`/`--count N` (default endless),
-  `--timeout-ms N`. The decoder matches each frame schema id to a message in
-  the workspace.
+- `flesh topic echo` flags: `--count N` (default endless; `--count 1` reads
+  one message), `--timeout-ms N`. The decoder matches each frame schema id to
+  a message in the workspace.
 - `flesh topic hz` flags: `--count N`, `--timeout-ms N`; prints average rate
   per received message.
 - `flesh topic pub`, `echo` and `hz` use the Flesh control-plane wire format;
