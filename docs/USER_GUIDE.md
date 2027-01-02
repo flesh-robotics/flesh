@@ -721,6 +721,8 @@ flesh launch talker_listener talker_listener --arg rate_hz=10
 
 ## 8. Inspect packages, messages and topics
 
+Live inspection commands accept `--json` (see section 9 for diagnostics).
+
 ```sh
 flesh --version
 flesh list [DIR]                       # Flesh packages under DIR (default .)
@@ -835,7 +837,30 @@ flesh topic hz chatter --count 5
   clients, action goals and client activity; service and action calls larger
   than 60,000 bytes are fragmented automatically up to 1 MiB.
 
-## 9. Shell completion
+## 9. Diagnostics and JSON output
+
+```sh
+flesh doctor [--timeout-ms N] [--json]
+flesh graph [--timeout-ms N] [--json]
+flesh metrics [--timeout-ms N] [--json]
+```
+
+`flesh doctor` checks workspace package visibility, the discovery socket,
+active nodes, lifecycle readiness, duplicate node names and cross-node
+topic/service/action schema conflicts. It prints `[ok|warn|error]` check lines
+and exits 1 only on errors. `flesh graph` derives topic (publisher ->
+subscriber), service (client -> server) and action (client -> server) edges
+from live metadata and prints a KIND/NAME/FROM/TO/SCHEMA table. `flesh metrics`
+reports aggregate lifecycle, topic frame, service call/counter and action
+counter totals. All three accept `--json` for a single compact JSON value.
+
+`--json` is also accepted by `node list/info`, `topic list/info`, `service
+list/type/info`, `action list/info`, `param get/list/dump` and `launch list`,
+and may be placed globally before the command (`flesh --json node list`).
+JSON uses numeric ids/schema ids and `"schema":"0x..."` strings for schemas;
+errors remain on stderr with the same exit codes.
+
+## 10. Shell completion
 
 `flesh completion <bash|zsh|fish>` prints a completion script:
 
