@@ -732,3 +732,243 @@ test "action activity changes bump table revision for metadata reannouncement" {
         .None => assert false,
     }
 }
+
+test "action submit handle drains feedback and wait returns result" {
+    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.SystemFs, FleshShm } {
+        let no_peers: Vec<PeerConfig> = []
+        let cfg = NodeConfig { robot_id: 9260u64, control_port: 17980u16, bulk_port: 17981u16, discovery_port: 0u16, peers: no_peers }
+        let n = Node.new(cfg)?
+        let advertised: bool = try {
+            n.advertise_action<CountGoal, CountResult, CountFeedback, CountHandler>("async_count")?
+            true
+        } catch {
+            err => { let _ = err; n.release(); assert false; return },
+        }
+        let client = try {
+            n.create_action_client<CountGoal, CountResult, CountFeedback>("async_count")?
+        } catch {
+            err => { let _ = err; n.release(); assert false; return },
+        }
+        let run = try { n.start()? } catch {
+            err => { let _ = err; client.release(); assert false; return },
+        }
+        assert advertised
+        errdefer run.stop()
+        errdefer client.release()
+        assert client.wait_for_action(200u64)
+        let handle = client.submit(CountGoal { count: 5u64 }, 1000u64)?
+        assert handle.goal_id() != 0u64
+        std.time.sleep(std.time.millis(20))
+        let early = handle.take_feedback()
+        let result = handle.wait()?
+        assert result.outcome.status == ActionStatus.Succeeded
+        assert result.outcome.result.value == 5u64
+        assert early.len() + result.feedbacks.len() == 5u64
+        match run.action_client_stats(topic_id_of("async_count"), 0xA100u64) {
+            .Some(c) => {
+                assert c.attempts == 1u64 && c.successes == 1u64 && c.failures == 0u64
+                assert c.inflight == 0u64
+            },
+            .None => assert false,
+        }
+        client.release()
+        run.stop()
+    }
+}
+
+test "action handlers run concurrently and goal handles cancel locally" {
+    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.SystemFs, FleshShm } {
+        let no_peers: Vec<PeerConfig> = []
+        let cfg = NodeConfig { robot_id: 9270u64, control_port: 17982u16, bulk_port: 17983u16, discovery_port: 0u16, peers: no_peers }
+        let n = Node.new(cfg)?
+        let advertised: bool = try {
+            n.advertise_action<CountGoal, CountResult, CountFeedback, WaitHandler>("wait_async")?
+            n.advertise_action<CountGoal, CountResult, CountFeedback, CountHandler>("fast_async")?
+            true
+        } catch {
+            err => { let _ = err; n.release(); assert false; return },
+        }
+        let wait_client = try {
+            n.create_action_client<CountGoal, CountResult, CountFeedback>("wait_async")?
+        } catch {
+            err => { let _ = err; n.release(); assert false; return },
+        }
+        let fast_client = try {
+            n.create_action_client<CountGoal, CountResult, CountFeedback>("fast_async")?
+        } catch {
+            err => { let _ = err; wait_client.release(); n.release(); assert false; return },
+        }
+        let run = try { n.start()? } catch {
+            err => { let _ = err; fast_client.release(); wait_client.release(); assert false; return },
+        }
+        assert advertised
+        errdefer run.stop()
+        errdefer wait_client.release()
+        errdefer fast_client.release()
+        assert wait_client.wait_for_action(200u64)
+        assert fast_client.wait_for_action(200u64)
+        let handle = wait_client.submit(CountGoal { count: 42u64 }, 2000u64)?
+        let deadline = monotonic_ns() + 1000u64 * 1_000_000u64
+        let slow_active = false
+        while !slow_active && monotonic_ns() < deadline {
+            if run.action_goals(topic_id_of("wait_async"), 0xA100u64).len() == 1u64 {
+                slow_active = true
+            } else {
+                std.time.sleep(std.time.millis(2))
+            }
+        }
+        assert slow_active
+        match run.action_client_stats(topic_id_of("wait_async"), 0xA100u64) {
+            .Some(c) => assert c.attempts == 1u64 && c.inflight == 1u64,
+            .None => assert false,
+        }
+        // The fast action must execute while the long-running handler is still active.
+        let fast_opt: Option<ActionCallResult<CountResult, CountFeedback>> = try {
+            .Some(fast_client.call(CountGoal { count: 3u64 }, 500u64)?)
+        } catch {
+            _ => .None
+        }
+        let fast = match fast_opt {
+            .Some(v) => v,
+            .None => {
+                handle.release()
+                assert false
+                return
+            },
+        }
+        assert fast.outcome.status == ActionStatus.Succeeded && fast.outcome.result.value == 3u64
+        assert run.action_goals(topic_id_of("wait_async"), 0xA100u64).len() == 1u64
+        handle.cancel()
+        let canceled = handle.wait()?
+        assert canceled.outcome.status == ActionStatus.Canceled
+        assert canceled.outcome.result.value == 42u64
+        match run.action_client_stats(topic_id_of("wait_async"), 0xA100u64) {
+            .Some(c) => {
+                assert c.attempts == 1u64 && c.successes == 1u64 && c.inflight == 0u64
+            },
+            .None => assert false,
+        }
+        match run.action_stats(topic_id_of("wait_async"), 0xA100u64) {
+            .Some(a) => assert a.goals == 1u64 && a.cancels == 1u64,
+            .None => assert false,
+        }
+        fast_client.release()
+        wait_client.release()
+        run.stop()
+    }
+}
+
+test "action goal release aborts promptly and cancels the server goal" {
+    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.SystemFs, FleshShm } {
+        let no_peers: Vec<PeerConfig> = []
+        let cfg = NodeConfig { robot_id: 9280u64, control_port: 17984u16, bulk_port: 17985u16, discovery_port: 0u16, peers: no_peers }
+        let n = Node.new(cfg)?
+        let advertised: bool = try {
+            n.advertise_action<CountGoal, CountResult, CountFeedback, WaitHandler>("release_wait")?
+            true
+        } catch {
+            err => { let _ = err; n.release(); assert false; return },
+        }
+        let client = try {
+            n.create_action_client<CountGoal, CountResult, CountFeedback>("release_wait")?
+        } catch {
+            err => { let _ = err; n.release(); assert false; return },
+        }
+        let run = try { n.start()? } catch {
+            err => { let _ = err; client.release(); assert false; return },
+        }
+        assert advertised
+        errdefer run.stop()
+        errdefer client.release()
+        assert client.wait_for_action(200u64)
+        let handle = client.submit(CountGoal { count: 7u64 }, 5000u64)?
+        let aid = topic_id_of("release_wait")
+        let deadline = monotonic_ns() + 1000u64 * 1_000_000u64
+        let active = false
+        while !active && monotonic_ns() < deadline {
+            if run.action_goals(aid, 0xA100u64).len() == 1u64 {
+                active = true
+            } else {
+                std.time.sleep(std.time.millis(2))
+            }
+        }
+        assert active
+        let t0 = monotonic_ns()
+        handle.release()
+        let elapsed_ms = (monotonic_ns() - t0) / 1_000_000u64
+        assert elapsed_ms < 500u64
+        let gone = false
+        let d2 = monotonic_ns() + 1000u64 * 1_000_000u64
+        while !gone && monotonic_ns() < d2 {
+            if run.action_goals(aid, 0xA100u64).len() == 0u64 {
+                gone = true
+            } else {
+                std.time.sleep(std.time.millis(2))
+            }
+        }
+        assert gone
+        match run.action_client_stats(aid, 0xA100u64) {
+            .Some(c) => assert c.attempts == 1u64 && c.failures == 1u64 && c.inflight == 0u64,
+            .None => assert false,
+        }
+        client.release()
+        run.stop()
+    }
+}
+
+test "action calls work through static peers without discovery" {
+    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.SystemFs, FleshShm } {
+        let no_peers: Vec<PeerConfig> = []
+        let scfg = NodeConfig {
+            robot_id: 9311u64,
+            control_port: 18030u16,
+            bulk_port: 18031u16,
+            discovery_port: 0u16,
+            peers: no_peers,
+        }
+        let server = Node.new(scfg)?
+        let advertised: bool = try {
+            server.advertise_action<CountGoal, CountResult, CountFeedback, CountHandler>("static_count")?
+            true
+        } catch {
+            err => { let _ = err; server.release(); assert false; return },
+        }
+        let srun = try { server.start()? } catch {
+            err => { let _ = err; assert false; return },
+        }
+        assert advertised
+        errdefer srun.stop()
+        let cpeers: Vec<PeerConfig> = [PeerConfig {
+            robot_id: 9311u64,
+            host: "127.0.0.1".clone(),
+            control_port: 18030u16,
+            bulk_port: 18031u16,
+        }]
+        let ccfg = NodeConfig {
+            robot_id: 9312u64,
+            control_port: 18032u16,
+            bulk_port: 18033u16,
+            discovery_port: 0u16,
+            peers: cpeers,
+        }
+        let client_node = Node.new(ccfg)?
+        let client = try {
+            client_node.create_action_client<CountGoal, CountResult, CountFeedback>("static_count")?
+        } catch {
+            err => { let _ = err; client_node.release(); assert false; return },
+        }
+        let crun = try { client_node.start()? } catch {
+            err => { let _ = err; client.release(); assert false; return },
+        }
+        errdefer crun.stop()
+        errdefer client.release()
+        assert client.wait_for_action(200u64)
+        let call = client.call(CountGoal { count: 4u64 }, 1000u64)?
+        assert call.outcome.status == ActionStatus.Succeeded
+        assert call.outcome.result.value == 4u64
+        assert call.feedbacks.len() == 4u64
+        client.release()
+        crun.stop()
+        srun.stop()
+    }
+}

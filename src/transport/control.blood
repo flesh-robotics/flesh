@@ -120,6 +120,7 @@ pub fn recv_loop(move args: RecvArgs) needs { std.sys.Net, std.sys.Clock, std.sy
                         },
                     }
                     let _ = waited
+                    let _ = FragmentAssembler.expire(mut fragments, monotonic_ns())
                     let draining: bool = true
                     while draining {
                         buf.clear()
@@ -242,7 +243,7 @@ pub fn handle_datagram_with_services(
                         let message_id = std.bytes.load_u64_le(raw_body.view_of(), 1u64)
                         let offset = std.bytes.load_u32_le(raw_body.view_of(), 9u64).to_u64()
                         let total_len = std.bytes.load_u32_le(raw_body.view_of(), 13u64).to_u64()
-                        match FragmentAssembler.push(
+                        match FragmentAssembler.push_at(
                             mut fragments,
                             h.sender_id,
                             h.topic_id,
@@ -252,8 +253,9 @@ pub fn handle_datagram_with_services(
                             offset,
                             total_len,
                             raw_body.view_of()[FRAGMENT_HEADER_BYTES..],
+                            monotonic_ns(),
                         ) {
-                            .Some(full) => full,
+                            .Some(done) => done.body,
                             .None => return,
                         }
                     } else {
@@ -284,6 +286,42 @@ pub fn handle_datagram_with_services(
                                 if ar[ai].action_id == h.topic_id && ar[ai].schema_id == h.schema_id {
                                     let req = ServiceRawRequest {
                                         tag: SERVICE_REQUEST_TAG,
+                                        client_id: h.sender_id,
+                                        addr: addr.clone(),
+                                        request_id: h.seq,
+                                        payload: body.view_of()[1u64..].to_vec(),
+                                    }
+                                    let _ = ar[ai].sink.try_send(move req)
+                                    sent = true
+                                }
+                                ai += 1u64
+                            }
+                        }
+                    } else if body.len() >= 1u64 && body[0] == SERVICE_FRAGMENT_ACK_TAG {
+                        let sr = service_routes.view_of()
+                        let si: u64 = 0u64
+                        let sent = false
+                        while si < sr.len() && !sent {
+                            if sr[si].service_id == h.topic_id && sr[si].schema_id == h.schema_id {
+                                let req = ServiceRawRequest {
+                                    tag: SERVICE_FRAGMENT_ACK_TAG,
+                                    client_id: h.sender_id,
+                                    addr: addr.clone(),
+                                    request_id: h.seq,
+                                    payload: body.view_of()[1u64..].to_vec(),
+                                }
+                                let _ = sr[si].sink.try_send(move req)
+                                sent = true
+                            }
+                            si += 1u64
+                        }
+                        if !sent {
+                            let ar = action_routes.view_of()
+                            let ai: u64 = 0u64
+                            while ai < ar.len() && !sent {
+                                if ar[ai].action_id == h.topic_id && ar[ai].schema_id == h.schema_id {
+                                    let req = ServiceRawRequest {
+                                        tag: SERVICE_FRAGMENT_ACK_TAG,
                                         client_id: h.sender_id,
                                         addr: addr.clone(),
                                         request_id: h.seq,

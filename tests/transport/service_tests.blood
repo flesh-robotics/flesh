@@ -978,3 +978,342 @@ test "advertise service validates names duplicates and limits" {
         n.release()
     }
 }
+
+test "service calls work through static peers without discovery" {
+    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.SystemFs, FleshShm } {
+        let no_peers: Vec<PeerConfig> = []
+        let scfg = NodeConfig {
+            robot_id: 9301u64,
+            control_port: 18020u16,
+            bulk_port: 18021u16,
+            discovery_port: 0u16,
+            peers: no_peers,
+        }
+        let server = Node.new(scfg)?
+        let advertised: bool = try {
+            server.advertise_service<AddReq, AddResp, AddHandler>("static_add")?
+            true
+        } catch {
+            err => { let _ = err; server.release(); assert false; return },
+        }
+        let srun = try { server.start()? } catch {
+            err => { let _ = err; assert false; return },
+        }
+        assert advertised
+        errdefer srun.stop()
+        let cpeers: Vec<PeerConfig> = [PeerConfig {
+            robot_id: 9301u64,
+            host: "127.0.0.1".clone(),
+            control_port: 18020u16,
+            bulk_port: 18021u16,
+        }]
+        let ccfg = NodeConfig {
+            robot_id: 9302u64,
+            control_port: 18022u16,
+            bulk_port: 18023u16,
+            discovery_port: 0u16,
+            peers: cpeers,
+        }
+        let client_node = Node.new(ccfg)?
+        let client = try {
+            client_node.create_service_client<AddReq, AddResp>("static_add")?
+        } catch {
+            err => { let _ = err; client_node.release(); assert false; return },
+        }
+        let crun = try { client_node.start()? } catch {
+            err => { let _ = err; client.release(); assert false; return },
+        }
+        errdefer crun.stop()
+        errdefer client.release()
+        assert client.wait_for_service(200u64)
+        let resp = client.call(AddReq { a: 10i64, b: 20i64 }, 1000u64)?
+        assert resp.sum == 30i64
+        client.release()
+        crun.stop()
+        srun.stop()
+    }
+}
+
+test "fragmented service response retries until acknowledged" {
+    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.SystemFs, FleshShm } {
+        let no_peers: Vec<PeerConfig> = []
+        let cfg = NodeConfig {
+            robot_id: 9320u64,
+            control_port: 18040u16,
+            bulk_port: 18041u16,
+            discovery_port: 0u16,
+            peers: no_peers,
+        }
+        let n = Node.new(cfg)?
+        let advertised: bool = try {
+            n.advertise_service<BigReq, BigResp, BigHandler>("retry_big")?
+            true
+        } catch {
+            err => { let _ = err; n.release(); assert false; return },
+        }
+        let run = try { n.start()? } catch {
+            err => { let _ = err; assert false; return },
+        }
+        assert advertised
+        errdefer run.stop()
+        let sock = std.sys.bind_udp(std.sys.SocketAddr.unspecified(0u16))?
+        defer std.sys.Net.close_quiet(move sock)
+        std.sys.Net.set_nonblocking(sock, true)?
+        let dst = std.sys.SocketAddr.localhost(18040u16)
+        let service_id = topic_id_of("retry_big")
+        let packed = encode_packed(BigReq { data: Vec.new<u8>() })
+        let body = Vec.with_capacity_u8(packed.len() + 1u64)
+        body.push_byte(1u8)
+        body.push_bytes(packed.view_of())
+        let req_frame = encode_frame(FrameHeader {
+            kind: FrameKind.Service,
+            lane: Lane.Service,
+            sender_id: 777u64,
+            topic_id: service_id,
+            schema_id: 0x5050u64,
+            seq: 4242u64,
+            send_ts_ns: std.time.wall_ns().to_u64(),
+            payload_len: body.len().to_u32(),
+            checksum: 0u32,
+        }, body.view_of())?
+        let _ = std.sys.Net.send_to(sock, dst, req_frame.view_of())?
+        let assembler = FragmentAssembler.new()
+        let dropped_first = false
+        let complete: Option<FragmentComplete> = .None
+        let buf = std.bytes.Bytes.with_capacity(HEADER_BYTES + MAX_SERVICE_PAYLOAD)
+        let deadline = monotonic_ns() + 1000u64 * 1_000_000u64
+        while complete is .None && monotonic_ns() < deadline {
+            buf.clear()
+            let got: Option<std.sys.DatagramInfo> = try {
+                .Some(std.sys.Net.recv_from(sock, mut buf, HEADER_BYTES + MAX_SERVICE_PAYLOAD)?)
+            } catch {
+                _ => .None
+            }
+            match got {
+                .None => std.time.sleep(std.time.millis(2)),
+                .Some(info) => {
+                    let parsed: Option<(FrameHeader, Vec<u8>)> = try {
+                        .Some(decode_service_frame(buf.view_of()[0u64..info.len])?)
+                    } catch {
+                        _ => .None
+                    }
+                    match parsed {
+                        .Some((rh, rb)) => {
+                            if rh.topic_id == service_id && rh.seq == 4242u64 && rb.len() >= 1u64
+                                && rb[0] == SERVICE_FRAGMENT_TAG
+                            {
+                                let msg_id = std.bytes.load_u64_le(rb.view_of(), 1u64)
+                                let off = std.bytes.load_u32_le(rb.view_of(), 9u64).to_u64()
+                                let total = std.bytes.load_u32_le(rb.view_of(), 13u64).to_u64()
+                                if !dropped_first && off == 0u64 {
+                                    dropped_first = true
+                                } else {
+                                    let done = FragmentAssembler.push_at(
+                                        mut assembler,
+                                        rh.sender_id,
+                                        rh.topic_id,
+                                        rh.schema_id,
+                                        rh.seq,
+                                        msg_id,
+                                        off,
+                                        total,
+                                        rb.view_of()[FRAGMENT_HEADER_BYTES..],
+                                        monotonic_ns(),
+                                    )
+                                    if done is .Some(_) {
+                                        complete = done
+                                    }
+                                }
+                            }
+                        },
+                        .None => {},
+                    }
+                },
+            }
+        }
+        let .Some(done) = complete else { assert false; return }
+        assert done.body.len() >= 1u64 && done.body[0] == 2u8
+        let resp: BigResp = decode_packed(done.body.view_of()[1u64..])?
+        assert resp.data.len() == MAX_SERVICE_PAYLOAD
+        let ack = match encode_fragment_ack_frame(
+            777u64,
+            service_id,
+            0x5050u64,
+            4242u64,
+            0x5050u64,
+            done.message_id,
+            std.time.wall_ns().to_u64(),
+        ) {
+            .Some(f) => f,
+            .None => { assert false; return },
+        }
+        let _ = std.sys.Net.send_to(sock, dst, ack.view_of())?
+        let draining = true
+        while draining {
+            buf.clear()
+            let drain_more = try {
+                let _ = std.sys.Net.recv_from(sock, mut buf, HEADER_BYTES + MAX_SERVICE_PAYLOAD)?
+                true
+            } catch {
+                _ => false
+            }
+            if !drain_more {
+                draining = false
+            }
+        }
+        std.time.sleep(std.time.millis(250))
+        buf.clear()
+        let no_extra = try {
+            let _ = std.sys.Net.recv_from(sock, mut buf, HEADER_BYTES + MAX_SERVICE_PAYLOAD)?
+            false
+        } catch {
+            _ => true
+        }
+        assert no_extra
+        run.stop()
+    }
+}
+
+test "malformed and partial service fragments do not poison static peer calls" {
+    provide { std.sys.Net.Live, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.SystemFs, FleshShm } {
+        let no_peers: Vec<PeerConfig> = []
+        let scfg = NodeConfig {
+            robot_id: 9330u64,
+            control_port: 18060u16,
+            bulk_port: 18061u16,
+            discovery_port: 0u16,
+            peers: no_peers,
+        }
+        let server = Node.new(scfg)?
+        let service_name = "big_hardened"
+        let service_id = topic_id_of(service_name)
+        let advertised: bool = try {
+            server.advertise_service<BigReq, BigResp, BigEchoHandler>(service_name)?
+            true
+        } catch {
+            err => { let _ = err; server.release(); assert false; return },
+        }
+        let srun = try { server.start()? } catch {
+            err => { let _ = err; assert false; return },
+        }
+        assert advertised
+        errdefer srun.stop()
+        let junk = std.sys.bind_udp(std.sys.SocketAddr.unspecified(0u16))?
+        defer std.sys.Net.close_quiet(move junk)
+        let dst = std.sys.SocketAddr.localhost(18060u16)
+        let schema_id = BigReq.service_schema_id()
+        let payloads = Vec.new<Vec<u8>>()
+        let truncated = Vec.new<u8>()
+        truncated.push_byte(SERVICE_FRAGMENT_TAG)
+        truncated.push_byte(1u8)
+        truncated.push_byte(2u8)
+        truncated.push_byte(3u8)
+        truncated.push_byte(4u8)
+        truncated.push_byte(5u8)
+        payloads.push(truncated)
+        let bad1 = Vec.new<u8>()
+        bad1.push_byte(SERVICE_FRAGMENT_TAG)
+        bad1.push_u64_le(1u64)
+        bad1.push_u32_le(0u32)
+        bad1.push_u32_le(0u32)
+        payloads.push(bad1)
+        let bad2 = Vec.new<u8>()
+        bad2.push_byte(SERVICE_FRAGMENT_TAG)
+        bad2.push_u64_le(2u64)
+        bad2.push_u32_le(0u32)
+        bad2.push_u32_le((MAX_SERVICE_MESSAGE + 1u64).to_u32())
+        bad2.push_bytes(Vec.filled<u8>(16u64, 3u8).view_of())
+        payloads.push(bad2)
+        let bad3 = Vec.new<u8>()
+        bad3.push_byte(SERVICE_FRAGMENT_TAG)
+        bad3.push_u64_le(3u64)
+        bad3.push_u32_le(5u32)
+        bad3.push_u32_le(1000u32)
+        bad3.push_bytes(Vec.filled<u8>(16u64, 4u8).view_of())
+        payloads.push(bad3)
+        let bad4 = Vec.new<u8>()
+        bad4.push_byte(SERVICE_FRAGMENT_TAG)
+        bad4.push_u64_le(4u64)
+        bad4.push_u32_le(0u32)
+        bad4.push_u32_le(1000u32)
+        bad4.push_bytes(Vec.filled<u8>(10u64, 5u8).view_of())
+        payloads.push(bad4)
+        let chunk = Vec.filled<u8>(FRAGMENT_CHUNK, 6u8)
+        let k: u64 = 0u64
+        while k < 24u64 {
+            let partial = Vec.with_capacity_u8(FRAGMENT_HEADER_BYTES + FRAGMENT_CHUNK)
+            partial.push_byte(SERVICE_FRAGMENT_TAG)
+            partial.push_u64_le(100u64 + k)
+            partial.push_u32_le(0u32)
+            partial.push_u32_le((FRAGMENT_CHUNK * 2u64).to_u32())
+            partial.push_bytes(chunk.view_of())
+            payloads.push(partial)
+            k += 1u64
+        }
+        let pi: u64 = 0u64
+        while pi < payloads.len() {
+            let payload = payloads[pi]
+            let frame: Option<Vec<u8>> = try {
+                .Some(encode_frame(FrameHeader {
+                    kind: FrameKind.Service,
+                    lane: Lane.Service,
+                    sender_id: 8888u64,
+                    topic_id: service_id,
+                    schema_id,
+                    seq: 1u64,
+                    send_ts_ns: std.time.wall_ns().to_u64(),
+                    payload_len: payload.len().to_u32(),
+                    checksum: 0u32,
+                }, payload.view_of())?)
+            } catch {
+                _ => .None
+            }
+            match frame {
+                .Some(f) => {
+                    let _ = try {
+                        let _ = std.sys.Net.send_to(junk, dst, f.view_of())?
+                        true
+                    } catch {
+                        _ => false
+                    }
+                },
+                .None => {},
+            }
+            pi += 1u64
+        }
+        std.time.sleep(std.time.millis(20))
+        let cpeers: Vec<PeerConfig> = [PeerConfig {
+            robot_id: 9330u64,
+            host: "127.0.0.1".clone(),
+            control_port: 18060u16,
+            bulk_port: 18061u16,
+        }]
+        let ccfg = NodeConfig {
+            robot_id: 9331u64,
+            control_port: 18062u16,
+            bulk_port: 18063u16,
+            discovery_port: 0u16,
+            peers: cpeers,
+        }
+        let client_node = Node.new(ccfg)?
+        let client = try {
+            client_node.create_service_client<BigReq, BigResp>(service_name)?
+        } catch {
+            err => { let _ = err; client_node.release(); assert false; return },
+        }
+        let crun = try { client_node.start()? } catch {
+            err => { let _ = err; client.release(); assert false; return },
+        }
+        errdefer crun.stop()
+        errdefer client.release()
+        assert client.wait_for_service(500u64)
+        let size: u64 = 140_000u64
+        let resp = client.call(BigReq { data: Vec.filled<u8>(size, 42u8) }, 3000u64)?
+        assert resp.data.len() == size
+        assert resp.data.view_of()[0] == 42u8
+        assert resp.data.view_of()[size - 1u64] == 42u8
+        client.release()
+        crun.stop()
+        srun.stop()
+    }
+}

@@ -22,10 +22,66 @@ pub struct ServiceServerEntry {
 
 pub struct ServiceDirectory {
     entries: Vec<ServiceServerEntry>,
+    static_peers: Vec<ServiceEndpoint>,
 }
 
 pub fn ServiceDirectory.new() -> ServiceDirectory {
-    ServiceDirectory { entries: Vec.new<ServiceServerEntry>() }
+    ServiceDirectory {
+        entries: Vec.new<ServiceServerEntry>(),
+        static_peers: Vec.new<ServiceEndpoint>(),
+    }
+}
+
+pub fn ServiceDirectory.set_static_peers(mut d: ServiceDirectory, move peers: Vec<ServiceEndpoint>) {
+    d.static_peers = peers
+}
+
+pub fn ServiceDirectory.static_peer_matches(d: view ServiceDirectory, robot_id: u64) -> bool {
+    let i: u64 = 0u64
+    while i < d.static_peers.len() {
+        if d.static_peers[i].robot_id == robot_id {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn service_directory_static_fallback(d: view ServiceDirectory) -> Option<ServiceEndpoint> {
+    let best: Option<u64> = .None
+    let best_id: u64 = 0u64
+    let i: u64 = 0u64
+    while i < d.static_peers.len() {
+        let rid = d.static_peers[i].robot_id
+        let better = match best {
+            .None => true,
+            .Some(_) => rid < best_id,
+        }
+        if better {
+            best = .Some(i)
+            best_id = rid
+        }
+        i += 1u64
+    }
+    match best {
+        .Some(idx) => .Some(ServiceEndpoint {
+            robot_id: d.static_peers[idx].robot_id,
+            host: d.static_peers[idx].host.clone(),
+            control_port: d.static_peers[idx].control_port,
+        }),
+        .None => .None,
+    }
+}
+
+pub fn ServiceDirectory.find_matching_or_static(
+    d: view ServiceDirectory,
+    service_id: u32,
+    schema_id: u64,
+) -> Option<ServiceEndpoint> {
+    match ServiceDirectory.find_matching(d, service_id, schema_id) {
+        .Some(ep) => .Some(ep),
+        .None => service_directory_static_fallback(d),
+    }
 }
 
 pub fn ServiceDirectory.update_server(
@@ -119,6 +175,17 @@ pub fn ServiceDirectory.find_matching_action(
             control_port: ev[idx].control_port,
         }),
         .None => .None,
+    }
+}
+
+pub fn ServiceDirectory.find_matching_action_or_static(
+    d: view ServiceDirectory,
+    action_id: u32,
+    schema_id: u64,
+) -> Option<ServiceEndpoint> {
+    match ServiceDirectory.find_matching_action(d, action_id, schema_id) {
+        .Some(ep) => .Some(ep),
+        .None => service_directory_static_fallback(d),
     }
 }
 
@@ -315,6 +382,30 @@ priv fn service_send_raw(fd_raw: i32, addr: std.sys.SocketAddr, bytes: [u8]) -> 
     ok
 }
 
+priv fn service_response_frames(
+    self_id: u64,
+    service_id: u32,
+    schema_id: u64,
+    request_id: u64,
+    packed: [u8],
+) -> Option<Vec<Vec<u8>>> needs { std.sys.Clock } {
+    if packed.len() + 1u64 > MAX_SERVICE_MESSAGE {
+        return .None
+    }
+    let body = Vec.with_capacity_u8(packed.len() + 1u64)
+    body.push_byte(SERVICE_RESPONSE_TAG)
+    body.push_bytes(packed)
+    encode_service_message_frames(
+        self_id,
+        service_id,
+        schema_id,
+        request_id,
+        request_id,
+        std.time.wall_ns().to_u64(),
+        body.view_of(),
+    )
+}
+
 priv fn service_send_response(
     fd_raw: i32,
     self_id: u64,
@@ -324,21 +415,7 @@ priv fn service_send_response(
     addr: std.sys.SocketAddr,
     packed: [u8],
 ) needs { std.sys.Net, std.sys.Clock } {
-    if packed.len() + 1u64 > MAX_SERVICE_MESSAGE {
-        return
-    }
-    let body = Vec.with_capacity_u8(packed.len() + 1u64)
-    body.push_byte(SERVICE_RESPONSE_TAG)
-    body.push_bytes(packed)
-    let frames = match encode_service_message_frames(
-        self_id,
-        service_id,
-        schema_id,
-        request_id,
-        request_id,
-        std.time.wall_ns().to_u64(),
-        body.view_of(),
-    ) {
+    let frames = match service_response_frames(self_id, service_id, schema_id, request_id, packed) {
         .Some(f) => f,
         .None => return,
     }
@@ -373,14 +450,22 @@ pub fn service_worker_loop<
         activity,
     } = move args
     let cache = Vec.new<ServiceCacheEntry>()
+    let outbox = FragmentOutbox.new()
     let running = true
     while running {
         if service_stop_requested(stop) {
             running = false
         } else {
+            FragmentOutbox.retransmit(mut outbox, fd_raw, monotonic_ns())
             match chan.recv_timeout(5_000_000u64) {
                 Result.Ok(req) => {
-                    if service_stop_requested(stop) {
+                    if req.tag == SERVICE_FRAGMENT_ACK_TAG {
+                        if req.payload.len() >= 16u64 {
+                            let mid = std.bytes.load_u64_le(req.payload.view_of(), 0u64)
+                            let acked_schema = std.bytes.load_u64_le(req.payload.view_of(), 8u64)
+                            FragmentOutbox.ack(mut outbox, acked_schema, req.request_id, mid)
+                        }
+                    } else if service_stop_requested(stop) {
                         running = false
                     } else {
                         let cached = false
@@ -401,14 +486,25 @@ pub fn service_worker_loop<
                                         )
                                         true
                                     })
-                                    service_send_response(
-                                        fd_raw,
+                                    let frames = match service_response_frames(
                                         self_id,
                                         service_id,
                                         schema_id,
                                         req.request_id,
-                                        req.addr.clone(),
                                         cache[ci].response.view_of(),
+                                    ) {
+                                        .Some(f) => f,
+                                        .None => Vec.new<Vec<u8>>(),
+                                    }
+                                    FragmentOutbox.send_or_queue(
+                                        mut outbox,
+                                        fd_raw,
+                                        req.addr.clone(),
+                                        schema_id,
+                                        req.request_id,
+                                        req.request_id,
+                                        move frames,
+                                        monotonic_ns(),
                                     )
                                 }
                                 cached = true
@@ -448,14 +544,25 @@ pub fn service_worker_loop<
                                     if packed.len() + 1u64 <= MAX_SERVICE_MESSAGE
                                         && !service_stop_requested(stop)
                                     {
-                                        service_send_response(
-                                            fd_raw,
+                                        let frames = match service_response_frames(
                                             self_id,
                                             service_id,
                                             schema_id,
                                             req.request_id,
-                                            req.addr.clone(),
                                             packed.view_of(),
+                                        ) {
+                                            .Some(f) => f,
+                                            .None => Vec.new<Vec<u8>>(),
+                                        }
+                                        FragmentOutbox.send_or_queue(
+                                            mut outbox,
+                                            fd_raw,
+                                            req.addr.clone(),
+                                            schema_id,
+                                            req.request_id,
+                                            req.request_id,
+                                            move frames,
+                                            monotonic_ns(),
                                         )
                                         if cache.len() >= SERVICE_CACHE_CAP {
                                             let _ = try {
@@ -527,7 +634,7 @@ pub fn ServiceClient.wait_for_service<Req, Resp>(
     let searching = true
     while searching {
         let ep = c.directory.with_mutex(|mut d: ServiceDirectory| -> Option<ServiceEndpoint> {
-            ServiceDirectory.find_matching(d, c.service_id, c.schema_id)
+            ServiceDirectory.find_matching_or_static(d, c.service_id, c.schema_id)
         })
         match ep {
             .Some(_) => {
@@ -579,7 +686,7 @@ priv fn service_call_impl<Req: bind.Pack, Resp: bind.Pack>(
             fail ServiceError.Timeout
         }
         let ep = directory.with_mutex(|mut d: ServiceDirectory| -> Option<ServiceEndpoint> {
-            ServiceDirectory.find_matching(d, service_id, schema_id)
+            ServiceDirectory.find_matching_or_static(d, service_id, schema_id)
         })
         match ep {
             .Some(found) => selected_ep = .Some(found),
@@ -663,6 +770,7 @@ priv fn service_call_impl<Req: bind.Pack, Resp: bind.Pack>(
         }
         let alive = directory.with_mutex(|mut d: ServiceDirectory| -> bool {
             ServiceDirectory.server_matches(d, endpoint.robot_id, service_id, schema_id)
+                || ServiceDirectory.static_peer_matches(d, endpoint.robot_id)
         })
         if !alive {
             std.sys.Net.close_quiet(move sock)
@@ -720,7 +828,7 @@ priv fn service_call_impl<Req: bind.Pack, Resp: bind.Pack>(
                                             let message_id = std.bytes.load_u64_le(rbody.view_of(), 1u64)
                                             let offset = std.bytes.load_u32_le(rbody.view_of(), 9u64).to_u64()
                                             let total_len = std.bytes.load_u32_le(rbody.view_of(), 13u64).to_u64()
-                                            match FragmentAssembler.push(
+                                            match FragmentAssembler.push_at(
                                                 mut fragments,
                                                 rh.sender_id,
                                                 rh.topic_id,
@@ -730,10 +838,31 @@ priv fn service_call_impl<Req: bind.Pack, Resp: bind.Pack>(
                                                 offset,
                                                 total_len,
                                                 rbody.view_of()[FRAGMENT_HEADER_BYTES..],
+                                                monotonic_ns(),
                                             ) {
-                                                .Some(full) => {
-                                                    if full.len() >= 1u64 && full[0] == SERVICE_RESPONSE_TAG {
-                                                        .Some(full)
+                                                .Some(done) => {
+                                                    let ack_opt = encode_fragment_ack_frame(
+                                                        self_id,
+                                                        service_id,
+                                                        schema_id,
+                                                        request_id,
+                                                        schema_id,
+                                                        done.message_id,
+                                                        std.time.wall_ns().to_u64(),
+                                                    )
+                                                    match ack_opt {
+                                                        .Some(ack) => {
+                                                            let _ = try {
+                                                                let _ = std.sys.Net.send_to(sock, dest, ack.view_of())?
+                                                                true
+                                                            } catch {
+                                                                _ => false
+                                                            }
+                                                        },
+                                                        .None => {},
+                                                    }
+                                                    if done.body.len() >= 1u64 && done.body[0] == SERVICE_RESPONSE_TAG {
+                                                        .Some(done.body)
                                                     } else {
                                                         .None
                                                     }

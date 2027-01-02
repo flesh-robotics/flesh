@@ -1,4 +1,4 @@
-/// Service/action frame fragmentation helper.
+/// Service/action frame fragmentation, retry outbox and ACK helpers.
 namespace flesh
 
 /// Build one or more service frame payloads for a complete request/response/action body.
@@ -75,4 +75,168 @@ pub fn encode_service_message_frames(
         offset += chunk_len
     }
     .Some(frames)
+}
+
+/// Encode a fragment ACK frame. The header schema selects the service or action
+/// route; `acked_schema_id` identifies which action sub-schema was completed.
+pub fn encode_fragment_ack_frame(
+    sender_id: u64,
+    topic_id: u32,
+    header_schema_id: u64,
+    seq: u64,
+    acked_schema_id: u64,
+    message_id: u64,
+    send_ts_ns: u64,
+) -> Option<Vec<u8>> {
+    let body = Vec.with_capacity_u8(17u64)
+    body.push_byte(SERVICE_FRAGMENT_ACK_TAG)
+    body.push_u64_le(message_id)
+    body.push_u64_le(acked_schema_id)
+    let h = FrameHeader {
+        kind: FrameKind.Service,
+        lane: Lane.Service,
+        sender_id,
+        topic_id,
+        schema_id: header_schema_id,
+        seq,
+        send_ts_ns,
+        payload_len: 17u32,
+        checksum: 0u32,
+    }
+    let encoded: Option<Vec<u8>> = try {
+        .Some(encode_frame(h, body.view_of())?)
+    } catch {
+        _ => .None
+    }
+    encoded
+}
+
+priv struct FragmentOutboxEntry {
+    addr: std.sys.SocketAddr,
+    schema_id: u64,
+    request_id: u64,
+    message_id: u64,
+    frames: Vec<Vec<u8>>,
+    next_retry_ns: u64,
+    attempts: u32,
+}
+
+/// Sender-side retry queue for fragmented service/action messages. Single-frame
+/// messages never enter the queue because they do not require an ACK.
+pub struct FragmentOutbox {
+    entries: Vec<FragmentOutboxEntry>,
+}
+
+pub fn FragmentOutbox.new() -> FragmentOutbox {
+    FragmentOutbox { entries: Vec.new<FragmentOutboxEntry>() }
+}
+
+pub fn FragmentOutbox.pending(o: view FragmentOutbox) -> u64 {
+    o.entries.len()
+}
+
+pub fn FragmentOutbox.send_or_queue(
+    mut o: FragmentOutbox,
+    fd_raw: i32,
+    addr: std.sys.SocketAddr,
+    schema_id: u64,
+    request_id: u64,
+    message_id: u64,
+    move frames: Vec<Vec<u8>>,
+    now_ns: u64,
+) needs { std.sys.Net } {
+    if frames.len() == 0u64 {
+        return
+    }
+    let f = std.os.from_raw(fd_raw)
+    let fi: u64 = 0u64
+    while fi < frames.len() {
+        let _ = try {
+            let _ = std.sys.Net.send_to(f, addr, frames[fi].view_of())?
+            true
+        } catch {
+            _ => false
+        }
+        fi += 1u64
+    }
+    let _ = std.os.into_raw(move f)
+    if frames.len() <= 1u64 {
+        return
+    }
+    let di: u64 = 0u64
+    while di < o.entries.len() {
+        let e = o.entries[di]
+        if e.schema_id == schema_id && e.request_id == request_id && e.message_id == message_id {
+            let _ = try { Vec.remove<FragmentOutboxEntry>(mut o.entries, di)?; true } catch { _ => false }
+        } else {
+            di += 1u64
+        }
+    }
+    while o.entries.len() >= 32u64 {
+        let _ = try { Vec.remove<FragmentOutboxEntry>(mut o.entries, 0u64)?; true } catch { _ => false }
+    }
+    o.entries.push(FragmentOutboxEntry {
+        addr,
+        schema_id,
+        request_id,
+        message_id,
+        frames,
+        next_retry_ns: std.u64.saturating_add(now_ns, FRAGMENT_RETRY_NS),
+        attempts: 0u32,
+    })
+}
+
+pub fn FragmentOutbox.ack(
+    mut o: FragmentOutbox,
+    schema_id: u64,
+    request_id: u64,
+    message_id: u64,
+) {
+    let i: u64 = 0u64
+    while i < o.entries.len() {
+        let e = o.entries[i]
+        if e.schema_id == schema_id && e.request_id == request_id && e.message_id == message_id {
+            let _ = try { Vec.remove<FragmentOutboxEntry>(mut o.entries, i)?; true } catch { _ => false }
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+pub fn FragmentOutbox.retransmit(
+    mut o: FragmentOutbox,
+    fd_raw: i32,
+    now_ns: u64,
+) needs { std.sys.Net } {
+    if o.entries.len() == 0u64 {
+        return
+    }
+    let f = std.os.from_raw(fd_raw)
+    let i: u64 = 0u64
+    while i < o.entries.len() {
+        if now_ns >= o.entries[i].next_retry_ns {
+            if o.entries[i].attempts >= FRAGMENT_MAX_ATTEMPTS {
+                let _ = try { Vec.remove<FragmentOutboxEntry>(mut o.entries, i)?; true } catch { _ => false }
+            } else {
+                let addr = o.entries[i].addr
+                let frames = o.entries[i].frames.clone()
+                let fi: u64 = 0u64
+                while fi < frames.len() {
+                    let _ = try {
+                        let _ = std.sys.Net.send_to(f, addr, frames[fi].view_of())?
+                        true
+                    } catch {
+                        _ => false
+                    }
+                    fi += 1u64
+                }
+                o.entries[i].attempts += 1u32
+                o.entries[i].next_retry_ns = std.u64.saturating_add(now_ns, FRAGMENT_RETRY_NS)
+                i += 1u64
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    let _ = std.os.into_raw(move f)
 }

@@ -65,7 +65,10 @@ control port with a 60,000-byte single-frame payload cap, a leading
 request/response/action tag byte, 100 ms client retries and a 32-entry
 per-service/action dedup cache. Larger service/action messages up to 1 MiB
 are split into 0x7f-tagged fragments (`message_id`, `offset`, `total_len`,
-chunk) and reassembled with bounded state at the receiver. Tensor
+chunk) and reassembled with bounded state at the receiver (16 in-flight / 4
+MiB / 2 s expiry); fragmented replies are retried until acknowledged by a
+0x7e ACK frame. Static peers from `NodeConfig.peers`/`FLESH_PEERS` provide
+direct service/action call endpoints when discovery is disabled. Tensor
 frames (`Bulk`) travel over TCP or, for same-host peers, through `/dev/shm`
 slots, and are bounded to 16 MiB per frame.
 

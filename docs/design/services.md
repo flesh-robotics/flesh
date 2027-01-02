@@ -1,6 +1,6 @@
 # Flesh services — design
 
-Status: implemented (metadata v4 client/activity visibility; v5 counters/latency; v6 action-client extension; v7 active-goal/action-client visibility; fragmented payloads)
+Status: implemented (metadata v4 client/activity visibility; v5 counters/latency; v6 action-client extension; v7 active-goal/action-client visibility; fragmented payloads with retry/ACK; static-peer calls)
 Date: 2027-01-01
 Repositories: `flesh`, `flesh-tools`, `flesh-examples`
 
@@ -28,8 +28,7 @@ be implemented as a built-in service without changing the runtime model.
 - Authentication, authorization, or encryption.
 - Live parameter mutation in this milestone.
 - Launch namespaces, remappings, respawn policies, or includes.
-- Service server discovery when discovery is disabled and only static peers
-  are configured (beacon/discovery metadata is the service directory source).
+- Authentication, authorization, or encryption of service/action frames.
 
 ## Service definitions and generation
 
@@ -187,7 +186,10 @@ if client.wait_for_service(1000u64) {
   the already-running call and consumes the handle) and `release()` (cancels
   retries/closes the socket and joins the worker if the caller is discarding
   it). This gives ROS 2-style non-blocking use without changing call timeout
-  semantics.
+  semantics. `ActionClient.submit`/`call_async` provide the equivalent
+  `ActionCall<Result, Feedback>` handle with streaming `take_feedback()`,
+  `cancel()`, `wait()` and prompt `release()`; per-goal handler threads allow
+  up to 16 concurrent goals per action server.
   - `client.release()` does not cancel outstanding calls. Each in-flight
     `ServiceCall` owns its own copy of the shared service directory, socket,
     and deadline, so it completes or times out independently and must be
@@ -229,7 +231,16 @@ control socket (no new port), with wire support added to `FrameKind` and
   bounded state (16 in-flight messages, 1 MiB max message) before routing the
   original request/response wrapper byte. Requests/responses above
   `MAX_SERVICE_MESSAGE` fail `ServiceError.TooLarge`; UDP checksum/length
-  and FLSH CRC validation still apply to every fragment frame.
+  and FLSH CRC validation still apply to every fragment frame. Fragment
+  metadata is validated strictly (aligned offsets, exact chunk lengths,
+  non-zero totals within the 1 MiB cap); duplicate chunks are ignored and
+  stale assemblies expire after 2 s, both on push and on control-loop idle
+  ticks (bounded to 16 in-flight messages / 4 MiB). Responses, action results
+  and action feedbacks use a 32-entry sender retry outbox, resending every
+  100 ms until a 0x7e fragment ACK `(message_id, acked_schema_id)` arrives
+  or 10 retries are exhausted; receivers ACK each completed fragmented
+  message. Fragment ACK frames use the same `Service` frame kind/lane and
+  service/action schema header as the message they acknowledge.
 
 ### Reliability and server execution
 
@@ -321,9 +332,13 @@ repeat activity_count:
   metadata announcement (including the 1 s beacon and immediate param-change
   re-announcement).
 - A client with multiple matching servers chooses the lowest robot id
-  deterministically. Service calls require discovery metadata; static peers
-  without discovery cannot provide service server directory entries in this
-  milestone.
+  deterministically. Configured static peers (`NodeConfig.peers` /
+  `FLESH_PEERS`, excluding self) are available as direct call endpoints when
+  no matching discovered server exists: `wait_for_service`, service calls,
+  action calls and `--peer HOST:PORT` CLI calls work with discovery disabled.
+  The lowest-id static peer wins when multiple are configured, and static
+  peers are not removed by discovery `BYE`/expiry. Discovered matching
+  servers still take precedence over static peers.
 - `wait_for_service` and the server-discovery phase of `call` poll the live
   service directory while respecting the call deadline.
 - `RunningNode.service_stats(service_id, schema_id)` exposes the node's latest
@@ -349,7 +364,7 @@ New top-level command `flesh service`:
 flesh service list [--timeout-ms N]
 flesh service type <service> [--timeout-ms N]
 flesh service info <service> [--timeout-ms N]
-flesh service call <service> <Package.Service> <json> [--timeout-ms N]
+flesh service call <service> <Package.Service> <json> [--timeout-ms N] [--peer HOST:PORT]
 ```
 
 - Output/behavior mirrors the inspect commands: live discovery metadata is
@@ -372,10 +387,12 @@ flesh service call <service> <Package.Service> <json> [--timeout-ms N]
 - `service call` finds the local `.srv` definition in current/active
   workspaces to encode the JSON request and decode the response. It waits for
   a matching server up to the total `--timeout-ms` budget, then uses the same
-  request/retry protocol as the core client. The response prints one
-  `field: value` line per response field (nothing for an empty response);
-  missing server/schema mismatch/timeout/decode errors exit 1, usage errors
-  exit 2. `--timeout-ms` covers both server wait and response wait.
+  request/retry protocol as the core client; `--peer HOST:PORT` bypasses
+  discovery and targets that control endpoint directly. Fragment ACKs are
+  sent for fragmented responses. The response prints one `field: value` line
+  per response field (nothing for an empty response); missing server/schema
+  mismatch/timeout/decode errors exit 1, usage errors exit 2.
+  `--timeout-ms` covers both server wait and response wait.
 - JSON request values follow the existing `flesh topic pub` encoding rules.
 - Completion adds `service` plus its subcommands/flags, completes active
   service names for `type`/`info`/`call`, and completes local
@@ -415,8 +432,9 @@ flesh service call <service> <Package.Service> <json> [--timeout-ms N]
   handler slow/pending, stop/release cleanup, async handle wait/release, and
   metadata v1/v2/v3/v4 compatibility and size limits.
 - Tools: metadata v5/v7 parsing and `service list/type/info` output/errors,
-  large fragmented `service call` request/response round-trips,
-  `service call` JSON encode/decode and timeout/no-server/schema errors
+  large fragmented `service call` request/response round-trips (including
+  ACK emission), `--peer` discovery-free calls, `service call` JSON
+  encode/decode and timeout/no-server/schema errors
   against a synthetic UDP service responder, local `.srv` lookup, and
   completion candidates/cache.
 - Examples CI: build the service example, start server/client, verify a

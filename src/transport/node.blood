@@ -217,7 +217,22 @@ pub fn Node.new(config: NodeConfig) -> Node needs { std.sys.Net } fails { std.sy
     }
     let control_raw = std.os.into_raw(move fd)
     let fd = std.os.from_raw(control_raw)
-    let service_directory = std.sync.Shared.new_mutex<ServiceDirectory>(ServiceDirectory.new())
+    let static_endpoints = Vec.new<ServiceEndpoint>()
+    let cpv = config.peers.view_of()
+    let cpi: u64 = 0u64
+    while cpi < cpv.len() {
+        if cpv[cpi].robot_id != cfg.robot_id && cpv[cpi].control_port != 0u16 {
+            static_endpoints.push(ServiceEndpoint {
+                robot_id: cpv[cpi].robot_id,
+                host: cpv[cpi].host.clone(),
+                control_port: cpv[cpi].control_port,
+            })
+        }
+        cpi += 1u64
+    }
+    let dir0 = ServiceDirectory.new()
+    ServiceDirectory.set_static_peers(mut dir0, move static_endpoints)
+    let service_directory = std.sync.Shared.new_mutex<ServiceDirectory>(dir0)
     let service_activity = Shared.new_mutex<ServiceActivityTable>(ServiceActivityTable.new())
     let action_activity = Shared.new_mutex<ActionActivityTable>(ActionActivityTable.new())
     let stop = std.sync.Shared.new_atomic<u32>(0u32)

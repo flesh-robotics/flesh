@@ -1,5 +1,9 @@
 namespace flesh
 
+priv fn frag_first_chunk() -> Vec<u8> {
+    Vec.filled<u8>(FRAGMENT_CHUNK, 3u8)
+}
+
 test "fragment assembler reassembles out of order and ignores duplicates" {
     let asm = FragmentAssembler.new()
     let total: u64 = FRAGMENT_CHUNK + 5u64
@@ -43,4 +47,232 @@ test "fragment assembler rejects malformed chunk metadata and oversized messages
         mut asm, 1u64, 2u32, 3u64, 4u64, 5u64,
         0u64, 17u64, small.view_of(),
     ) is .None
+}
+
+test "fragment assembler expires stale assemblies and replaces mismatched sizes" {
+    let asm = FragmentAssembler.new()
+    let first = frag_first_chunk()
+    let total1 = FRAGMENT_CHUNK + 5u64
+    assert FragmentAssembler.push_at(
+        mut asm, 1u64, 2u32, 3u64, 4u64, 5u64,
+        0u64, total1, first.view_of(), 1_000u64,
+    ) is .None
+    assert FragmentAssembler.push_at(
+        mut asm, 7u64, 2u32, 3u64, 4u64, 5u64,
+        1u64, total1, first.view_of()[0u64..5u64], 1_000u64 + FRAGMENT_MAX_AGE_NS + 1u64,
+    ) is .None
+    assert FragmentAssembler.pending(asm) == 0u64
+    // Reused key with a different total length restarts assembly.
+    let total2 = FRAGMENT_CHUNK + 11u64
+    assert FragmentAssembler.push_at(
+        mut asm, 1u64, 2u32, 3u64, 4u64, 5u64,
+        0u64, total1, first.view_of(), 5_000u64,
+    ) is .None
+    assert FragmentAssembler.push_at(
+        mut asm, 1u64, 2u32, 3u64, 4u64, 5u64,
+        0u64, total2, first.view_of(), 5_001u64,
+    ) is .None
+    let second = Vec.filled<u8>(11u64, 4u8)
+    let done = FragmentAssembler.push_at(
+        mut asm, 1u64, 2u32, 3u64, 4u64, 5u64,
+        FRAGMENT_CHUNK, total2, second.view_of(), 5_002u64,
+    )
+    let .Some(complete) = done else { assert false; return }
+    assert complete.message_id == 5u64 && complete.body.len() == total2
+    assert complete.body.view_of()[0] == 3u8 && complete.body.view_of()[total2 - 1u64] == 4u8
+}
+
+test "fragment assembler bounds in-flight byte budget" {
+    let asm = FragmentAssembler.new()
+    let first = frag_first_chunk()
+    let total = MAX_SERVICE_MESSAGE
+    let i: u64 = 1u64
+    while i <= 5u64 {
+        assert FragmentAssembler.push_at(
+            mut asm, 1u64, 2u32, 3u64, i, i,
+            0u64, total, first.view_of(), 10u64,
+        ) is .None
+        i += 1u64
+    }
+    assert FragmentAssembler.pending(asm) <= 4u64
+    assert FragmentAssembler.pending(asm) >= 1u64
+}
+
+test "fragment outbox retransmits until ack" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let listener = std.sys.bind_udp(std.sys.SocketAddr.unspecified(0u16))?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let lport = std.sys.Net.local_port(listener)?
+        let sender = std.sys.bind_udp(std.sys.SocketAddr.unspecified(0u16))?
+        defer std.sys.Net.close_quiet(move sender)
+        let raw = std.os.Fd.borrow(sender).raw_fd()
+        let dest = std.sys.SocketAddr.localhost(lport)
+        let body = Vec.filled<u8>(MAX_SERVICE_PAYLOAD + 10u64, 9u8)
+        let frames = match encode_service_message_frames(
+            5u64, 6u32, 7u64, 8u64, 9u64, 10u64, body.view_of(),
+        ) {
+            .Some(f) => f,
+            .None => { assert false; return },
+        }
+        assert frames.len() > 1u64
+        let outbox = FragmentOutbox.new()
+        FragmentOutbox.send_or_queue(
+            mut outbox, raw, dest, 7u64, 8u64, 9u64, frames, 1_000u64,
+        )
+        assert FragmentOutbox.pending(outbox) == 1u64
+        let buf = std.bytes.Bytes.with_capacity(HEADER_BYTES + MAX_SERVICE_PAYLOAD)
+        std.time.sleep(std.time.millis(10))
+        let initial: u64 = 0u64
+        let r0 = true
+        while r0 {
+            buf.clear()
+            let got: Option<std.sys.DatagramInfo> = try {
+                .Some(std.sys.Net.recv_from(listener, mut buf, HEADER_BYTES + MAX_SERVICE_PAYLOAD)?)
+            } catch {
+                _ => .None
+            }
+            match got {
+                .Some(_) => initial += 1u64,
+                .None => r0 = false,
+            }
+        }
+        assert initial >= 2u64
+        FragmentOutbox.retransmit(mut outbox, raw, 1_000u64 + FRAGMENT_RETRY_NS)
+        std.time.sleep(std.time.millis(10))
+        let retried: u64 = 0u64
+        let r1 = true
+        while r1 {
+            buf.clear()
+            let got: Option<std.sys.DatagramInfo> = try {
+                .Some(std.sys.Net.recv_from(listener, mut buf, HEADER_BYTES + MAX_SERVICE_PAYLOAD)?)
+            } catch {
+                _ => .None
+            }
+            match got {
+                .Some(_) => retried += 1u64,
+                .None => r1 = false,
+            }
+        }
+        assert retried >= 2u64
+        FragmentOutbox.ack(mut outbox, 7u64, 8u64, 9u64)
+        assert FragmentOutbox.pending(outbox) == 0u64
+        FragmentOutbox.retransmit(mut outbox, raw, 1_000u64 + FRAGMENT_RETRY_NS * 3u64)
+        std.time.sleep(std.time.millis(10))
+        buf.clear()
+        let after_ack: Option<std.sys.DatagramInfo> = try {
+            .Some(std.sys.Net.recv_from(listener, mut buf, HEADER_BYTES + MAX_SERVICE_PAYLOAD)?)
+        } catch {
+            _ => .None
+        }
+        assert after_ack is .None
+    }
+}
+
+test "fragment assembler rejects wrong chunk sizes and duplicate overwrite" {
+    let asm = FragmentAssembler.new()
+    let total = FRAGMENT_CHUNK + 3u64
+    let full = Vec.filled<u8>(FRAGMENT_CHUNK, 1u8)
+    let short = Vec.filled<u8>(10u64, 2u8)
+    // Chunk 0 has the wrong length for its offset; nothing is retained.
+    assert FragmentAssembler.push(
+        mut asm, 1u64, 2u32, 3u64, 4u64, 5u64, 0u64, total, short.view_of(),
+    ) is .None
+    assert FragmentAssembler.pending(asm) == 0u64
+    // Offset past the end and non-aligned offsets are rejected.
+    let tail = Vec.filled<u8>(3u64, 9u8)
+    assert FragmentAssembler.push(
+        mut asm, 1u64, 2u32, 3u64, 4u64, 5u64,
+        total, total, tail.view_of(),
+    ) is .None
+    assert FragmentAssembler.push(
+        mut asm, 1u64, 2u32, 3u64, 4u64, 5u64,
+        1u64, total, full.view_of(),
+    ) is .None
+    assert FragmentAssembler.pending(asm) == 0u64
+    // First accepted chunk wins; a duplicate with different bytes is ignored.
+    assert FragmentAssembler.push(
+        mut asm, 1u64, 2u32, 3u64, 4u64, 5u64,
+        0u64, total, full.view_of(),
+    ) is .None
+    let duplicate = Vec.filled<u8>(FRAGMENT_CHUNK, 7u8)
+    assert FragmentAssembler.push(
+        mut asm, 1u64, 2u32, 3u64, 4u64, 5u64,
+        0u64, total, duplicate.view_of(),
+    ) is .None
+    let done = FragmentAssembler.push(
+        mut asm, 1u64, 2u32, 3u64, 4u64, 5u64,
+        FRAGMENT_CHUNK, total, tail.view_of(),
+    )
+    let .Some(body) = done else { assert false; return }
+    assert body.len() == total
+    assert body.view_of()[0] == 1u8 && body.view_of()[FRAGMENT_CHUNK - 1u64] == 1u8
+    assert body.view_of()[FRAGMENT_CHUNK] == 9u8 && body.view_of()[total - 1u64] == 9u8
+}
+
+test "fragment assembler expire drops stale work and keeps fresh work" {
+    let asm = FragmentAssembler.new()
+    let first = frag_first_chunk()
+    let total = FRAGMENT_CHUNK + 2u64
+    assert FragmentAssembler.push_at(
+        mut asm, 1u64, 2u32, 3u64, 4u64, 5u64,
+        0u64, total, first.view_of(), 1_000u64,
+    ) is .None
+    assert FragmentAssembler.push_at(
+        mut asm, 6u64, 2u32, 3u64, 7u64, 8u64,
+        0u64, total, first.view_of(), 1_000u64 + FRAGMENT_MAX_AGE_NS,
+    ) is .None
+    assert FragmentAssembler.pending(asm) == 2u64
+    // At age == limit the first entry is still retained, second already fresh.
+    assert FragmentAssembler.expire(mut asm, 1_000u64 + FRAGMENT_MAX_AGE_NS) == 0u64
+    assert FragmentAssembler.expire(mut asm, 1_000u64 + FRAGMENT_MAX_AGE_NS + 1u64) == 1u64
+    assert FragmentAssembler.pending(asm) == 1u64
+}
+
+test "fragment outbox ignores mismatched ack and bounds entries and attempts" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let listener = std.sys.bind_udp(std.sys.SocketAddr.unspecified(0u16))?
+        defer std.sys.Net.close_quiet(move listener)
+        let lport = std.sys.Net.local_port(listener)?
+        let dest = std.sys.SocketAddr.localhost(lport)
+        let sender = std.sys.bind_udp(std.sys.SocketAddr.unspecified(0u16))?
+        defer std.sys.Net.close_quiet(move sender)
+        let raw = std.os.Fd.borrow(sender).raw_fd()
+        let body = Vec.filled<u8>(MAX_SERVICE_PAYLOAD + 4u64, 2u8)
+        let frames = match encode_service_message_frames(
+            1u64, 2u32, 3u64, 4u64, 5u64, 6u64, body.view_of(),
+        ) {
+            .Some(f) => f,
+            .None => { assert false; return },
+        }
+        let outbox = FragmentOutbox.new()
+        FragmentOutbox.send_or_queue(
+            mut outbox, raw, dest, 3u64, 4u64, 5u64, frames.clone(), 1_000u64,
+        )
+        FragmentOutbox.ack(mut outbox, 9u64, 4u64, 5u64)
+        FragmentOutbox.ack(mut outbox, 3u64, 99u64, 5u64)
+        FragmentOutbox.ack(mut outbox, 3u64, 4u64, 88u64)
+        assert FragmentOutbox.pending(outbox) == 1u64
+        // Re-sending the same identity replaces the queued entry.
+        FragmentOutbox.send_or_queue(
+            mut outbox, raw, dest, 3u64, 4u64, 5u64, frames.clone(), 1_000u64,
+        )
+        assert FragmentOutbox.pending(outbox) == 1u64
+        let i: u64 = 0u64
+        while i < 40u64 {
+            FragmentOutbox.send_or_queue(
+                mut outbox, raw, dest, 3u64, 100u64 + i, 200u64 + i, frames.clone(), 1_000u64,
+            )
+            i += 1u64
+        }
+        assert FragmentOutbox.pending(outbox) <= 32u64
+        assert FragmentOutbox.pending(outbox) >= 1u64
+        let now = 1_000u64 + FRAGMENT_RETRY_NS
+        let j: u64 = 0u64
+        while j < FRAGMENT_MAX_ATTEMPTS.to_u64() + 2u64 {
+            FragmentOutbox.retransmit(mut outbox, raw, now + j * FRAGMENT_RETRY_NS)
+            j += 1u64
+        }
+        assert FragmentOutbox.pending(outbox) == 0u64
+    }
 }

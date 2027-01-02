@@ -1,6 +1,6 @@
 # Flesh actions — design
 
-Status: implemented (metadata v7 active goals/client activity, fragmentation, admin cancel)
+Status: implemented (metadata v7 active goals/client activity, per-goal handler threads, ActionCall handles, fragment retry/ACK, admin cancel)
 Date: 2027-01-02
 Repositories: `flesh`, `flesh-tools`, `flesh-examples`
 
@@ -41,15 +41,28 @@ alongside `messages/` and `services/`.
   frames to an action worker on the node's UDP control port.
 - `Node.create_action_client<Goal, Result, Feedback>(name)` returns an
   `ActionClient` sharing the node's live service directory (which also stores
-  advertised action metadata). `wait_for_action` polls discovery; `call(goal,
-  timeout_ms)` selects the lowest-id matching server, retransmits the goal
-  every 100 ms, collects feedback frames and returns `ActionCallResult {
-  outcome: ActionResult<Result>, feedbacks: Vec<Feedback> }`.
+  advertised action metadata plus static peers from the node configuration).
+  `wait_for_action` polls discovery; `submit(goal, timeout_ms)` and its alias
+  `call_async(goal, timeout_ms)` start the goal on a background worker and
+  immediately return an `ActionCall<Result, Feedback>` handle whose methods
+  are `goal_id()`, `cancel()`, `take_feedback()`, `wait()` and `release()`.
+  Blocking `call(goal, timeout_ms)` is `submit` followed by `wait()` and
+  returns `ActionCallResult { outcome: ActionResult<Result>, feedbacks:
+  Vec<Feedback> }` with the remaining feedback drained from the handle.
+  `take_feedback` lets callers stream feedback while the goal runs; `cancel`
+  sends a cancel frame and waits for the final result; `release` cancels the
+  remote goal, aborts the local worker and joins it promptly. Every handle
+  must be consumed with `wait()` or `release()`. The selected endpoint prefers
+  a matching discovered server (lowest robot id) and falls back to the
+  lowest-id configured static peer when discovery is disabled.
 - `ActionStatus` wire tags: `Succeeded=1`, `Canceled=2`, `Aborted=3`,
   `Rejected=4`. Action payload wrapper tags: goal request `1`, feedback `3`,
   result `4`, cancel `5`; frames use `FrameKind.Service`/`Lane.Service`.
-- Servers run handlers on a dedicated executor thread per action, so the
-  dispatching action worker stays responsive to new goals and cancels.
+- Servers run each accepted goal on its own OS handler thread (bounded by
+  `ACTION_MAX_ACTIVE = 16` active goals per action), so long-running goals run
+  concurrently while the dispatching action worker stays responsive to new
+  goals, feedback, ACKs and cancels. Finished handler threads are joined and
+  reaped; if spawning fails the worker falls back to inline handler execution.
   Handlers are static `flesh.ActionHandler` implementations: `ctx.cancelled()`
   observes the shared cancel flag, and `ctx.send_feedback(...)` queues packed
   feedback (cap 64 pending in the context queue) for the action worker to
@@ -74,6 +87,13 @@ alongside `messages/` and `services/`.
   per-worker fragment message id so multi-fragment feedback streams remain
   independent. Admin cancel frames use wrapper tag `6` and the frame sequence
   as the target goal id.
+- Fragmented results and feedback use a sender-side retry outbox: frames are
+  resent every `FRAGMENT_RETRY_NS` (100 ms) until the receiver returns a 0x7e
+  ACK carrying `(message_id, acked_schema_id)`, up to `FRAGMENT_MAX_ATTEMPTS`
+  (10) retries and 32 queued messages per worker. Receivers bound fragment
+  state to 16 in-flight messages / 4 MiB, reject malformed offsets, totals and
+  chunk lengths, ignore duplicate chunks, and expire stale assemblies after
+  `FRAGMENT_MAX_AGE_NS` (2 s, checked on push and on control-loop idle ticks).
 
 ## Discovery metadata v5-v7
 
@@ -108,13 +128,14 @@ active goal list (`goal=<id> caller=<node/id> status=<running|cancel-requested>
 age=<ms>ms`), plus active clients with node/id/host/control port and client
 activity/latency counters. `action call
 <action> <Package.Action> <goal-json> [--timeout-ms N]
-[--cancel-after-ms N]` resolves the local `.action` definition, encodes goal
-JSON, prints the generated goal id, matches active action schema, prints live
-feedback blocks and final status/result, and can send a cancel frame after N
-ms from goal start. `action cancel <action> <goal-id> [--timeout-ms N]` finds
-the active goal in discovery metadata and sends admin-cancel frames to its
-server. Client and server calls fragment payloads above 60,000 bytes up to
-1 MiB.
+[--cancel-after-ms N] [--peer HOST:PORT]` resolves the local `.action`
+definition, encodes goal JSON, prints the generated goal id, matches active
+action schema (or uses `--peer` to skip discovery), prints live feedback
+blocks and final status/result, and can send a cancel frame after N ms from
+goal start. `action cancel <action> <goal-id> [--timeout-ms N]` finds the
+active goal in discovery metadata and sends admin-cancel frames to its server.
+Client and server calls fragment payloads above 60,000 bytes up to 1 MiB and
+ACK/retry fragmented results and feedback until delivery.
 Completion offers action subcommands, active action names (from the cache
 including `action` lines), local `Package.Action` types and goal JSON
 completion/templates. `flesh-examples` includes `fibonacci_action` and CI

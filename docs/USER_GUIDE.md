@@ -342,9 +342,12 @@ if client.wait_for_service(5000u64) {
   total deadline on server discovery, request send/retry and response wait.
   Only matching-schema servers are candidates (lowest robot id wins); a call
   pins to the first selected server and retries there every 100 ms without
-  failover. Errors include `NoServer`, `SchemaMismatch { local, remote }`
-  (only mismatched servers present), `Timeout` (no response), `TooLarge`,
-  `Malformed`, `SendFailed`, `InvalidName` and `DuplicateService`.
+  failover. When discovery is disabled, configured static peers from
+  `NodeConfig.peers` / `FLESH_PEERS` are used as direct call endpoints (lowest
+  robot id first); discovered matching servers take precedence. Errors include
+  `NoServer`, `SchemaMismatch { local, remote }` (only mismatched servers
+  present), `Timeout` (no response), `TooLarge`, `Malformed`, `SendFailed`,
+  `InvalidName` and `DuplicateService`.
 - `call_async(request, timeout_ms)` returns a `ServiceCall<Response>` with
   `wait()` and `release()` handles for non-blocking use. `client.release()`
   and `run.stop()` do not cancel outstanding async calls; each call owns its
@@ -356,7 +359,10 @@ if client.wait_for_service(5000u64) {
   the request/response tag byte. Server dedup keeps the last 32 completed
   request responses per service keyed by client id, source address and request
   id, resending the cached response on retransmits without rerunning the
-  handler.
+  handler. Fragmented requests/responses and action results/feedback are
+  capped at 1 MiB, reassembled with bounded state (16 in-flight / 4 MiB,
+  2 s stale expiry), and fragmented responses/replies are retried every
+  100 ms until the receiver ACKs them (up to 10 retries).
 
 ### Actions
 
@@ -423,10 +429,28 @@ Client side:
 let order = node.param_u64("n", 6u64)?
 let client = node.create_action_client<FibonacciGoal, FibonacciResult, FibonacciFeedback>("fibonacci")?
 if client.wait_for_action(5000u64) {
+    // Blocking: submit + wait.
     let call = client.call(FibonacciGoal { order }, 3000u64)?
     // call.outcome.status, call.outcome.result, call.feedbacks
+
+    // Non-blocking handle: submit/call_async returns immediately.
+    let async_call = client.submit(FibonacciGoal { order }, 3000u64)?
+    while true {
+        let batch = async_call.take_feedback()
+        if batch.len() > 0u64 {
+            // consume streamed feedback
+        } else {
+            // handle finished later or cancel on user request
+            let final = async_call.wait()?
+            // final.outcome.status, final.outcome.result, final.feedbacks
+            break
+        }
+    }
 }
 ```
+(`ActionCall` also exposes `goal_id()`, `cancel()` to send a cancel frame,
+and `release()` to cancel/abort and join promptly; every handle must be
+consumed with `wait()` or `release()`.)
 
 - `send_feedback` queues feedback (pure, callable from handlers); the action
   worker transmits feedback frames and counts them. Payloads above 60,000
@@ -448,7 +472,11 @@ if client.wait_for_action(5000u64) {
   active goals and client counters are announced in metadata v7 and shown by
   `flesh action info`; `flesh action cancel <action> <goal-id>` sends the
   admin-cancel frame for an active goal. Action activity/client state changes
-  trigger an immediate metadata re-announcement.
+  trigger an immediate metadata re-announcement. `ActionClient.submit` and
+  `call_async` return an `ActionCall` handle (`goal_id`, `take_feedback`,
+  `cancel`, `wait`, `release`); blocking `call` is `submit` + `wait`. Each
+  accepted goal runs on its own handler thread (up to 16 concurrent goals per
+  action), so handlers can block or stream feedback concurrently.
 
 ## 4. Wiring robots in deployment
 
@@ -464,9 +492,11 @@ if client.wait_for_action(5000u64) {
   service clients, server/service-client counters and latency, actions with
   goal/feedback/cancel activity, active action clients, active goals and
   action client counters/latency so remote calls can select matching servers
-  and inspection can show client/activity visibility, while static peers
-  without discovery do not populate the service/action directory. Service
-  and action payloads larger than 60,000 bytes are fragmented up to 1 MiB.
+  and inspection can show client/activity visibility. With discovery disabled,
+  configured static peers remain available as direct service/action call
+  endpoints (lowest robot id first, discovered servers preferred). Service
+  and action payloads larger than 60,000 bytes are fragmented up to 1 MiB and
+  fragmented replies are ACKed/retried with bounded reassembly state.
 
 ## 5. Advanced / low-level API
 
@@ -688,10 +718,10 @@ flesh param dump <name|id> [--timeout-ms N]
 flesh service list [--timeout-ms N]
 flesh service type <service> [--timeout-ms N]
 flesh service info <service> [--timeout-ms N]
-flesh service call <service> <Package.Service> <json> [--timeout-ms N]
+flesh service call <service> <Package.Service> <json> [--timeout-ms N] [--peer HOST:PORT]
 flesh action list [--timeout-ms N]
 flesh action info <action> [--timeout-ms N]
-flesh action call <action> <Package.Action> <goal-json> [--timeout-ms N] [--cancel-after-ms N]
+flesh action call <action> <Package.Action> <goal-json> [--timeout-ms N] [--cancel-after-ms N] [--peer HOST:PORT]
 flesh action cancel <action> <goal-id> [--timeout-ms N]
 
 # topic pub: <topic> <Message|Tensor> <JSON fields> [flags]
@@ -773,7 +803,8 @@ flesh topic hz chatter --count 5
   server, prints `feedback:` blocks as they arrive, then `status: <Succeeded|
   Canceled|Aborted|Rejected>` and result fields. `--cancel-after-ms N` sends a
   cancel frame after N ms from goal start while continuing to wait for the
-  final result. `action cancel <action> <goal-id>` finds that active goal in
+  final result; `--peer HOST:PORT` skips discovery and targets that control
+  endpoint. `action cancel <action> <goal-id>` finds that active goal in
   metadata and sends admin-cancel frames; missing active goals exit 1.
 - Nodes with declared parameters advertise the built-in
   `flesh/set_parameter` (`flesh.SetParameter`) service in discovery metadata;

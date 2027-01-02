@@ -3,10 +3,20 @@ namespace flesh
 
 /// Service/action payload wrapper tag for one fragment frame.
 pub const SERVICE_FRAGMENT_TAG: u8 = 0x7Fu8;
+pub const SERVICE_FRAGMENT_ACK_TAG: u8 = 0x7Eu8;
 pub const FRAGMENT_HEADER_BYTES: u64 = 17u64;
 pub const MAX_SERVICE_MESSAGE: u64 = 1_048_576u64;
 pub const FRAGMENT_CHUNK: u64 = MAX_SERVICE_PAYLOAD - FRAGMENT_HEADER_BYTES;
 pub const MAX_FRAGMENT_ASSEMBLIES: u64 = 16u64;
+pub const MAX_FRAGMENT_BYTES: u64 = 4_194_304u64;
+pub const FRAGMENT_MAX_AGE_NS: u64 = 2_000_000_000u64;
+pub const FRAGMENT_RETRY_NS: u64 = 100_000_000u64;
+pub const FRAGMENT_MAX_ATTEMPTS: u32 = 10u32;
+
+pub struct FragmentComplete {
+    pub message_id: u64,
+    pub body: Vec<u8>,
+}
 
 priv struct FragmentAssembly {
     sender_id: u64,
@@ -19,6 +29,7 @@ priv struct FragmentAssembly {
     data: Vec<u8>,
     chunks: Vec<bool>,
     received: u64,
+    created_ns: u64,
 }
 
 pub struct FragmentAssembler {
@@ -27,6 +38,10 @@ pub struct FragmentAssembler {
 
 pub fn FragmentAssembler.new() -> FragmentAssembler {
     FragmentAssembler { entries: Vec.new<FragmentAssembly>() }
+}
+
+pub fn FragmentAssembler.pending(t: view FragmentAssembler) -> u64 {
+    t.entries.len()
 }
 
 priv fn fragment_find(
@@ -50,7 +65,40 @@ priv fn fragment_find(
     .None
 }
 
-/// Feed one fragment. Returns the complete message body once every chunk arrived.
+priv fn fragment_total_bytes(t: view FragmentAssembler) -> u64 {
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < t.entries.len() {
+        total = std.u64.saturating_add(total, t.entries[i].total_len)
+        i += 1u64
+    }
+    total
+}
+
+/// Drop stale partial assemblies. Called from the receive loop on idle ticks.
+pub fn FragmentAssembler.expire(mut a: FragmentAssembler, now_ns: u64) -> u64 {
+    if now_ns == 0u64 {
+        return 0u64
+    }
+    let i: u64 = 0u64
+    let removed: u64 = 0u64
+    while i < a.entries.len() {
+        let c = a.entries[i].created_ns
+        if c != 0u64 && now_ns >= c && now_ns - c > FRAGMENT_MAX_AGE_NS {
+            let _ = try { Vec.remove<FragmentAssembly>(mut a.entries, i)?; true } catch { _ => false }
+            removed += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    removed
+}
+
+priv fn fragment_expire(mut a: FragmentAssembler, now_ns: u64) -> bool {
+    FragmentAssembler.expire(mut a, now_ns) > 0u64
+}
+
+/// Feed one fragment (no age expiry) and return the complete body.
 pub fn FragmentAssembler.push(
     mut a: FragmentAssembler,
     sender_id: u64,
@@ -62,6 +110,38 @@ pub fn FragmentAssembler.push(
     total_len: u64,
     chunk: [u8],
 ) -> Option<Vec<u8>> {
+    match FragmentAssembler.push_at(
+        mut a,
+        sender_id,
+        topic_id,
+        schema_id,
+        seq,
+        message_id,
+        offset,
+        total_len,
+        chunk,
+        0u64,
+    ) {
+        .Some(done) => .Some(done.body),
+        .None => .None,
+    }
+}
+
+/// Feed one fragment with stale-assembly expiry and bounded byte accounting.
+/// Returns the complete message body once every chunk arrived.
+pub fn FragmentAssembler.push_at(
+    mut a: FragmentAssembler,
+    sender_id: u64,
+    topic_id: u32,
+    schema_id: u64,
+    seq: u64,
+    message_id: u64,
+    offset: u64,
+    total_len: u64,
+    chunk: [u8],
+    now_ns: u64,
+) -> Option<FragmentComplete> {
+    let _ = fragment_expire(mut a, now_ns)
     if total_len == 0u64 || total_len > MAX_SERVICE_MESSAGE || offset >= total_len {
         return .None
     }
@@ -75,33 +155,44 @@ pub fn FragmentAssembler.push(
     }
     let total_chunks = (total_len + FRAGMENT_CHUNK - 1u64) / FRAGMENT_CHUNK
     let idx: u64 = 0u64
-    match fragment_find(a, sender_id, topic_id, schema_id, seq, message_id) {
+    let found = fragment_find(a, sender_id, topic_id, schema_id, seq, message_id)
+    match found {
         .Some(i) => {
             if a.entries[i].total_len != total_len {
-                return .None
+                // Reused wire ids with a different message size replace the stale assembly.
+                let _ = try { Vec.remove<FragmentAssembly>(mut a.entries, i)?; true } catch { _ => false }
+            } else {
+                idx = i
             }
-            idx = i
         },
-        .None => {
-            if a.entries.len() >= MAX_FRAGMENT_ASSEMBLIES {
-                let _ = try { Vec.remove<FragmentAssembly>(mut a.entries, 0u64)?; true } catch { _ => false }
-            }
-            let data = Vec.filled<u8>(total_len, 0u8)
-            let chunks = Vec.filled<bool>(total_chunks, false)
-            a.entries.push(FragmentAssembly {
-                sender_id,
-                topic_id,
-                schema_id,
-                seq,
-                message_id,
-                total_len,
-                total_chunks,
-                data,
-                chunks,
-                received: 0u64,
-            })
-            idx = a.entries.len() - 1u64
-        },
+        .None => {},
+    }
+    let exists = fragment_find(a, sender_id, topic_id, schema_id, seq, message_id) is .Some(_)
+    if !exists {
+        let mut_sum = fragment_total_bytes(a)
+        while a.entries.len() > 0u64
+            && (a.entries.len() >= MAX_FRAGMENT_ASSEMBLIES
+                || std.u64.saturating_add(mut_sum, total_len) > MAX_FRAGMENT_BYTES)
+        {
+            let _ = try { Vec.remove<FragmentAssembly>(mut a.entries, 0u64)?; true } catch { _ => false }
+            mut_sum = fragment_total_bytes(a)
+        }
+        let data = Vec.filled<u8>(total_len, 0u8)
+        let chunks = Vec.filled<bool>(total_chunks, false)
+        a.entries.push(FragmentAssembly {
+            sender_id,
+            topic_id,
+            schema_id,
+            seq,
+            message_id,
+            total_len,
+            total_chunks,
+            data,
+            chunks,
+            received: 0u64,
+            created_ns: now_ns,
+        })
+        idx = a.entries.len() - 1u64
     }
     let chunk_index = offset / FRAGMENT_CHUNK
     if chunk_index >= total_chunks {
@@ -125,8 +216,8 @@ pub fn FragmentAssembler.push(
         }
         match done {
             .Some(part) => {
-                let FragmentAssembly { data, .. } = move part
-                return .Some(data)
+                let FragmentAssembly { data, message_id, .. } = move part
+                return .Some(FragmentComplete { message_id, body: data })
             },
             .None => return .None,
         }

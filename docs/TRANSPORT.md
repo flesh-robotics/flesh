@@ -89,8 +89,11 @@ CRC32 via the common frame codec). Complete service messages up to
 whose payload starts with a 17-byte envelope (`tag`, `message_id` u64,
 `offset` u32, `total_len` u32) followed by a `FRAGMENT_CHUNK` (59,983-byte)
 chunk; chunks are reassembled at the control receiver and response/action
-clients with bounded per-connection/process state, and retransmitted
-requests/responses replay all fragments. `FrameHeader` fields carry sender robot id, service
+clients with bounded state (16 in-flight messages, 4 MiB, 2 s stale expiry on
+push and idle ticks; strict offset/length/total validation, duplicate chunks
+ignored). Fragmented responses, action results and feedback use a 32-entry
+sender retry outbox that resends every 100 ms until the receiver returns a
+0x7e ACK `(message_id, acked_schema_id)`, up to 10 retries. `FrameHeader` fields carry sender robot id, service
 id (same hash as topic ids), combined service schema id, client request id
 (non-zero per call, reused on retries) and wall send time.
 
@@ -105,6 +108,10 @@ id (same hash as topic ids), combined service schema id, client request id
   ignored while a match may appear), pin to the first selected server, send
   every 100 ms until a valid response or closure of the total deadline, and
   verify sender id, endpoint address, service id, schema id and request id.
+  When discovery is disabled, configured static peers from `NodeConfig.peers`
+  / `FLESH_PEERS` serve as direct call endpoints in lowest-robot-id order
+  (matching discovered servers take precedence), so service/action calls and
+  `--peer HOST:PORT` CLI calls work without multicast.
   If only mismatched servers are seen by the deadline the call fails
   `SchemaMismatch`; no server at all fails `NoServer`; a sent request with no
   response fails `Timeout`. Messages larger than `MAX_SERVICE_MESSAGE` fail
@@ -143,9 +150,11 @@ and a non-zero request id; feedback frames carry the feedback message schema
 id and the same request id; result frames carry the action schema id and
 `status` byte (`1 Succeeded`, `2 Canceled`, `3 Aborted`, `4 Rejected`)
 followed by the packed result; cancel frames carry tag `5` and the request id.
-The platform handles each goal with a dedicated handler thread so multiple
-goals and cancels can be processed concurrently. Handlers are pure static
-`ActionHandler` implementations: `ctx.send_feedback(...)` queues packed
+Each accepted goal runs on its own handler thread (bounded to 16 active goals
+per action, with finished threads reaped and inline fallback if spawning
+fails), so multiple goals, feedback streams and cancels are processed
+concurrently while the action worker stays responsive. Handlers are pure
+static `ActionHandler` implementations: `ctx.send_feedback(...)` queues packed
 feedback that the action worker transmits with the action activity counters,
 and `ctx.cancelled()` observes cancel frames. Action server metadata is
 advertised in `FLMD` v7 along with active action clients, active goals
@@ -154,10 +163,12 @@ action client activity/latency counters, and selected by combined schema id;
 goal retries are deduplicated by `(client id, source address, request id)` and
 cached results are replayed. `RunningNode.cancel_action_goal` and
 `flesh action cancel <action> <goal-id>` request server-side cancellation of
-an active goal. `ActionClient.call` collects feedback frames (including
-fragmented feedback) and returns the final `ActionResult` plus feedback
-values; client attempts/successes/failures/timeouts/in-flight and latency are
-announced in metadata.
+an active goal. `ActionClient.call` is `submit` + `wait`;
+`ActionClient.submit`/`call_async` return an `ActionCall` handle with
+`goal_id`, `take_feedback`, `cancel`, `wait` and prompt `release`, collecting
+feedback frames (including fragmented, ACKed feedback) and the final
+`ActionResult`; client attempts/successes/failures/timeouts/in-flight and
+latency are announced in metadata.
 
 ## Same-host shared memory (FFI, implemented)
 
