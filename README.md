@@ -19,6 +19,7 @@ Flesh is standalone: robot programs are written in Blood against Flesh's
 | --- | --- |
 | `flesh-robotics/flesh` | Core middleware package (`flesh`) — this repo |
 | `flesh-robotics/flesh-tools` | `msgc` compiler and the `flesh` CLI |
+| `flesh-robotics/flesh-msgs` | Standard messages and services (`common_msgs`: `std_msgs`, `std_srvs`, `geometry_msgs`, `sensor_msgs`, `nav_msgs`) |
 | `flesh-robotics/flesh-examples` | Example nodes and the ROS 2 acceptance benchmark |
 
 ## Core layout

@@ -10,10 +10,14 @@ stay independent of application code.
 | --- | --- |
 | `flesh` | Core `flesh` package: wire format, transport, runtime, discovery |
 | `flesh-tools` | `msgc` (`.msg` compiler) and the `flesh` workspace CLI |
+| `flesh-msgs` | Standard `common_msgs` message/service packages (`std_msgs`, `std_srvs`, `geometry_msgs`, `sensor_msgs`, `nav_msgs`) |
 | `flesh-examples` | Example nodes and the loopback/two-host acceptance benchmark |
 
 The core package depends only on Blood `std`. `flesh-tools` depends only on
-`std` and `msgc`. Examples depend on the core by package name; the core
+`std` and `msgc`. Standard message packages depend on the core by package
+name, use Flesh-native `std_msgs.Header { stamp_ns, frame_id }` and
+variable-length arrays, and are loaded as a workspace underlay with
+`flesh workspace add`. Examples depend on the core by package name; the core
 checkout is loaded per terminal as an underlay with `flesh workspace add`.
 
 ## Core source map

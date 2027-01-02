@@ -67,9 +67,14 @@ f32 omega
 ```
 
 Types: `bool`, `u8..u64`, `i8..i64`, `f32`/`f64`, `str`/`string`, and other
-message type names; append `[]` for a variable-length list (`f32[]` →
-`Vec<f32>`). ROS-style aliases (`uint64`, `float32`, `int32`, ...) are
-accepted. Fixed-size arrays `[N]` are not supported.
+message type names. Message type names may be qualified with another package
+in dotted form (`std_msgs.Header`) or ROS-style slash form (`std_msgs/Header`,
+normalized to the dotted form); qualified types work in `[]` arrays
+(`std_msgs.Header[]` → `Vec<std_msgs.Header>`). Append `[]` for a
+variable-length list (`f32[]` → `Vec<f32>`). ROS-style aliases (`uint64`,
+`float32`, `int32`, ...) are accepted. Fixed-size arrays `[N]` are not
+supported. A `.msg` file may contain zero fields (for example the comment-only
+`Empty.msg`); generated structs are then empty.
 
 Blood has no pre-build hook, so the Flesh CLI (`flesh`) runs the message
 compiler (`msgc`) before building. `flesh build` builds all packages under the current directory; to
@@ -109,6 +114,36 @@ impl flesh.Message for DriveCmd {
 - Endpoints that use a generated message do not pass a schema id:
   `node.advertise<DriveCmd>("cmd", flesh.Lane.Critical)` looks it up through
   `flesh.Message`.
+
+### Standard messages and services
+
+The separate `flesh-msgs` repository provides the `common_msgs` collection:
+`std_msgs`, `std_srvs`, `geometry_msgs`, `sensor_msgs` and `nav_msgs`. Load
+it alongside the core checkout and depend on package names:
+
+```sh
+flesh workspace add /path/to/flesh
+flesh workspace add /path/to/flesh-msgs
+```
+
+```blood
+// messages/Imu.msg
+std_msgs.Header header
+geometry_msgs.Vector3 acceleration
+```
+
+- `std_msgs.Header` is Flesh-native: `u64 stamp_ns` and `string frame_id`
+  (caller-supplied wall-clock nanoseconds by convention).
+- `std_srvs` provides `Empty`, `SetBool` and `Trigger` services; actions are
+  not included yet.
+- Standard messages use variable-length `[]` arrays; comments in the `.msg`
+  files document covariance/matrix lengths and ROS constants. Because Blood
+  reserves `String`, the logical `std_msgs.String` message is referenced as
+  `std_msgs.r#String` in Blood code while its schema name remains
+  `std_msgs.String`.
+- `flesh message list/show` find standard packages from active workspaces
+  and display computed schema ids; `flesh topic pub`, `service call` and
+  completion resolve nested cross-package message types.
 
 ### Services in `.srv`
 
